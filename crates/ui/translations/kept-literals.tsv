@@ -1,0 +1,24 @@
+# path	literal	reason
+crates/ui/ui/app.slint	FocusForge	The product name, the same in every language.
+crates/ui/ui/shell/bottom_bar.slint	9999 of 9999	Invisible probe that reserves the width of the step count; never shown.
+crates/ui/ui/shell/tab_strip.slint	tab-	Prefix of the per-tab accessibility key that tells tabs apart, not a word.
+crates/ui/ui/shell/settings_modal/appearance_tab.slint	English	A language's name in that language.
+crates/ui/ui/shell/settings_modal/appearance_tab.slint	Deutsch	A language's name in that language.
+crates/ui/ui/shell/settings_modal/appearance_tab.slint	Français	A language's name in that language.
+crates/ui/ui/shell/settings_modal/appearance_tab.slint	Español	A language's name in that language.
+crates/ui/ui/shell/settings_modal/appearance_tab.slint	Italiano	A language's name in that language.
+crates/ui/ui/shell/settings_modal/about_tab.slint	FocusForge	The product name, the same in every language.
+crates/ui/ui/shell/settings_modal/about_tab.slint	GPL-3.0-only	Licence identifier.
+crates/ui/ui/shell/settings_modal/about_tab.slint	Copyright © 2026 Johannes Sood	Copyright line.
+crates/ui/ui/shell/settings_modal/performance_tab.slint	MiB	Unit symbol, also the choice id.
+crates/ui/ui/shell/settings_modal/performance_tab.slint	GiB	Unit symbol, also the choice id.
+crates/ui/ui/components/ff_image_row.slint	A	Hidden text that measures the height of a line; never shown.
+crates/ui/ui/components/ff_slider.slint	1e-9	Numeric tick label.
+crates/ui/ui/components/ff_slider.slint	1e-6	Numeric tick label.
+crates/ui/ui/components/ff_slider.slint	1e-3	Numeric tick label.
+crates/gui/src/main.rs	Details · 2026-09-28 14:32	Sample export context line of the screenshot harness.
+crates/gui/src/main.rs	missing: mantis_014.tif\nchanged: mantis_037.tif	Sample project-error detail of the screenshot harness.
+crates/gui/src/rig.rs	0403:6001 \u{b7} FT232R USB UART \u{b7} FTDI	Device description of the capture simulator.
+crates/gui/src/rig.rs	Peripheral {n}	Device description of the capture simulator.
+crates/gui/src/rig.rs	the system's device table could not be read	Failure detail of the capture simulator.
+crates/gui/src/live_stack.rs	{} mm	Rail position with its unit symbol; the number is formatted outside the window text.

@@ -1723,8 +1723,9 @@ def windows_checker_mock() -> None:
         shutil.copytree(ROOT / "assets/man", root / "assets/man")
         shutil.copytree(ROOT / "assets/completions", root / "assets/completions")
         shutil.copy(ROOT / "tools/package-cli-assets.py", tools / "package-cli-assets.py")
+        shutil.copy(ROOT / "tools/release-assets.py", tools / "release-assets.py")
         smoke = tools / "smoke-release.sh"
-        smoke.write_text("#!/bin/sh\n[ -z \"${MOCK_SMOKE_FAIL:-}\" ] || exit 73\n[ -x \"$1\" ] && [ ! -e \"$2\" ] || exit 74\nmkdir -p \"$2\"\n")
+        smoke.write_text("#!/bin/sh\nif [ -d \"$ProgramFiles/FocusForge\" ]; then state=installed; else state=absent; fi\nprintf '%s|%s\\n' \"$state\" \"$1\" >> \"$MOCK_SMOKE_LOG\"\n[ -z \"${MOCK_SMOKE_FAIL:-}\" ] || exit 73\n[ -x \"$1\" ] && [ ! -e \"$2\" ] || exit 74\nmkdir -p \"$2\"\n")
         smoke.chmod(0o755)
         shutil.copytree(ROOT / "fixtures/mantis-64", root / "fixtures/mantis-64")
         mock = root / "mock"; mock.mkdir()
@@ -1741,6 +1742,8 @@ function global:python {
   $tool = if ($Arguments.Count) { [IO.Path]::GetFileName($Arguments[0]) } else { '' }
   if ($tool -eq 'package-symbols.py' -and $Arguments.Count -gt 1 -and $Arguments[1] -eq 'install') { Write-Output (Join-Path $PSScriptRoot 'stackwalk'); $global:LASTEXITCODE = 0; return }
   if ($tool -eq 'package-symbols.py' -and $Arguments.Count -gt 1 -and $Arguments[1] -eq 'verify-windows') {
+    Add-Content $env:MOCK_IDENTITY_LOG ($Arguments -join ' ')
+    if ($env:MOCK_IDENTITY_FAIL) { $global:LASTEXITCODE = 1; return }
     $mapped = @($Arguments[0], $Arguments[1])
     foreach ($argument in ($Arguments[2..($Arguments.Count - 1)] -join ' ' -split '(?=--identity=)' | Where-Object { $_ })) {
       if ($argument -notlike '--identity=*') { $mapped += $argument; continue }
@@ -1752,12 +1755,7 @@ function global:python {
   if ($tool -eq 'symbolicate.py') { & /usr/bin/python3 (Join-Path $PSScriptRoot 'symbolicate-bridge.py') @($Arguments[1..($Arguments.Count - 1)]); $global:LASTEXITCODE = $LASTEXITCODE; return }
   & /usr/bin/python3 @Arguments; $global:LASTEXITCODE = $LASTEXITCODE
 }
-function global:msiexec.exe {
-  param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
-  $product = Join-Path $env:ProgramFiles 'FocusForge'
-  $shortcut = Join-Path $env:ProgramData 'Microsoft/Windows/Start Menu/Programs/FocusForge/FocusForge.lnk'
-  if ($Arguments[0] -eq '/i') {
-    New-Item -ItemType Directory -Force -Path $product, (Split-Path $shortcut) | Out-Null
+function global:Write-MockBinaries([string]$product) {
     @('#!/bin/sh', 'exec bash -c "$(tail -n +4 "$0")" "$0" "$@"', ('#' + 'x' * 1000), 'if [[ -n $FF_FORCE_CRASH ]]; then name=$(basename "$0"); if [[ $name == focusforge-cli.exe && ${1:-} != algorithms ]]; then exit 64; fi; if [[ $name == focusforge-gui.exe && $# -ne 0 ]]; then exit 65; fi; printf "%s:%s:%s\\n" "$name" "$#" "${1:-}" >> "$MOCK_INVOCATIONS"; mkdir -p "$FOCUSFORGE_DATA_DIR/focusforge/crashes"; case "${MOCK_CRASH_ARTIFACT:-complete}" in missing_metadata|complete) printf MDMP > "$FOCUSFORGE_DATA_DIR/focusforge/crashes/crash.dmp";; esac; case "${MOCK_CRASH_ARTIFACT:-complete}" in missing_dump|complete) printf "{\"binary\":\"$name\",\"minidump\":\"crash.dmp\",\"pid\":%s,\"version\":\"__VERSION__\",\"timestamp\":\"%s\"}" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$FOCUSFORGE_DATA_DIR/focusforge/crashes/crash.json";; esac; exit 1; elif [[ $1 == --version ]]; then echo focusforge-cli __VERSION__; elif [[ $1 == info ]]; then printf "%s\n" "$MOCK_INFO"; fi') | Set-Content (Join-Path $product 'focusforge-cli.exe')
     # Line 3 of the mock script (bash rejects NUL bytes in its first 80, hence the sh trampoline) carries a PE32+ header: e_lfanew at 0x3C, 'PE' at 0x80, one section (table at 0x188) mapping RVA 0x3000 to file offset 0x200, Subsystem at 0xDC, and an import directory with one descriptor per DLL at 0x200 and the names from 0x280.
     function Set-MockPe([string]$Path, [byte]$Subsystem, [string[]]$Imports) {
@@ -1784,6 +1782,15 @@ function global:msiexec.exe {
     Set-MockPe (Join-Path $product 'focusforge-gui.exe') $(if ($env:MOCK_GUI_CONSOLE) { 3 } else { 2 }) $imports
     & chmod +x (Join-Path $product 'focusforge-gui.exe')
     @('if [[ $1 == --exit-after ]]; then while (($#)); do if [[ $1 == --screenshot ]]; then printf "\211PNG\r\n\032\n\000\000\000\rIHDR\000\000\000\001\000\000\000\001" > "$2"; exit 0; fi; shift; done; exit 64; fi') | Add-Content (Join-Path $product 'focusforge-gui.exe')
+}
+function global:msiexec.exe {
+  param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
+  $product = Join-Path $env:ProgramFiles 'FocusForge'
+  $shortcut = Join-Path $env:ProgramData 'Microsoft/Windows/Start Menu/Programs/FocusForge/FocusForge.lnk'
+  if ($Arguments[0] -eq '/i') {
+    [Console]::Out.WriteLine('mock msiexec /i')
+    New-Item -ItemType Directory -Force -Path $product, (Split-Path $shortcut) | Out-Null
+    Write-MockBinaries $product
     Copy-Item (Join-Path $PSScriptRoot 'LICENSE') $product
     Copy-Item (Join-Path $PSScriptRoot 'NOTICE') $product
     Copy-Item (Join-Path $PSScriptRoot 'assets/build/focusforge.ico') $product
@@ -1830,11 +1837,30 @@ if ($env:MOCK_BAD_PDB) { $path = Join-Path $PSScriptRoot 'symbols/native/focusfo
 if ($env:MOCK_BAD_ID) { $path = Join-Path $PSScriptRoot 'symbols/symbol-inventory.json'; $inventory = Get-Content $path -Raw | ConvertFrom-Json; $inventory.entries[0].native_id = '0' * 33; $inventory | ConvertTo-Json -Depth 8 | Set-Content $path }
 if ($env:MOCK_MISSING_PAYLOAD) { Remove-Item (Join-Path $PSScriptRoot 'symbols/native/focusforge-cli.pdb') }
 if ($env:MOCK_BAD_ARCHIVE) { Add-Content (Get-ChildItem (Join-Path $PSScriptRoot 'symbols') -Filter '*.tar.gz' | Select-Object -First 1) 'wrong' }
-& $Script -Msi $Msi -Symbols (Join-Path $PSScriptRoot 'symbols')
+$portable = @{}
+if ($env:MOCK_PORTABLE) {
+  $build = Join-Path $PSScriptRoot 'mock build'; $dist = Join-Path $PSScriptRoot 'mock dist'
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $build, $dist
+  New-Item -ItemType Directory -Force -Path $build | Out-Null
+  Write-MockBinaries $build
+  & /usr/bin/python3 (Join-Path $PSScriptRoot 'tools/release-assets.py') portable-archive --gui (Join-Path $build 'focusforge-gui.exe') --cli (Join-Path $build 'focusforge-cli.exe') --version __VERSION__ --out $dist | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'mock portable packing failed' }
+  $zip = Join-Path $dist 'FocusForge-__VERSION__-x86_64-portable.zip'
+  if ($env:MOCK_PORTABLE -in 'extra', 'missing') {
+    $handle = [IO.Compression.ZipFile]::Open($zip, 'Update')
+    if ($env:MOCK_PORTABLE -eq 'extra') { $handle.CreateEntry('FocusForge-__VERSION__-x86_64-portable/extra.pdb') | Out-Null } else { $handle.GetEntry('FocusForge-__VERSION__-x86_64-portable/NOTICE').Delete() }
+    $handle.Dispose()
+  }
+  if ($env:MOCK_PORTABLE -eq 'differs') { Add-Content (Join-Path $build 'focusforge-gui.exe') '# other build' }
+  $portable = @{ Portable = $zip; Build = $build }
+}
+& $Script -Msi $Msi -Symbols (Join-Path $PSScriptRoot 'symbols') @portable
 '''.replace("__VERSION__", VERSION))
         info = '{"frame_count":3,"unreadable_count":0,"files":[{"width":64,"height":64,"samples_per_pixel":3,"bits_per_sample":[16,16,16]},{"width":64,"height":64,"samples_per_pixel":3,"bits_per_sample":[16,16,16]},{"width":64,"height":64,"samples_per_pixel":3,"bits_per_sample":[16,16,16]}]}'
         invocations = root / "invocations"
         env = {**os.environ, "PATH": f"{mock}:{os.environ['PATH']}", "ProgramFiles": str(root / "program-files"), "ProgramData": str(root / "program-data"), "MOCK_INFO": info, "MOCK_STACKWALK": str(stackwalk), "MOCK_INVOCATIONS": str(invocations)}
+        smoke_log, identity_log = root / "smoke.log", root / "identity.log"
+        env |= {"MOCK_SMOKE_LOG": str(smoke_log), "MOCK_IDENTITY_LOG": str(identity_log)}
         for mutation, success in (({}, True), ({"MOCK_SMOKE_FAIL": "1"}, False), ({"MOCK_CRASH_ARTIFACT": "missing_dump"}, False), ({"MOCK_CRASH_ARTIFACT": "missing_metadata"}, False), ({"MOCK_CRASH_ARTIFACT": "missing_both"}, False), ({"MOCK_INFO": '{"frame_count":3,"unreadable_count":0,"files":[]}'}, False), ({"MOCK_ICON_INDEX": "99"}, False), ({"MOCK_BAD_PDB": "1"}, False), ({"MOCK_BAD_ID": "1"}, False), ({"MOCK_MISSING_PAYLOAD": "1"}, False), ({"MOCK_BAD_ARCHIVE": "1"}, False), ({"MOCK_AUMID": "org.focusforge.app"}, False), ({"MOCK_AUMID": "absent"}, False), ({"MOCK_GUI_CONSOLE": "1"}, False), ({"MOCK_CRT_IMPORT": "VCRUNTIME140.dll"}, False)):
             shutil.rmtree(root / "symbols", ignore_errors=True)
             shutil.copytree(template, root / "symbols")
@@ -1856,6 +1882,34 @@ if ($env:MOCK_BAD_ARCHIVE) { Add-Content (Get-ChildItem (Join-Path $PSScriptRoot
             assert not (root / "program-files/FocusForge").exists()
             assert not (root / "program-data/Microsoft/Windows/Start Menu/Programs/FocusForge/FocusForge.lnk").exists()
         assert invocations.read_text().splitlines()[:2] == ["focusforge-cli.exe:1:algorithms", "focusforge-gui.exe:0:"]
+        for mutation, message in (
+            ({"MOCK_PORTABLE": "good"}, ""),
+            ({"MOCK_PORTABLE": "extra"}, "portable ZIP must hold exactly"),
+            ({"MOCK_PORTABLE": "missing"}, "portable ZIP must hold exactly"),
+            ({"MOCK_PORTABLE": "differs"}, "portable focusforge-gui.exe differs"),
+            ({"MOCK_PORTABLE": "good", "MOCK_IDENTITY_FAIL": "1"}, "portable PE and archived PDB identity mismatch"),
+            ({"MOCK_PORTABLE": "good", "MOCK_SMOKE_FAIL": "1"}, "portable CLI smoke failed"),
+        ):
+            shutil.rmtree(root / "symbols", ignore_errors=True)
+            shutil.copytree(template, root / "symbols")
+            smoke_log.unlink(missing_ok=True); identity_log.unlink(missing_ok=True)
+            shutil.rmtree(root / ".scratch/check-package-windows", ignore_errors=True)
+            result = subprocess.run([pwsh, "-NoProfile", "-File", str(runner), str(checker_copy), "mock.msi"], text=True, capture_output=True, env=env | mutation)
+            assert (result.returncode == 0) == (not message), (mutation, result.stdout, result.stderr)
+            if message:
+                assert message in result.stderr, (mutation, result.stderr)
+                # A refused ZIP stops the check before anything is installed.
+                assert "mock msiexec /i" not in result.stdout, (mutation, result.stdout)
+                continue
+            (logs,) = (root / ".scratch/check-package-windows").iterdir()
+            unpacked = logs / "portable copy" / f"FocusForge-{VERSION}-x86_64-portable"
+            before_install = result.stdout.split("mock msiexec /i")[0]
+            for command in (f"{unpacked}/focusforge-cli.exe --version", f"{unpacked}/focusforge-cli.exe --help", f"smoke-release.sh {unpacked}/focusforge-cli.exe", f"{unpacked}/focusforge-gui.exe --exit-after 3000"):
+                assert command in before_install, (command, result.stdout)
+            assert smoke_log.read_text().splitlines() == [f"absent|{unpacked}/focusforge-cli.exe", f"installed|{root}/program-files/FocusForge/focusforge-cli.exe"]
+            assert f"{unpacked}/focusforge-gui.exe," in identity_log.read_text().splitlines()[0]
+            assert (logs / "portable/smoke").is_dir() and (logs / "portable/launch.png").is_file()
+            assert (logs / "smoke").is_dir() and (logs / "launch.png").is_file()
 
 
 def smoke_callers() -> None:
@@ -1866,7 +1920,7 @@ def smoke_callers() -> None:
     assert '"$tree/bin/focusforge-cli"' in linux and '"/usr/bin/focusforge-cli"' in linux
     assert 'tools/smoke-release.sh" "$app/Contents/MacOS/focusforge-cli"' in macos
     assert "cygpath -u \"$1\"" in windows and "cygpath -u \"$2\"" in windows and "cygpath -u \"$3\"" in windows
-    assert "if ($LASTEXITCODE -ne 0) { throw 'installed CLI smoke failed' }" in windows
+    assert 'if ($LASTEXITCODE -ne 0) { throw "$Label CLI smoke failed" }' in windows
     diagnostics_path = ".scratch/package-macos-diagnostics/"
     assert diagnostics_path.rstrip("/") in (ROOT / "tools/package-macos.sh").read_text()
 

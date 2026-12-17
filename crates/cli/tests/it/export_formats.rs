@@ -217,7 +217,7 @@ fn build_oversized(name: &str) -> (common::TmpDir, PathBuf) {
 
 /// Reassembles a plain 16-bit TIFF (any compression `segment.rs` accepts)
 /// into one row-major sample array, through `core`'s own segment decoder.
-fn read_full_16bit(path: &Path, width: u32, height: u32, spp: u32) -> Vec<u16> {
+pub(crate) fn read_full_16bit(path: &Path, width: u32, height: u32, spp: u32) -> Vec<u16> {
     let reader = TiffSegmentReader::open(path).unwrap();
     assert_eq!(reader.header().width, width);
     assert_eq!(reader.header().height, height);

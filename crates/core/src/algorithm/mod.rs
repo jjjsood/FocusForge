@@ -20,7 +20,7 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::display::preview::AlignedFrameSink;
-use crate::gpu::AlignBackend;
+use crate::gpu::{AlignBackend, FuseMethod};
 pub use crate::params::StackContext;
 use crate::params::{ParamDesc, ParamValue, ParamValues};
 use crate::tile::plan::TileSupport;
@@ -56,8 +56,14 @@ pub struct TileOutput<S = u16> {
 pub enum Sharpness {
     /// The best windowed score itself.
     Score(Vec<f32>),
-    /// The best of `score ^ exponent`, the weight a blending algorithm keeps.
-    Weight { weights: Vec<f64>, exponent: f64 },
+    /// The best of `(score * scale) ^ exponent`, the weight a blending
+    /// algorithm keeps. `scale` is the power of two the score is multiplied
+    /// by before the exponent.
+    Weight {
+        weights: Vec<f64>,
+        exponent: f64,
+        scale: f64,
+    },
 }
 
 impl Sharpness {
@@ -66,12 +72,16 @@ impl Sharpness {
     pub fn score(&self, pixel: usize) -> f64 {
         match self {
             Sharpness::Score(scores) => f64::from(scores[pixel]),
-            Sharpness::Weight { weights, exponent } => {
+            Sharpness::Weight {
+                weights,
+                exponent,
+                scale,
+            } => {
                 let weight = weights[pixel];
                 // `powf(-inf, 1 / exponent)` is `+inf`, so the ineligible
                 // marker is tested before the map-back.
                 if weight >= 0.0 {
-                    weight.powf(exponent.recip())
+                    weight.powf(exponent.recip()) / scale
                 } else {
                     f64::NEG_INFINITY
                 }
@@ -92,6 +102,7 @@ impl Sharpness {
 pub struct TileCtx<'a> {
     rect: Rect,
     backing: Backing<'a>,
+    warp_cone: Option<Rect>,
     frames_read: AtomicUsize,
 }
 
@@ -125,6 +136,7 @@ impl<'a> TileCtx<'a> {
                 tiles,
                 coverage: &[],
             },
+            warp_cone: None,
             frames_read: AtomicUsize::new(0),
         }
     }
@@ -145,8 +157,26 @@ impl<'a> TileCtx<'a> {
                 samples_per_pixel,
                 reader,
             },
+            warp_cone: None,
             frames_read: AtomicUsize::new(0),
         }
+    }
+
+    /// Has an on-demand context ask its reader to warp only `cone`, which
+    /// lies inside [`Self::rect`] ([`ReadReq::warp_within`]). A resident
+    /// context has nothing to warp and ignores it.
+    pub fn warp_within(self, cone: Rect) -> Self {
+        TileCtx {
+            warp_cone: Some(cone),
+            ..self
+        }
+    }
+
+    /// The read of frame `f`'s whole rect with its coverage, warped only
+    /// within the cone when there is one.
+    fn on_demand_req(&self, f: usize) -> ReadReq {
+        let req = ReadReq::plain(f, self.rect).covered();
+        self.warp_cone.map_or(req, |cone| req.warp_within(cone))
     }
 
     /// Attaches per-frame coverage masks to a context built by [`Self::new`],
@@ -234,10 +264,8 @@ impl<'a> TileCtx<'a> {
                 );
                 record_timing(TimingCounter::AllocationOperations, 1);
                 for f in 0..*frame_count {
-                    let coverage = reader.read(
-                        ReadReq::plain(f, self.rect).covered(),
-                        ReadBuf::U16(&mut tile.samples),
-                    )?;
+                    let coverage =
+                        reader.read(self.on_demand_req(f), ReadBuf::U16(&mut tile.samples))?;
                     self.frames_read.fetch_add(1, Ordering::Relaxed);
                     visit(f, &tile, coverage.as_deref())?;
                 }
@@ -262,13 +290,41 @@ impl<'a> TileCtx<'a> {
     /// tiles for `f32`), and valid only for the call, as is the mask.
     pub fn for_each_frame_as<S: Sample>(
         &self,
+        visit: impl FnMut(usize, &[S], Option<&[bool]>) -> Result<(), AlgorithmError>,
+    ) -> Result<(), AlgorithmError> {
+        self.visit_frames(0..self.frame_count(), visit)
+    }
+
+    /// [`Self::for_each_frame_as`] over only the `frames` listed, which must
+    /// ascend strictly; the others are never read. A frame past the last one
+    /// is [`AlgorithmError::FrameOutOfRange`], reported before any is read.
+    pub fn for_each_listed_frame_as<S: Sample>(
+        &self,
+        frames: &[usize],
+        visit: impl FnMut(usize, &[S], Option<&[bool]>) -> Result<(), AlgorithmError>,
+    ) -> Result<(), AlgorithmError> {
+        debug_assert!(
+            frames.windows(2).all(|pair| pair[0] < pair[1]),
+            "listed frames must ascend strictly"
+        );
+        let frame_count = self.frame_count();
+        if let Some(&frame) = frames.iter().find(|&&frame| frame >= frame_count) {
+            return Err(AlgorithmError::FrameOutOfRange { frame, frame_count });
+        }
+        self.visit_frames(frames.iter().copied(), visit)
+    }
+
+    /// Visits `frames`, each below [`Self::frame_count`], in the given order.
+    fn visit_frames<S: Sample>(
+        &self,
+        frames: impl Iterator<Item = usize>,
         mut visit: impl FnMut(usize, &[S], Option<&[bool]>) -> Result<(), AlgorithmError>,
     ) -> Result<(), AlgorithmError> {
         match &self.backing {
             Backing::Resident { tiles, coverage } => {
-                for (f, tile) in tiles.iter().enumerate() {
+                for f in frames {
                     self.frames_read.fetch_add(1, Ordering::Relaxed);
-                    let samples = S::from_u16(&tile.samples);
+                    let samples = S::from_u16(&tiles[f].samples);
                     visit(
                         f,
                         &samples,
@@ -277,9 +333,9 @@ impl<'a> TileCtx<'a> {
                 }
             }
             Backing::OnDemand {
-                frame_count,
                 samples_per_pixel,
                 reader,
+                ..
             } => {
                 let len = self.rect.width as usize
                     * self.rect.height as usize
@@ -290,9 +346,8 @@ impl<'a> TileCtx<'a> {
                     (samples.capacity() * std::mem::size_of::<S>()) as u64,
                 );
                 record_timing(TimingCounter::AllocationOperations, 1);
-                for f in 0..*frame_count {
-                    let coverage = reader
-                        .read(ReadReq::plain(f, self.rect).covered(), S::buf(&mut samples))?;
+                for f in frames {
+                    let coverage = reader.read(self.on_demand_req(f), S::buf(&mut samples))?;
                     self.frames_read.fetch_add(1, Ordering::Relaxed);
                     visit(f, &samples, coverage.as_deref())?;
                 }
@@ -301,8 +356,7 @@ impl<'a> TileCtx<'a> {
         Ok(())
     }
 
-    /// How many frame-tiles [`Self::for_each_frame_as`] has produced so far,
-    /// across every call.
+    /// How many frame-tiles the visits have produced so far, across every call.
     pub fn frames_read(&self) -> usize {
         self.frames_read.load(Ordering::Relaxed)
     }
@@ -324,6 +378,10 @@ pub struct ReadReq {
     pub gain: Option<u32>,
     /// Also report which pixels carry real samples. Takes no step and no gain.
     pub coverage: bool,
+    /// The part of `rect` a warping reader warps; the rest reads as zero and
+    /// covered. Readers that do not warp ignore it and read all of `rect`.
+    /// Takes no step.
+    pub warp_cone: Option<Rect>,
 }
 
 impl ReadReq {
@@ -336,6 +394,15 @@ impl ReadReq {
             samples_per_pixel: 0,
             gain: None,
             coverage: false,
+            warp_cone: None,
+        }
+    }
+
+    /// Asks a warping reader to warp only `cone`, which lies inside `rect`.
+    pub fn warp_within(self, cone: Rect) -> Self {
+        ReadReq {
+            warp_cone: Some(cone),
+            ..self
         }
     }
 
@@ -367,6 +434,18 @@ impl ReadReq {
                 algorithm: "read".to_string(),
                 detail: "a coverage request takes no step and no gain".to_string(),
             });
+        }
+        if let Some(cone) = self.warp_cone {
+            let inside = cone.x >= self.rect.x
+                && cone.y >= self.rect.y
+                && cone.x + cone.width <= self.rect.x + self.rect.width
+                && cone.y + cone.height <= self.rect.y + self.rect.height;
+            if !inside || self.step.get() > 1 {
+                return Err(AlgorithmError::Failed {
+                    algorithm: "read".to_string(),
+                    detail: "a warp cone lies inside the rect and takes no step".to_string(),
+                });
+            }
         }
         Ok(())
     }
@@ -485,6 +564,7 @@ pub fn derived_read<R: TileReader + ?Sized>(
         samples_per_pixel: spp,
         gain,
         coverage,
+        warp_cone: _,
     } = req;
     if step.get() > 1 {
         let row = |rect| ReadReq {
@@ -758,6 +838,14 @@ pub trait StackAlgorithm: Send + Sync + 'static {
         )
     }
 
+    /// The method a GPU backend fuses a tile with for the resolved `cfg`,
+    /// carrying the parameters its device kernels need; `None`, the default,
+    /// for an algorithm with no device path, which then runs on the host
+    /// whatever backend the run holds.
+    fn device_method(&self, _cfg: &ParamValues) -> Option<FuseMethod> {
+        None
+    }
+
     /// Heap bytes per pixel of the read rect that one `fuse` call keeps live
     /// beyond the frame-tile and coverage mask the scheduler already counts:
     /// accumulators, per-frame planes and output, for `samples_per_pixel`
@@ -778,6 +866,14 @@ pub trait StackAlgorithm: Send + Sync + 'static {
     /// `cfg` and `samples_per_pixel`, which fixes the heat scale of a whole
     /// run. `None`, the default, means the algorithm offers no sharpness view.
     fn heat_scale(&self, _cfg: &ParamValues, _samples_per_pixel: u32) -> Option<f64> {
+        None
+    }
+
+    /// Why the resolved `cfg` cannot run on a
+    /// [`TileBackend`](crate::gpu::TileBackend), as the notice a run raises
+    /// when it keeps to the host instead. `None`, the default: no setting
+    /// needs the host.
+    fn host_only(&self, _cfg: &ParamValues) -> Option<String> {
         None
     }
 }
@@ -960,6 +1056,7 @@ mod tests {
                     ParamValue::Float(ctx.frame_count as f64)
                 })),
                 host_default: None,
+                enabled_by: None,
                 stack_max: None,
             },
             ParamDesc {
@@ -982,6 +1079,7 @@ mod tests {
                 advanced: false,
                 auto: None,
                 host_default: None,
+                enabled_by: None,
                 stack_max: None,
             },
         ]
@@ -1294,6 +1392,89 @@ mod tests {
     }
 
     #[test]
+    fn tile_ctx_subset_visit_reads_only_the_listed_frames_ascending() {
+        let rect = Rect::new(3, 5, 37, 23);
+        let frame_count = 5;
+        let len = (rect.width * rect.height) as usize;
+        let tiles: Vec<Tile> = (0..frame_count)
+            .map(|f| {
+                let mut samples = vec![0u16; len];
+                MaskedReader
+                    .read(ReadReq::plain(f, rect), ReadBuf::U16(&mut samples))
+                    .unwrap();
+                Tile {
+                    rect,
+                    samples_per_pixel: 1,
+                    samples,
+                }
+            })
+            .collect();
+        let coverage: Vec<Option<Vec<bool>>> = (0..frame_count)
+            .map(|f| {
+                MaskedReader
+                    .read(
+                        ReadReq::plain(f, rect).covered(),
+                        ReadBuf::U16(&mut vec![0u16; len]),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let resident = TileCtx::new(rect, &tiles).with_coverage(&coverage);
+        let on_demand = TileCtx::on_demand(rect, frame_count, 1, &MaskedReader);
+
+        type Seen = Vec<(usize, Vec<f32>, Option<Vec<bool>>)>;
+        let listed = [1, 3, 4];
+        let collect = |ctx: &TileCtx<'_>, frames: &[usize]| -> Seen {
+            let mut seen = Seen::new();
+            ctx.for_each_listed_frame_as::<f32>(frames, |f, samples, covered| {
+                seen.push((f, samples.to_vec(), covered.map(<[bool]>::to_vec)));
+                Ok(())
+            })
+            .unwrap();
+            seen
+        };
+        let mut every = Seen::new();
+        resident
+            .for_each_frame_as::<f32>(|f, samples, covered| {
+                every.push((f, samples.to_vec(), covered.map(<[bool]>::to_vec)));
+                Ok(())
+            })
+            .unwrap();
+        let expected: Seen = every
+            .into_iter()
+            .filter(|(f, ..)| listed.contains(f))
+            .collect();
+
+        let (from_resident, from_on_demand) =
+            (collect(&resident, &listed), collect(&on_demand, &listed));
+        assert_eq!(from_resident, expected);
+        assert_eq!(from_on_demand, expected);
+        assert!(expected[0].2.is_some() && expected[1].2.is_none());
+        assert_eq!(resident.frames_read(), frame_count + listed.len());
+        assert_eq!(on_demand.frames_read(), listed.len());
+
+        assert!(collect(&on_demand, &[]).is_empty());
+        assert_eq!(on_demand.frames_read(), listed.len());
+
+        for ctx in [&resident, &on_demand] {
+            let before = ctx.frames_read();
+            let err = ctx
+                .for_each_listed_frame_as::<u16>(&[1, frame_count], |_, _, _| Ok(()))
+                .expect_err("a listed frame past the end is rejected");
+            assert!(matches!(
+                err,
+                AlgorithmError::FrameOutOfRange { frame, frame_count: n }
+                    if frame == frame_count && n == frame_count
+            ));
+            assert_eq!(
+                ctx.frames_read(),
+                before,
+                "no frame is read before the check"
+            );
+        }
+    }
+
+    #[test]
     fn on_demand_visits_every_frame_in_order_with_its_coverage() {
         let rect = Rect::new(3, 5, 37, 23);
         let frame_count = 4;
@@ -1481,15 +1662,29 @@ mod tests {
         assert_eq!(score.score(0), 3.5);
         assert_eq!(score.score(1), f64::NEG_INFINITY);
 
-        let weight = Sharpness::Weight {
-            weights: vec![81.0, 0.0, f64::NEG_INFINITY, f64::NAN, -2.0],
-            exponent: 4.0,
-        };
-        assert!((weight.score(0) - 3.0).abs() < 1e-12);
-        assert_eq!(weight.score(1), 0.0);
-        // `powf(-inf, 1/e)` is `+inf`; an uncovered pixel must stay cold.
-        assert_eq!(weight.score(2), f64::NEG_INFINITY);
-        assert_eq!(weight.score(3), f64::NEG_INFINITY);
-        assert_eq!(weight.score(4), f64::NEG_INFINITY);
+        for scale in [1.0, 2.0f64.powi(-13), 2.0f64.powi(40)] {
+            // A weight of `(3 * scale)^4`: the map-back returns the score 3.
+            let weight = Sharpness::Weight {
+                weights: vec![
+                    (3.0 * scale).powi(4),
+                    0.0,
+                    f64::NEG_INFINITY,
+                    f64::NAN,
+                    -2.0,
+                ],
+                exponent: 4.0,
+                scale,
+            };
+            assert!(
+                (weight.score(0) - 3.0).abs() < 3.0 * 1e-6,
+                "scale {scale}: {}",
+                weight.score(0)
+            );
+            assert_eq!(weight.score(1), 0.0);
+            // `powf(-inf, 1/e)` is `+inf`; an uncovered pixel must stay cold.
+            assert_eq!(weight.score(2), f64::NEG_INFINITY);
+            assert_eq!(weight.score(3), f64::NEG_INFINITY);
+            assert_eq!(weight.score(4), f64::NEG_INFINITY);
+        }
     }
 }

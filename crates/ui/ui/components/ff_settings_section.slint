@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// A settings section: a flat uppercase heading over a stack of rows.
+// A settings section: a flat heading over a stack of rows.
 
+import { ShellGeometry } from "../geometry.slint";
 import { FFSectionHeading } from "ff_section_heading.slint";
 
 export component FFSettingsSection inherits VerticalLayout {
     in property <string> heading: "";
     spacing: 0px;
 
-    FFSectionHeading {
-        flat: true;
-        label: root.heading;
+    Rectangle {
+        height: ShellGeometry.settings-heading-height;
+
+        FFSectionHeading {
+            y: ShellGeometry.settings-heading-drop;
+            flat: true;
+            label: root.heading;
+        }
     }
 
     @children

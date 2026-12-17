@@ -5,9 +5,15 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFFocusOutline } from "ff_focus_outline.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFField inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
     in property <string> text: "";
+    // Muted text drawn while `text` is empty and the field is not editable.
+    in property <string> placeholder: "";
     in property <bool> hovered: false;
     in property <bool> focused: false;
     in property <bool> disabled: false;
@@ -21,28 +27,34 @@ export component FFField inherits Rectangle {
     in property <string> unit: "";
     // Typed into rather than displayed; `edited` carries the whole text per keystroke.
     in property <bool> editable: false;
+    // A field inside a floating bar: `radius-small` corners, faded when disabled.
+    in property <bool> bar: false;
     callback edited(string);
 
     height: ShellGeometry.field-height;
-    border-radius: Theme.radius-sm;
+    border-radius: root.bar ? Theme.radius-small : Theme.radius-field;
     border-width: 1px;
-    border-color: root.invalid ? Theme.status-failure : root.focused ? Theme.accent-default : Theme.border-default;
+    border-color: (root.invalid ? Theme.status-failure : Theme.field-border)
+        .transparentize(root.bar ? 0.5 * root.disabled-mix : 0.0);
     property <color> fill: root.hovered ? Theme.surface-hover : root.recessed ? Theme.surface-base
-        : root.surface == "raised" ? Theme.surface-raised : Theme.surface-overlay;
+        : root.surface == "raised" ? Theme.surface-raised : Theme.field-fill;
     // 0 enabled, 1 disabled: the colours that differ fade along it.
     out property <float> disabled-mix: root.disabled ? 1.0 : 0.0;
+    // Where the text would end at its full width.
+    out property <length> text-end: Theme.space-2 + input.preferred-width;
     animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
     property <color> text-color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
     property <length> text-width: root.width - 2 * Theme.space-2
         - (root.unit != "" ? unit-text.preferred-width + Theme.space-2 : 0px);
-    background: Theme.surface-disabled.mix(root.fill, root.disabled-mix);
+    background: root.bar ? root.fill.transparentize(0.5 * root.disabled-mix)
+        : Theme.surface-disabled.mix(root.fill, root.disabled-mix);
 
     if !root.editable: Text {
         x: Theme.space-2;
         width: root.text-width;
         height: 100%;
-        text: root.text;
-        color: root.text-color;
+        text: root.text != "" ? root.text : root.placeholder;
+        color: root.text != "" ? root.text-color : Theme.text-disabled.mix(Theme.text-muted, root.disabled-mix);
         font-size: Theme.text-value.size;
         font-weight: Theme.text-value.weight;
         horizontal-alignment: root.text-alignment;
@@ -95,6 +107,13 @@ export component FFField inherits Rectangle {
         font-weight: Theme.text-body.weight;
         vertical-alignment: center;
     }
+    if root.focused: FFFocusOutline {
+        radius: root.bar ? Theme.radius-small : Theme.radius-field;
+    }
     // A user edit replaces the text binding; a pushed text still lands.
     changed text => { input.text = root.text; }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
+    }
 }

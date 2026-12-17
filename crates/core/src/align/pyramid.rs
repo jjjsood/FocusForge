@@ -201,11 +201,34 @@ impl AlignPyramid {
     /// follow with [`gaussian_levels`]. Each level is bit-identical to a
     /// whole-frame `reduce` chain's. `depth == 0` reads nothing.
     pub fn stream<S: Sample, E>(
+        extent: (u32, u32, u32),
+        depth: u32,
+        band_rows: u32,
+        read: impl FnMut(Rect, &mut [S]) -> Result<(), E>,
+    ) -> Result<Self, StreamError<E>> {
+        Self::stream_with_window(extent, depth, band_rows, None, read).map(|(pyramid, _)| pyramid)
+    }
+
+    /// [`Self::stream`], also returning the luma of `window`, a rect inside
+    /// the frame, taken from the rows the stream reads anyway: the plane
+    /// [`LumaAssembler`] gives for that rect, with no second read. `None` when
+    /// no window is asked for, and for `depth == 0`, which reads nothing.
+    pub fn stream_with_window<S: Sample, E>(
         (width, height, spp): (u32, u32, u32),
         depth: u32,
         band_rows: u32,
+        window: Option<Rect>,
         mut read: impl FnMut(Rect, &mut [S]) -> Result<(), E>,
-    ) -> Result<Self, StreamError<E>> {
+    ) -> Result<(Self, Option<Plane>), StreamError<E>> {
+        if let Some(w) = window {
+            assert!(
+                w.width > 0
+                    && w.height > 0
+                    && w.x.checked_add(w.width).is_some_and(|x| x <= width)
+                    && w.y.checked_add(w.height).is_some_and(|y| y <= height),
+                "the luma window {w:?} lies inside the {width}x{height} frame"
+            );
+        }
         if width == 0 || height == 0 {
             return Err(StreamError::Pyramid(PyramidError::EmptyExtent {
                 width,
@@ -222,11 +245,12 @@ impl AlignPyramid {
             }));
         }
         if depth == 0 {
-            return Ok(AlignPyramid {
+            let empty = AlignPyramid {
                 levels: Vec::new(),
                 width,
                 height,
-            });
+            };
+            return Ok((empty, None));
         }
 
         let (w1, h1) = (width.div_ceil(2), height.div_ceil(2));
@@ -241,11 +265,14 @@ impl AlignPyramid {
         let mut raw = vec![S::default(); (2 * band_rows + 3).min(height) as usize * wu * spp_u];
         let mut ring = vec![0.0f32; (2 * band_rows + 5).min(height) as usize * w1u];
         let mut luma_buf = vec![0.0f32; wu];
+        let mut window_luma = window.map(|w| vec![0.0f32; w.width as usize * w.height as usize]);
         record_timing(
             TimingCounter::AllocationBytes,
             (raw.capacity() * std::mem::size_of::<S>()
-                + (ring.capacity() + luma_buf.capacity()) * std::mem::size_of::<f32>())
-                as u64,
+                + (ring.capacity()
+                    + luma_buf.capacity()
+                    + window_luma.as_ref().map_or(0, Vec::capacity))
+                    * std::mem::size_of::<f32>()) as u64,
         );
         record_timing(TimingCounter::AllocationOperations, 1);
 
@@ -268,6 +295,14 @@ impl AlignPyramid {
                 read(Rect::new(0, start, width, new_rows), rows).map_err(StreamError::Read)?;
                 for (i, raw_row) in rows.chunks_exact(wu * spp_u).enumerate() {
                     luma_row(raw_row, spp_u, &mut luma_buf);
+                    if let (Some(w), Some(out)) = (window, window_luma.as_mut()) {
+                        let y = start + i as u32;
+                        if (w.y..w.y + w.height).contains(&y) {
+                            let from = w.x as usize;
+                            out[(y - w.y) as usize * w.width as usize..][..w.width as usize]
+                                .copy_from_slice(&luma_buf[from..from + w.width as usize]);
+                        }
+                    }
                     reduce_row(&luma_buf, &mut ring[(kept as usize + i) * w1u..][..w1u]);
                 }
             }
@@ -288,11 +323,18 @@ impl AlignPyramid {
 
         let level1 = Plane::from_f32_vec(level1, w1, h1, 1).map_err(StreamError::Pyramid)?;
         let levels = gaussian_levels(level1, depth - 1).map_err(StreamError::Pyramid)?;
-        Ok(AlignPyramid {
+        let pyramid = AlignPyramid {
             levels,
             width,
             height,
-        })
+        };
+        let window_plane = match (window, window_luma) {
+            (Some(w), Some(data)) => Some(
+                Plane::from_f32_vec(data, w.width, w.height, 1).map_err(StreamError::Pyramid)?,
+            ),
+            _ => None,
+        };
+        Ok((pyramid, window_plane))
     }
 
     /// Level `k`, `1 <= k <= depth`.
@@ -623,6 +665,148 @@ mod tests {
         });
         assert!(matches!(result, Err(StreamError::Read("disk"))));
         assert_eq!(calls, 2, "no read follows the failed one");
+    }
+
+    /// The `window` rect of the interleaved `frame`, through `LumaAssembler`.
+    fn assembled_window<S: Sample>(frame: &[S], (width, spp): (u32, u32), window: Rect) -> Plane {
+        let (w, s) = (width as usize, spp as usize);
+        let samples: Vec<S> = (window.y..window.y + window.height)
+            .flat_map(|y| {
+                let start = (y as usize * w + window.x as usize) * s;
+                frame[start..start + window.width as usize * s]
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let mut assembler = LumaAssembler::new(window.width, window.height);
+        let local = Rect::new(0, 0, window.width, window.height);
+        assembler.push_samples(local, spp, &samples).unwrap();
+        assembler.finish().unwrap()
+    }
+
+    fn bits(data: &[f32]) -> Vec<u32> {
+        data.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn streamed_window_equals_the_assembled_luma_window() {
+        let (width, height) = (37u32, 29u32);
+        let band_rows = 3;
+        let depth = max_levels(width, height).min(3);
+        let windows = [
+            Rect::new(3, 0, 20, 6),
+            Rect::new(10, 20, 27, 9),
+            Rect::new(5, 8, 30, 10),
+            Rect::new(0, 0, width, height),
+            Rect::new(36, 28, 1, 1),
+        ];
+        for spp in [1u32, 3, 4] {
+            let count = width as usize * height as usize * spp as usize;
+            let narrow = noise(width, height, spp, u64::from(spp));
+            let wide = awkward_f32(count, u64::from(spp));
+            for window in windows {
+                let tag = format!("spp {spp} window {window:?}");
+                let mut reads = Vec::new();
+                let (windowed, plane) = AlignPyramid::stream_with_window(
+                    (width, height, spp),
+                    depth,
+                    band_rows,
+                    Some(window),
+                    |rect, out: &mut [u16]| -> Result<(), ()> {
+                        reads.push(rect);
+                        read_from(&narrow, (width, spp))(rect, out)
+                    },
+                )
+                .unwrap_or_else(|_| panic!("u16 {tag}"));
+                let plain = AlignPyramid::stream(
+                    (width, height, spp),
+                    depth,
+                    band_rows,
+                    read_from(&narrow, (width, spp)),
+                )
+                .unwrap();
+                for k in 1..=depth as usize {
+                    assert_eq!(
+                        bits(windowed.level(k).data()),
+                        bits(plain.level(k).data()),
+                        "u16 {tag} level {k}"
+                    );
+                }
+                let want = assembled_window(&narrow, (width, spp), window);
+                let plane = plane.expect("a window was asked for");
+                assert_eq!(
+                    (plane.width(), plane.height()),
+                    (window.width, window.height)
+                );
+                assert_eq!(bits(plane.data()), bits(want.data()), "u16 {tag}");
+                let rows: u32 = reads.iter().map(|r| r.height).sum();
+                assert_eq!(rows, height, "u16 {tag}: every row read once");
+
+                let row = width as usize * spp as usize;
+                let (windowed, plane) = AlignPyramid::stream_with_window::<f32, ()>(
+                    (width, height, spp),
+                    depth,
+                    band_rows,
+                    Some(window),
+                    |rect, out| {
+                        out.copy_from_slice(&wide[rect.y as usize * row..][..out.len()]);
+                        Ok(())
+                    },
+                )
+                .unwrap_or_else(|_| panic!("f32 {tag}"));
+                let plain = AlignPyramid::stream::<f32, ()>(
+                    (width, height, spp),
+                    depth,
+                    band_rows,
+                    |rect, out| {
+                        out.copy_from_slice(&wide[rect.y as usize * row..][..out.len()]);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                for k in 1..=depth as usize {
+                    assert_eq!(
+                        bits(windowed.level(k).data()),
+                        bits(plain.level(k).data()),
+                        "f32 {tag} level {k}"
+                    );
+                }
+                let want = assembled_window(&wide, (width, spp), window);
+                assert_eq!(
+                    bits(plane.expect("a window was asked for").data()),
+                    bits(want.data()),
+                    "f32 {tag}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_window_is_asked_for_none_is_returned() {
+        let samples = noise(16, 16, 1, 3);
+        let (_, plane) =
+            AlignPyramid::stream_with_window((16, 16, 1), 1, 4, None, read_from(&samples, (16, 1)))
+                .unwrap();
+        assert!(plane.is_none());
+    }
+
+    #[test]
+    fn a_failing_band_inside_the_window_returns_the_read_error() {
+        let result = AlignPyramid::stream_with_window(
+            (13, 40, 1),
+            1,
+            2,
+            Some(Rect::new(2, 10, 8, 12)),
+            |rect: Rect, out: &mut [u16]| {
+                out.fill(1);
+                if rect.y + rect.height > 12 {
+                    Err("disk")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(result, Err(StreamError::Read("disk"))));
     }
 
     #[test]

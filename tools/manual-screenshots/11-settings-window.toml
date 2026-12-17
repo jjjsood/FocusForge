@@ -2,7 +2,8 @@
 # Diagnostics sub-chapter (docs/guide/diagnostics.md).
 #
 # Every shot except the first is cropped to the settings panel. The storage
-# shot sets HOME to its own scratch folder so the paths read "~/...". The
+# shot types sample paths into the four folder fields, without committing
+# them, so the picture carries no path of the machine that took it. The
 # bundle shots write only into their own scratch data folder.
 
 [[shot]]
@@ -10,7 +11,7 @@ name  = "settings-window"
 args  = ["--open", "fixtures/mantis-512/frames"]
 steps = [
   ["wait-id", "FFToolbar::fuse-button"],
-  ["wait-text", "8 frames"],
+  ["wait-text", "0 excluded"],
   ["click-id", "FFIconBar::settings"],
   ["wait-id", "AppWindow::settings-modal"],
   ["pause", "1500"],
@@ -20,7 +21,7 @@ out   = "assets/manual/settings-window/settings-window.png"
 [[shot]]
 name  = "settings-performance"
 args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "performance"]
-steps = [["wait-id", "AppWindow::settings-modal"], ["wait-text", "Not probed yet"], ["pause", "800"]]
+steps = [["wait-id", "AppWindow::settings-modal"], ["wait-text", "Not known yet"], ["pause", "800"]]
 out   = "assets/manual/settings-window/settings-performance.png"
 crop  = "FFModalPanel::panel"
 pad   = 8
@@ -30,7 +31,7 @@ name  = "settings-cap-over-maximum"
 args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "performance"]
 steps = [
   ["wait-id", "AppWindow::settings-modal"],
-  ["wait-text", "Not probed yet"],
+  ["wait-text", "Not known yet"],
   ["click-id", "FFTextField::input", "0"],
   ["key", "Backspace"], ["key", "Backspace"], ["key", "Backspace"],
   ["key", "Backspace"], ["key", "Backspace"], ["key", "Backspace"],
@@ -48,7 +49,7 @@ args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "appearan
 steps = [
   ["wait-id", "AppWindow::settings-modal"],
   ["wait-text", "Show images as"],
-  ["click-id", "FFMenu::area"],
+  ["click-id", "FFMenu::area", "1"],
   ["wait-text", "Large previews"],
   ["pause", "800"],
 ]
@@ -59,8 +60,15 @@ pad   = 8
 [[shot]]
 name  = "settings-storage"
 args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "storage"]
-env   = { HOME = "{run}" }
-steps = [["wait-id", "AppWindow::settings-modal"], ["wait-text", "Clear cache"], ["pause", "800"]]
+steps = [
+  ["wait-id", "AppWindow::settings-modal"],
+  ["wait-text", "Clear cache"],
+  ["set-value", "FFTextField::input", "/home/alex/.config/focusforge", "0"],
+  ["set-value", "FFTextField::input", "/home/alex/.local/share/focusforge/logs", "1"],
+  ["set-value", "FFTextField::input", "/home/alex/.local/share/focusforge/crashes", "2"],
+  ["set-value", "FFTextField::input", "/home/alex/.local/share/focusforge/scratch", "3"],
+  ["pause", "800"],
+]
 out   = "assets/manual/settings-window/settings-storage.png"
 crop  = "FFModalPanel::panel"
 pad   = 8
@@ -68,7 +76,7 @@ pad   = 8
 [[shot]]
 name  = "settings-input-map"
 args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "input-map"]
-steps = [["wait-id", "AppWindow::settings-modal"], ["wait-text", "zoom-at-cursor"], ["pause", "800"]]
+steps = [["wait-id", "AppWindow::settings-modal"], ["wait-text", "Default shortcuts."], ["pause", "800"]]
 out   = "assets/manual/settings-window/settings-input-map.png"
 crop  = "FFModalPanel::panel"
 pad   = 8
@@ -82,7 +90,7 @@ name  = "settings-diagnostics"
 args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "diagnostics"]
 steps = [
   ["wait-id", "AppWindow::settings-modal"],
-  ["wait-text", "8 frames"],
+  ["wait-text", "0 excluded"],
   ["wait-text", "version.json"],
   ["pause", "2000"],
   ["drag-id", "FFManifestList::thumb", "942", "360"],
@@ -104,13 +112,14 @@ args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "diagnost
 data_seed = "seeds/minidump"
 steps = [
   ["wait-id", "AppWindow::settings-modal"],
-  ["wait-text", "8 frames"],
+  ["wait-gone", "AppWindow::toast", "30"],
+  ["wait-text", "0 excluded"],
   ["wait-text", "version.json"],
   ["click-id", "FFToggle::area", "1"],
   ["pause", "1500"],
   ["wait-text", "version.json"],
   ["drag-id", "FFManifestList::thumb", "942", "420"],
-  ["wait-text", "· not redacted"],
+  ["wait-text", "May contain private data."],
   ["click-id", "FFDiagnosticsPanel::dest-field"],
   ["pause", "500"],
   ["key", "End"],
@@ -128,7 +137,7 @@ name  = "settings-bundle-overwrite"
 args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "diagnostics"]
 steps = [
   ["wait-id", "AppWindow::settings-modal"],
-  ["wait-text", "8 frames"],
+  ["wait-text", "0 excluded"],
   ["wait-text", "version.json"],
   ["pause", "2000"],
   ["click-id", "FFDiagnosticsPanel::dest-field"],
@@ -136,10 +145,10 @@ steps = [
   ["set-value", "FFTextField::input", "{run}/data/focusforge/diagnostics/focusforge-diagnostics-attached-to-my-bug-report.zip", "0"],
   ["pause", "1000"],
   ["click-id", "FFDiagnosticsPanel::bundle-primary"],
-  ["wait-text", "Bundle created successfully.", "60"],
+  ["wait-text", "Saved.", "60"],
   ["pause", "1000"],
   ["set-value", "FFTextField::input", "{run}/data/focusforge/diagnostics/focusforge-diagnostics-attached-to-my-bug-report.zip", "0"],
-  ["wait-text", "This file already exists", "30"],
+  ["wait-text", "Replaces the existing file.", "30"],
   ["click-id", "FFDiagnosticsPanel::dest-field"],
   ["pause", "500"],
   ["key", "End"],
@@ -160,14 +169,15 @@ pad   = 8
 
 [[shot]]
 name  = "settings-about-newer"
-args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "about", "--update-notice-preview", "0.3.0"]
+args  = ["--open", "fixtures/mantis-512/frames", "--settings-section", "about", "--update-notice-preview", "0.4.0"]
 config = "seeds/updates/check-on.toml"
 steps = [
-  ["wait-id", "AppWindow::settings-modal"],
   ["wait-id", "AppWindow::toast"],
+  ["wait-id", "AppWindow::settings-modal"],
   ["wait-gone", "AppWindow::toast", "30"],
   ["click-label", "Check now"],
   ["wait-text", "is available."],
+  ["click-label", "Updates"],
   ["pause", "800"],
 ]
 out   = "assets/manual/settings-window/settings-about-newer.png"
@@ -176,7 +186,7 @@ pad   = 8
 
 [[shot]]
 name  = "update-notice"
-args  = ["--open", "fixtures/mantis-512/frames", "--update-notice-preview", "0.3.0"]
+args  = ["--open", "fixtures/mantis-512/frames", "--update-notice-preview", "0.4.0"]
 config = "seeds/updates/check-on.toml"
 steps = [["wait-id", "AppWindow::toast"], ["pause", "500"]]
 out   = "assets/manual/notifications/update-notice.png"

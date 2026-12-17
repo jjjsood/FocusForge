@@ -28,7 +28,7 @@ export component FFManifestList inherits Rectangle {
     width: 446px;
     height: 118px;
     background: Theme.surface-overlay;
-    border-radius: Theme.radius-sm;
+    border-radius: Theme.radius-small;
     border-width: 1px;
     border-color: Theme.border-default;
     clip: true;
@@ -104,7 +104,7 @@ export component FFManifestList inherits Rectangle {
         y: clip-area.y;
         width: 4px;
         height: clip-area.height;
-        // Half the bar's own width, not `radius-full`: a radius this far
+        // Half the bar's own width, not `radius-pill`: a radius this far
         // past half the thickness renders as a lens on a bar this thin.
         border-radius: self.width / 2;
         background: Theme.surface-raised;

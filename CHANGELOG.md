@@ -6,6 +6,56 @@ Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 
 ## [Unreleased]
 
+### Added
+
+- A portable Windows ZIP, `FocusForge-<version>-x86_64-portable.zip`: unpack it anywhere and start FocusForge without installing it or having administrator rights.
+- Stable releases are submitted to the winget community repository; once listed there, `winget install --id FocusForge.FocusForge -e` installs FocusForge on Windows for the current user, without administrator rights.
+- The new Live stack tab shoots a focus stack with a motorized rail: a WeMacro rail over USB or Bluetooth, a controller running GRBL or your own driver program. You move the rail and set the range there, start, pause and stop the run (`F8` stops the rail), and positions that came out soft are shot again.
+- With a Canon camera on your network (CCAPI) or a folder your camera uploads to, the Live stack tab shows the stack building up while you shoot.
+- Find range in the Live stack tab proposes where the stack starts and ends from a coarse sweep, and a turntable or second axis shoots one stack per position.
+- `focusforge-cli capture` runs a rail from the command line, and `focusforge-cli capture watch` stacks the frames that arrive in a folder.
+- The window is available in German, French, Spanish and Italian and follows your system language. Choose English under Settings → Appearance → Language to keep it as before.
+- Resting the pointer on a button, an icon or a setting's name says what it does.
+- The bottom bar has an overlay menu with Depth and a new Focus Peaking view, which tints the sharp areas of the result; `o` switches the overlay on and off and `Shift+O` changes the view.
+- A Range projection setting for Details, off by default, removes the dark ring or bright rim that can appear around a subject against a much darker or brighter background.
+- A Smooth featureless areas setting for Details and Focus map, off by default, calms noisy or patchy clear sky and out-of-focus background. Above 0 the fuse runs on the processor and takes longer.
+- Settings → Storage lets you choose the folders for settings, logs, crash reports and working files, and a full disk warning takes you there.
+- Click the Checkpoints heading to fold the list away and back.
+- Each card in the Projects overview shows when its frames were shot and what kind of capture they are, such as a focus bracket with its shot numbers, with a warning mark where FocusForge is unsure. After a folder opens as several projects, the overview opens by itself and a notification says so.
+- Drag one project card onto another in the Projects overview to merge the two, for example when one stack was split in two. Only stacks without a result or edits can be merged, and a message says why when a merge cannot happen.
+- `focusforge-cli stack <folder> --explain` lists every frame with what the camera recorded and why the folder was split where it was.
+- `focusforge-cli stack <folder> --image` writes the stacked picture directly, without a project.
+- `focusforge-gui --fuse <folder>` opens a folder and starts stacking it at once.
+- The `focusforge` package for Python (`pip install focusforge`) stacks folders, files and NumPy arrays from a script or a notebook.
+- Settings → Shortcuts lists the shortcuts by area (General, Stacking, Editor, Live) and lets you rebind them: click a row, press the new key, Apply; a key already in use is refused with the action that holds it. On macOS the key caps show ⌘, ⌥ and ⇧.
+
+### Changed
+
+- The window has a new, flatter look: the right panel and the bars sit flush with the window instead of floating, controls have rounder corners, labels and headings are in sentence case, and orange is kept for the main action, keyboard focus and switches that are on; Save checkpoint and Export image now sit together under the checkpoint list.
+- Stacking is faster, most on computers with integrated graphics. The graphics card now fuses with Soft transitions and Focus map as well as Details, and on integrated graphics the first run finds out whether the processor or the graphics card is quicker.
+- While a stack fuses, the picture fills in from the middle, so you see the subject first.
+- The sharpness card shown while a stack fuses is gone.
+- Many settings and messages are worded in everyday language, for example GPU processing is now Use graphics card and Host memory is now Memory (RAM).
+- A folder is split into stacks by the camera's own bracket and burst marks, the camera, lens and exposure settings, focus, file numbers and your shooting pace, not only by a pause of more than a minute. In-camera composites and single test shots are grouped on their own.
+- `focusforge-cli stack` no longer fuses a group of single test shots or in-camera composites unless you name it with `--only` or give `--groups`.
+- The step calculator and `focusforge-cli step-plan` take the overlap in percent instead of as a fraction: write `--set overlap=25` where you wrote `overlap=0.25`.
+- The proposed export file name ends with the stacking method, for example `orchid-laplacian.tif`.
+- FocusForge's GPL version 3 licence has additional terms: a modified version keeps the author attribution, is marked as modified and does not use the FocusForge name. The About tab and `focusforge-cli --version` show them; `-V` prints the version line only.
+
+### Fixed
+
+- A camera RAW frame shot in portrait is read upright, so such a stack comes out upright when you fuse it.
+- A stack no longer fails when the graphics card runs out of memory: it carries on with less at once or finishes on the processor, and a notification says so.
+- A pause or cancel pressed at the end of alignment is no longer ignored.
+- A RAW file that cannot be read no longer leaves a crash report behind.
+- After Save project you can go on retouching also when the frames were opened by a relative path, for example from a terminal.
+- Tab and Shift+Tab no longer reach controls behind Settings, a dialog or an overlay.
+- The source link on the About tab opens the repository page.
+- The first result stays centred while FocusForge asks whether to keep it.
+- Exported TIFFs of grey with alpha and RGBA stacks no longer make other programs warn about the extra channel.
+- A project whose frames have changed shows its result and source frame as soon as you choose Open anyway or Find frames….
+- A folder holding both TIFF and JPEG files is proposed as separate stacks instead of one that cannot be fused, and **Open as one project** is not offered for it.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

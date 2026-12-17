@@ -22,6 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t#]*$")
 FENCE = re.compile(r"^\s*(```|~~~)")
+EXPLICIT_ID = re.compile(r"\{#([\w-]+)\}$")  # mdBook heading attribute: `## Title {#id}`
 IMAGE = re.compile(r"!\[[^\]]*\]\(\s*<?([^)\s>]+)|<img\b[^>]*?\bsrc=[\"']([^\"']+)")
 LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 
@@ -52,6 +53,9 @@ def sections(page: Path) -> dict[str, list[str]]:
         if in_fence:
             continue
         if match := HEADING.match(line):
+            if explicit := EXPLICIT_ID.search(match.group(2)):
+                heads.append((len(match.group(1)), explicit.group(1), number))
+                continue
             base = heading_id(match.group(2))
             count = seen.get(base, 0)
             seen[base] = count + 1
@@ -108,11 +112,11 @@ def selftest() -> int:
         "# Title\n\n## Set the brush: Size, and Soft\n\n### Detail\n\n![a](img/a.png)\n\n"
         "## Repeat\n\n<img src=\"img/b.png\" alt=\"b\">\n\n## Repeat\n\n![c](img/c.png)\n\n"
         "## Shell\n\n```sh\n# a comment\n```\n\n![d](img/d.png)\n\n"
-        "## Bare\n\ntext only\n\n## Next\n\n![e](img/e.png)\n"
+        "## Bare\n\ntext only\n\n## Next\n\n![e](img/e.png)\n\n## New name {#old-name-kept}\n\n![a](img/a.png)\n"
     )
     clean = {
         "one": "Book: guide/p.md#set-the-brush-size-and-soft, guide/p.md#repeat, guide/p.md#repeat-1, guide/p.md#shell",
-        "two": "Book: guide/p.md#next",
+        "two": "Book: guide/p.md#next, guide/p.md#old-name-kept",
     }
     cases = {
         "no Book line": ({"one": "Guides: x.md"}, {}, ["one: expected exactly one Book: line, found 0"]),

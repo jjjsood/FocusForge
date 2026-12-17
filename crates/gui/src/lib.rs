@@ -117,6 +117,12 @@ pub mod job;
 /// types directly.
 pub mod notifications;
 
+/// The keys and values the window words the application's texts from.
+pub mod texts;
+
+/// The schema keys the window looks parameter texts up by.
+pub mod param_texts;
+
 /// The boundary to the operating system's notification service.
 pub mod native_notify;
 
@@ -139,6 +145,8 @@ pub mod appearance_settings;
 pub mod editor_settings;
 pub mod function_bar_settings;
 pub mod source_previews;
+pub mod storage_settings;
+pub mod storage_start;
 pub mod update_settings;
 
 /// The `Recent` list's own file format, mirroring `crate::input_config`. No
@@ -162,3 +170,6 @@ pub mod live_stack;
 
 /// The Live stack tab's capture rig and its worker.
 pub mod rig;
+
+/// The window language and its startup choice.
+pub mod window_language;

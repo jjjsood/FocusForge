@@ -30,73 +30,79 @@ export component FFAboutTab inherits Rectangle {
             alignment: start;
 
             FFSettingsSection {
-                heading: "FOCUSFORGE";
+                heading: "FocusForge";
 
                 FFSettingsRow {
-                    label: "Version";
+                    label: @tr("About tab, row label" => "Version");
                     FFRowText { text: Shell.about.version; }
                 }
                 FFSettingsRow {
-                    label: "License";
+                    label: @tr("About tab, row label" => "License");
                     FFRowText { text: "GPL-3.0-only"; }
                 }
             }
 
             FFSettingsSection {
-                heading: "UPDATES";
+                heading: @tr("About tab, section heading" => "Updates");
 
                 FFSettingsRow {
-                    label: "Check for updates at start";
+                    label: @tr("About tab, row label" => "Check for updates at start");
                     align-end: true;
-                    wide-label: true;
 
                     FFToggle {
-                        name: "Check for updates at start";
+                        name: @tr("About tab, switch name" => "Check for updates at start");
                         on: Shell.update-controls.check-on-start;
                         toggled => { Shell.update-check-on-start-toggled(!Shell.update-controls.check-on-start); }
                     }
                 }
 
                 FFSettingsActionRow {
-                    button-text: "Check now";
+                    button-text: @tr("About tab, button" => "Check now");
                     enabled: Shell.update-controls.check-enabled;
                     busy: Shell.update-controls.checking;
                     status-text: Shell.update-controls.status;
                     status-tone: Shell.update-controls.status-tone;
+                    button-tooltip: @tr("About tab, check tooltip" => "Look for a newer release now");
                     clicked => { Shell.update-check-now-requested(); }
                 }
 
                 if Shell.update-controls.result-text != "": Rectangle {
-                    height: 2 * ShellGeometry.settings-row-height - Theme.space-2;
+                    // The skip button goes beneath the link when the two do not share a line.
+                    property <bool> stacked: link.preferred-width + skip.width + Theme.space-2
+                        > self.width - ShellGeometry.settings-label-width;
+
+                    height: 2 * ShellGeometry.settings-dialog-row-height - Theme.space-2
+                        + (self.stacked ? ShellGeometry.button-height + Theme.space-1 : 0px);
 
                     FFRowText {
                         x: ShellGeometry.settings-label-width;
                         y: 0px;
                         width: parent.width - self.x;
-                        height: ShellGeometry.settings-row-height - Theme.space-1;
+                        height: ShellGeometry.settings-dialog-row-height - Theme.space-1;
                         text: Shell.update-controls.result-text;
                     }
-                    FFLinkText {
+                    link := FFLinkText {
                         x: ShellGeometry.settings-label-width;
-                        y: ShellGeometry.settings-row-height - Theme.space-1 + (ShellGeometry.toolbar-button-height - self.height) / 2;
+                        y: ShellGeometry.settings-dialog-row-height - Theme.space-1 + (ShellGeometry.toolbar-button-height - self.height) / 2;
                         width: self.preferred-width;
                         height: self.preferred-height;
-                        text: "Open download page";
+                        text: @tr("About tab, link" => "Open download page");
                         activated => { Shell.update-page-requested(); }
                     }
-                    FFButton {
+                    skip := FFButton {
                         x: parent.width - self.width;
-                        y: ShellGeometry.settings-row-height - Theme.space-1;
-                        width: ShellGeometry.settings-action-button-width;
-                        compact: true;
-                        text: "Skip this version";
+                        y: ShellGeometry.settings-dialog-row-height - Theme.space-1
+                            + (parent.stacked ? ShellGeometry.button-height + Theme.space-1 : 0px);
+                        width: max(ShellGeometry.settings-action-button-width, self.preferred-width);
+                        text: @tr("About tab, button" => "Skip this version");
                         enabled: Shell.update-controls.skip-enabled;
+                        tooltip: @tr("About tab, skip tooltip" => "Stop announcing this release");
                         clicked => { Shell.update-skip-requested(); }
                     }
                 }
 
                 if Shell.update-controls.failure != "": Rectangle {
-                    height: ShellGeometry.settings-row-height;
+                    height: ShellGeometry.settings-dialog-row-height;
 
                     FFErrorRow {
                         x: ShellGeometry.settings-label-width;
@@ -118,35 +124,39 @@ export component FFAboutTab inherits Rectangle {
                         wrap-message: true;
                     }
                     FFRowText {
-                        text: "Applies until you quit.";
+                        text: @tr("About tab, save-failure note" => "Applies until you quit.");
                         vertical-alignment: top;
                     }
                 }
             }
 
             FFSettingsSection {
-                heading: "NOTICE";
+                heading: @tr("About tab, section heading" => "Notice");
 
                 VerticalLayout {
                     spacing: ShellGeometry.settings-paragraph-gap;
 
                     FFRowText { text: "Copyright © 2026 Johannes Sood"; wrap: word-wrap; }
                     FFRowText {
-                        text: "Additional terms under GPLv3 section 7 apply; see the NOTICE file.";
+                        text: @tr("About tab, licence notice" => "Additional terms under GPLv3 section 7 apply; see the NOTICE file.");
                         wrap: word-wrap;
                     }
                     FFRowText {
-                        text: "FocusForge is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3 of the License.";
+                        text: @tr("About tab, licence notice" => "FocusForge is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3 of the License.");
                         wrap: word-wrap;
                     }
                     FFRowText {
-                        text: "This program comes with ABSOLUTELY NO WARRANTY. See the LICENSE file for the full license text.";
+                        text: @tr("About tab, licence notice" => "This program comes with ABSOLUTELY NO WARRANTY. See the LICENSE file.");
                         wrap: word-wrap;
                     }
                     FFSettingsRow {
-                        label: "Source";
+                        label: @tr("About tab, row label" => "Source");
                         divider: false;
-                        FFRowText { text: Shell.about.source; accent: true; }
+                        FFLinkText {
+                            text: Shell.about.source;
+                            tooltip: @tr("About tab, link tooltip" => "Open the source code page in your browser");
+                            activated => { Shell.source-page-requested(); }
+                        }
                     }
                 }
             }

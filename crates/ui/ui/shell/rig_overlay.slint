@@ -11,6 +11,7 @@ import { FFRowLabel } from "../components/ff_row_label.slint";
 import { FFRowText } from "../components/ff_row_text.slint";
 import { FFBadge } from "../components/ff_badge.slint";
 import { FFField } from "../components/ff_field.slint";
+import { FFFolderField } from "../components/ff_folder_field.slint";
 import { FFMenu } from "../components/ff_menu.slint";
 import { FFIconButton } from "../components/ff_icon_button.slint";
 import { FFActionRow } from "../components/ff_action_row.slint";
@@ -21,7 +22,6 @@ import { FFSegmented } from "../components/ff_segmented.slint";
 import { FFToggle } from "../components/ff_toggle.slint";
 import { FFTextField } from "../components/ff_text_field.slint";
 import { FFInsetCard } from "../components/ff_inset_card.slint";
-import { FFDisabledScrim } from "../components/ff_disabled_scrim.slint";
 import { Shell, RigSettingRowView, RigFieldView, RigColumnView } from "../shell_state.slint";
 
 // One settings row with its rule underneath.
@@ -79,6 +79,8 @@ component FieldNote inherits VerticalLayout {
 component SettingRow inherits Row {
     in property <RigSettingRowView> setting;
     in property <length> key-width;
+    // The column is locked: every control is disabled.
+    in property <bool> locked: false;
     callback edited(string, string);
     callback removed();
 
@@ -86,7 +88,8 @@ component SettingRow inherits Row {
         x: 0px;
         y: (parent.height - self.height) / 2;
         width: root.key-width - Theme.space-2;
-        editable: true;
+        editable: !root.locked;
+        disabled: root.locked;
         invalid: root.setting.error != "";
         text: root.setting.key;
         edited(key) => { root.edited(key, root.setting.text); }
@@ -102,7 +105,8 @@ component SettingRow inherits Row {
         x: root.key-width;
         y: (parent.height - self.height) / 2;
         width: parent.width - self.x - Theme.space-8 - Theme.space-1;
-        editable: true;
+        editable: !root.locked;
+        disabled: root.locked;
         invalid: root.setting.error != "";
         text: root.setting.text;
         edited(text) => { root.edited(root.setting.key, text); }
@@ -112,7 +116,9 @@ component SettingRow inherits Row {
         y: (parent.height - self.height) / 2;
         icon: @image-url("../../../../assets/icons/x.svg");
         quiet: true;
-        name: "Remove setting";
+        enabled: !root.locked;
+        name: @tr("Rig settings, remove button name" => "Remove setting");
+        tooltip: self.name;
         triggered => { root.removed(); }
     }
 }
@@ -122,28 +128,45 @@ component SettingRow inherits Row {
 component FieldRow inherits Row {
     in property <RigFieldView> field;
     in property <length> value-x;
+    // The column is locked: every control is disabled.
+    in property <bool> locked: false;
     callback edited(string);
     callback removed();
     callback folder-requested();
     callback auto-toggled(bool);
     callback search-pressed();
 
-    property <length> button-width: root.field.folder || root.field.search
+    property <length> button-width: root.field.search
         ? ShellGeometry.field-height + Theme.space-1 : 0px;
-    property <length> control-width: root.width - root.value-x
-        - (root.field.removable ? Theme.space-8 + Theme.space-1 : 0px)
-        - root.button-width;
+    property <length> removal: root.field.removable ? Theme.space-8 + Theme.space-1 : 0px;
+    property <length> control-width: root.width - root.value-x - root.removal - root.button-width;
 
-    height: root.field.has-auto ? 2 * ShellGeometry.settings-row-height : ShellGeometry.settings-row-height;
+    // A switch whose equal segments need more than the control's room goes
+    // on its own line under the label, at the row's left edge.
+    property <bool> stacked: root.field.control == "enum" && measure.preferred-width > root.control-width;
+    // One line of the row: the label's lines, at least the row height.
+    property <length> line: max(ShellGeometry.settings-row-height, label.preferred-height + 2 * Theme.space-1);
+    property <length> head: root.field.has-auto ? root.line : 0px;
+    property <length> control-top: root.stacked ? root.line : 0px;
+
+    height: root.head + root.line + root.control-top;
+
+    // Sizes the switch's equal segments; draws nothing.
+    measure := FFSegmented {
+        visible: false;
+        width: 0px;
+        segments: root.field.segments;
+    }
 
     if root.field.has-auto: Rectangle {
         y: 0px;
         width: parent.width;
-        height: ShellGeometry.settings-row-height;
+        height: root.line;
         auto-switch := FFToggle {
             x: root.value-x;
             y: (parent.height - self.height) / 2;
-            name: "Auto " + root.field.label;
+            name: @tr("Rig settings, auto switch name" => "Auto {}", root.field.label);
+            disabled: root.locked;
             on: root.field.auto;
             toggled => { root.auto-toggled(!root.field.auto); }
         }
@@ -151,73 +174,87 @@ component FieldRow inherits Row {
             x: auto-switch.x + auto-switch.width + Theme.space-2;
             width: self.preferred-width;
             muted: true;
-            text: "Auto";
+            text: @tr("Rig settings, auto switch label" => "Auto");
         }
     }
     Rectangle {
-        y: root.field.has-auto ? ShellGeometry.settings-row-height : 0px;
+        y: root.head;
         width: parent.width;
-        height: ShellGeometry.settings-row-height;
-        FFRowLabel {
+        height: root.line + root.control-top;
+        label := FFRowLabel {
             x: 0px;
-            y: (parent.height - self.preferred-height) / 2;
+            y: (root.line - self.preferred-height) / 2;
             width: min(self.preferred-width, root.value-x - Theme.space-2);
+            wrap-width: root.value-x - Theme.space-2;
             label-text: root.field.label;
             required: root.field.required;
+            disabled: root.locked;
         }
-        if root.field.control == "field": FFField {
+        if root.field.control == "field" && !root.field.folder: FFField {
             x: root.value-x;
-            y: (parent.height - self.height) / 2;
+            y: root.control-top + (root.line - self.height) / 2;
             width: root.control-width;
-            editable: !root.field.auto;
-            disabled: root.field.auto;
+            editable: !root.field.auto && !root.locked;
+            disabled: root.field.auto || root.locked;
             invalid: root.field.error != "";
             unit: root.field.unit;
             text: root.field.text;
             edited(text) => { root.edited(text); }
         }
-        if root.field.folder: FieldButton {
-            field-end: root.value-x + root.control-width;
-            icon: @image-url("../../../../assets/icons/folder.svg");
-            name: "Choose folder";
-            triggered => { root.folder-requested(); }
+        if root.field.folder: FFFolderField {
+            x: root.value-x;
+            y: root.control-top + (root.line - self.height) / 2;
+            width: root.control-width;
+            height: self.preferred-height;
+            enabled: !root.field.auto && !root.locked;
+            tone: root.field.error != "" ? "failure" : "neutral";
+            text: root.field.text;
+            choose-name: @tr("Rig settings, button name" => "Choose folder");
+            edited(text) => { root.edited(text); }
+            choose-requested => { root.folder-requested(); }
         }
         if root.field.search: FieldButton {
             field-end: root.value-x + root.control-width;
             icon: @image-url("../../../../assets/icons/search.svg");
             busy: root.field.searching;
-            enabled: root.field.search-enabled;
-            name: root.field.searching ? "Stop search" : "Search devices";
+            enabled: root.field.search-enabled && !root.locked;
+            name: root.field.searching ? @tr("Rig settings, button name" => "Stop search") : @tr("Rig settings, button name" => "Search devices");
+            tooltip: self.name;
             triggered => { root.search-pressed(); }
         }
         if root.field.control == "toggle": FFToggle {
             x: root.value-x;
-            y: (parent.height - self.height) / 2;
+            y: root.control-top + (root.line - self.height) / 2;
             name: root.field.label;
+            disabled: root.locked;
             on: root.field.on;
             toggled => { root.edited(root.field.on ? "false" : "true"); }
         }
         if root.field.control == "enum": FFSegmented {
-            x: root.value-x;
-            y: (parent.height - self.height) / 2;
-            width: root.control-width;
+            x: root.stacked ? 0px : root.value-x;
+            y: root.control-top + (root.line - self.height) / 2;
+            width: root.stacked ? root.width - root.removal : max(root.control-width, measure.preferred-width);
+            disabled: root.locked;
             segments: root.field.segments;
+            segment-ids: root.field.segment-ids;
             selected: root.field.selected;
-            segment-selected(label) => { root.edited(label); }
+            segment-selected(id) => { root.edited(id); }
         }
         if root.field.removable: FFIconButton {
             x: parent.width - self.width;
-            y: (parent.height - self.height) / 2;
+            y: root.control-top + (root.line - self.height) / 2;
             icon: @image-url("../../../../assets/icons/x.svg");
             quiet: true;
-            name: "Remove " + root.field.label;
+            enabled: !root.locked;
+            name: @tr("Rig settings, remove button name" => "Remove {}", root.field.label);
+            tooltip: self.name;
             triggered => { root.removed(); }
         }
     }
 }
 
-// One column: its numbered badge, kind menu and the kind's settings, greyed
-// until the column before it is filled.
+// One column: its numbered badge, kind menu and the kind's settings, disabled
+// with a hint until the column before it is filled.
 component RigColumn inherits Rectangle {
     in property <RigColumnView> column;
     in property <string> open-menu;
@@ -251,17 +288,19 @@ component RigColumn inherits Rectangle {
                 width: parent.width - self.x;
                 height: Theme.space-4;
                 flat: true;
+                disabled: !root.column.enabled;
                 label: root.column.title;
             }
         }
         Row {
-            rule: root.column.error == "";
+            rule: false;
             z: root.open-menu == root.column.name ? 2 : menu.list-drawn ? 1 : 0;
             menu := FFMenu {
                 y: (parent.height - self.height) / 2;
                 width: parent.width;
                 name: root.column.title;
                 label: root.column.kind-label;
+                placeholder: root.column.placeholder;
                 choices: root.column.choices;
                 choice-ids: root.column.choice-ids;
                 selected: root.column.kind;
@@ -273,6 +312,10 @@ component RigColumn inherits Rectangle {
             }
         }
         if root.column.error != "": Refusal { message: root.column.error; }
+        if root.column.hint != "": FieldNote {
+            message: root.column.hint;
+            failed: false;
+        }
         if root.column.linked-note != "": VerticalLayout {
             padding-top: Theme.space-2;
             FFInsetCard {
@@ -281,6 +324,7 @@ component RigColumn inherits Rectangle {
             }
         }
         for fld in root.column.fields: VerticalLayout {
+            padding-top: fld.heading != "" ? Theme.space-3 : 0px;
             if fld.heading != "": FFSectionHeading {
                 height: Theme.space-6;
                 flat: true;
@@ -288,6 +332,7 @@ component RigColumn inherits Rectangle {
             }
             FieldRow {
                 field: fld;
+                locked: !root.column.enabled;
                 value-x: root.value-x;
                 rule: fld.error == "" && fld.note == "";
                 edited(text) => { root.field-edited(fld.id, text); }
@@ -305,6 +350,7 @@ component RigColumn inherits Rectangle {
         for row[index] in root.column.rows: VerticalLayout {
             SettingRow {
                 setting: row;
+                locked: !root.column.enabled;
                 key-width: root.value-x;
                 rule: row.error == "";
                 edited(key, text) => { root.row-edited(index, key, text); }
@@ -317,16 +363,15 @@ component RigColumn inherits Rectangle {
             FFActionRow {
                 y: (parent.height - self.height) / 2;
                 icon: @image-url("../../../../assets/icons/plus.svg");
-                label: "Add setting";
+                label: @tr("Rig settings, add row" => "Add setting");
+                enabled: root.column.enabled;
+                tooltip: @tr("Rig settings, add row tooltip" => "Enter one more setting for this device");
                 clicked => { root.row-added(); }
             }
         }
     }
 
     if !root.column.enabled: TouchArea {
-        z: 3;
-    }
-    if !root.column.enabled: FFDisabledScrim {
         z: 3;
     }
 }
@@ -356,7 +401,7 @@ export component FFRigOverlay inherits FFAppear {
         }
 
         frame := FFOverlayFrame {
-            title: "Rig";
+            title: @tr("Rig settings, title" => "Rig");
             subtitle: Shell.rig-editor.title;
             close-requested => { Shell.rig-settings-closed(); }
 
@@ -366,14 +411,14 @@ export component FFRigOverlay inherits FFAppear {
                 width: 360px;
                 height: Theme.space-4;
                 flat: true;
-                label: "PROFILE NAME";
+                label: @tr("Rig settings, section heading" => "Profile name");
             }
             FFTextField {
                 x: Theme.space-4;
                 y: Theme.space-6;
                 field-width: 360px;
                 large: true;
-                placeholder: "Name the profile";
+                placeholder: @tr("Rig settings, name placeholder" => "Name the profile");
                 text: Shell.rig-editor.name;
                 tone: Shell.rig-editor.name-error != "" ? "failure" : "neutral";
                 edited(text) => { Shell.rig-name-edited(text); }
@@ -390,17 +435,17 @@ export component FFRigOverlay inherits FFAppear {
             }
 
             if !Shell.rig-editor.new: VerticalLayout {
-                x: frame.width - Theme.space-4 - root.test-width;
+                x: frame.width - Theme.space-4 - self.width;
                 y: Theme.space-6;
-                width: root.test-width;
+                width: max(root.test-width, self.preferred-width);
                 height: Theme.space-12;
                 alignment: center;
                 FFButton {
-                    compact: true;
                     has-icon: true;
                     icon-source: @image-url("../../../../assets/icons/activity.svg");
-                    text: "Test connection";
+                    text: @tr("Rig settings, button" => "Test connection");
                     enabled: Shell.rig-editor.test-enabled;
+                    tooltip: @tr("Rig settings, test tooltip" => "Try the camera and rail step by step");
                     clicked => { Shell.rig-test-pressed(); }
                 }
             }
@@ -450,29 +495,30 @@ export component FFRigOverlay inherits FFAppear {
             if !Shell.rig-editor.new: FFIconButton {
                 icon: @image-url("../../../../assets/icons/trash.svg");
                 quiet: true;
-                name: "Delete";
+                name: @tr("Rig settings, delete button name" => "Delete");
+                tooltip: @tr("Rig settings, delete button tooltip" => "Delete this rig");
                 enabled: Shell.rig-editor.delete-enabled;
                 triggered => { Shell.rig-profile-delete-asked(); }
             }
             VerticalLayout {
                 alignment: center;
                 FFButton {
-                    width: Theme.space-8 * 2;
-                    compact: true;
-                    text: "Cancel";
+                    width: max(Theme.space-8 * 2, self.preferred-width);
+                    text: @tr("Rig settings, button" => "Cancel");
+                    tooltip: @tr("Rig settings, cancel tooltip" => "Leave without keeping the changes");
                     clicked => { Shell.rig-settings-closed(); }
                 }
             }
             VerticalLayout {
                 alignment: center;
                 FFButton {
-                    width: Theme.space-12 * 2;
-                    compact: true;
+                    width: max(Theme.space-12 * 2, self.preferred-width);
                     // Greyed, it takes the neutral fill.
                     kind: Shell.rig-editor.can-save ? "primary" : "default";
                     dim-label-only: true;
-                    text: "Save";
+                    text: @tr("Rig settings, button" => "Save");
                     enabled: Shell.rig-editor.can-save;
+                    tooltip: @tr("Rig settings, save tooltip" => "Keep these settings in the rig profile");
                     clicked => { Shell.rig-settings-saved(); }
                 }
             }

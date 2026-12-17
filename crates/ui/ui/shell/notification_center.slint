@@ -1,23 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The notification center: a header, the count line and the session's
-// retained records, newest first.
+// The notification center: a fixed heading with the record count over the
+// session's retained records, newest first.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
-import { FFDivider } from "../components/ff_divider.slint";
-import { FFHeading } from "../components/ff_heading.slint";
 import { FFIconButton } from "../components/ff_icon_button.slint";
 import { FFNavRail } from "../components/ff_nav_rail.slint";
 import { FFNotificationRow } from "../components/ff_notification_row.slint";
 import { FFRowText } from "../components/ff_row_text.slint";
 import { FFScrollbar } from "../components/ff_scrollbar.slint";
+import { FFSectionHeading } from "../components/ff_section_heading.slint";
 import { Shell } from "../shell_state.slint";
 
 export component FFNotificationCenter inherits Rectangle {
-    public function focus-center() {
+    // `keyboard` draws the selected row's ring from the start.
+    public function focus-center(keyboard: bool) {
+        root.keyboard-ring = keyboard;
         keys.focus();
     }
+
+    // Scrolls the list so the selected row at `top` with `height` shows.
+    function reveal-row(selected: bool, top: length, height: length) {
+        if !selected {
+            return;
+        }
+        if top + height > scroller.height - scroller.content-y {
+            scroller.content-y = min(0px, scroller.height - top - height);
+        }
+        if top < -scroller.content-y {
+            scroller.content-y = -top;
+        }
+    }
+
+    function mark-seen(id: int) {
+        root.keyboard-ring = false;
+        Shell.notification-acknowledge-requested(id);
+    }
+
+    function focus-arrived(reason: FocusReason) {
+        if reason == FocusReason.tab-navigation {
+            root.keyboard-ring = true;
+        }
+    }
+
+    property <length> heading-height: 44px;
+    // The row's focus ring follows the keyboard, not the pointer.
+    property <bool> keyboard-ring: false;
 
     width: ShellGeometry.notification-center-width;
     clip: true;
@@ -36,77 +65,76 @@ export component FFNotificationCenter inherits Rectangle {
             raised: true;
         }
 
-        FFHeading {
-            x: Theme.space-4;
-            y: Theme.space-3;
-            height: 24px;
-            text: "Notifications";
+        FFSectionHeading {
+            x: 0px;
+            y: 0px;
+            width: close.x - ShellGeometry.row-edge-inset;
+            height: root.heading-height;
+            group: true;
+            collapsible: false;
+            inset: ShellGeometry.dock-title-inset;
+            inset-end: 0px;
+            label: @tr("Notification centre, heading" => "Notifications");
+            count: Shell.notification-count > 0 ? "" + Shell.notification-count : "";
+            note: @tr("Notification centre, heading note" => "This session");
         }
-        FFIconButton {
-            x: parent.width - self.width - Theme.space-3;
-            y: 14px;
+        close := FFIconButton {
+            x: parent.width - self.width - ShellGeometry.row-edge-inset;
+            y: (root.heading-height - self.height) / 2;
             icon: @image-url("../../../../assets/icons/x.svg");
-            quiet: true;
-            pad: Theme.space-1;
+            glyph-size: Theme.icon-sm;
+            pad: (ShellGeometry.button-height - self.glyph-size) / 2;
+            round: true;
             focusable: true;
-            accessible-label: "Close notifications";
+            accessible-label: @tr("Notification centre, button" => "Close notifications");
+            tooltip: self.accessible-label;
             triggered => { Shell.notification-center-close-requested(); }
-        }
-        FFRowText {
-            x: Theme.space-4;
-            y: 46px;
-            height: 20px;
-            text: Shell.notification-count-text;
-            muted: true;
-        }
-        FFDivider {
-            x: Theme.space-4;
-            y: 80px;
-            width: parent.width - 2 * Theme.space-4;
         }
 
         scroller := Flickable {
-            x: Theme.space-4;
-            y: 81px;
-            width: parent.width - 2 * Theme.space-4;
+            x: ShellGeometry.dock-band-inset;
+            y: root.heading-height;
+            width: parent.width - 2 * self.x;
             height: parent.height - self.y;
 
             VerticalLayout {
                 alignment: start;
+                padding-top: ShellGeometry.row-gap;
                 padding-bottom: ShellGeometry.settings-content-inset-bottom;
+                spacing: ShellGeometry.row-gap;
 
                 for row in Shell.notification-rows: FFNotificationRow {
                     kind: row.kind;
                     title: row.title;
                     context: row.context;
+                    time: row.time;
+                    new: row.new;
                     message: row.message;
                     selected: row.selected;
                     expanded: row.expanded;
-                    focused: keys.has-focus && row.selected;
+                    focused: root.keyboard-ring && keys.has-focus && row.selected;
                     crash-state: row.crash-state;
                     crash-error: row.crash-error;
+                    action: row.action;
                     clicked => {
+                        root.keyboard-ring = false;
                         keys.focus();
                         Shell.notification-row-clicked(row.id);
                     }
-                    acknowledge => { Shell.notification-acknowledge-requested(row.id); }
+                    acknowledge => { root.mark-seen(row.id); }
                     diagnostics => { Shell.notification-diagnostics-requested(row.id); }
-                    changed selected => {
-                        if self.selected {
-                            if self.y + self.height > scroller.height - scroller.content-y {
-                                scroller.content-y = min(0px, scroller.height - self.y - self.height);
-                            }
-                            if self.y < -scroller.content-y {
-                                scroller.content-y = -self.y;
-                            }
-                        }
-                    }
+                    change-working-folder => { Shell.notification-storage-requested(row.id); }
+                    // Position and height too, so the list follows the rows
+                    // while they open and close.
+                    changed selected => { root.reveal-row(self.selected, self.y, self.height); }
+                    changed y => { root.reveal-row(self.selected, self.y, self.height); }
+                    changed height => { root.reveal-row(self.selected, self.y, self.height); }
                 }
             }
         }
 
         FFScrollbar {
-            x: parent.width - self.width - Theme.space-2;
+            x: scroller.x + scroller.width;
             y: scroller.y;
             height: scroller.height;
             content-height: scroller.content-height;
@@ -114,12 +142,12 @@ export component FFNotificationCenter inherits Rectangle {
             offset: -scroller.content-y;
         }
 
-        if Shell.notification-rows.length == 0: FFHeading {
-            x: Theme.space-4;
-            y: 110px;
-            height: 20px;
-            size: "body";
-            text: "No notifications yet";
+        if Shell.notification-rows.length == 0: FFRowText {
+            x: ShellGeometry.dock-title-inset;
+            y: 55px;
+            height: 18px;
+            caption: true;
+            text: @tr("Notification centre, empty-state note" => "No notifications yet");
         }
 
         // Spans the panel, so it stays inside the clipped frame while the panel
@@ -128,7 +156,12 @@ export component FFNotificationCenter inherits Rectangle {
             width: parent.width;
             height: parent.height;
             focus-on-click: false;
+            focus-changed-event(reason) => { root.focus-arrived(reason); }
             key-pressed(event) => {
+                if event.text == Key.UpArrow || event.text == Key.DownArrow
+                    || event.text == Key.Return || event.text == Key.Space {
+                    root.keyboard-ring = true;
+                }
                 if event.text == Key.UpArrow {
                     Shell.notification-selection-moved(-1);
                     return accept;

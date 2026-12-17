@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// A row of text tabs over a 1 px rule: the selected tab in primary text with a
+// 2 px underline as wide as its label, the others muted. A click reports the
+// tab through `tab-selected`.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFTooltip } from "ff_tooltip.slint";
+
+export component FFUnderlineTabs inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
+    in property <[string]> tabs: [];
+    in property <string> selected: "";
+    // Space before the first tab; the rule still spans the full width.
+    in property <length> inset: 0px;
+    callback tab-selected(string);
+    @testable out property <length> text-overflow: max(0px, strip.preferred-width - root.width);
+
+    height: 34px;
+
+    Rectangle {
+        y: parent.height - 1px;
+        width: 100%;
+        height: 1px;
+        background: Theme.border-default;
+    }
+
+    strip := HorizontalLayout {
+        alignment: start;
+        padding-left: root.inset;
+        spacing: ShellGeometry.tab-gap;
+
+        for tab in root.tabs: tab-box := Rectangle {
+            property <bool> chosen: tab == root.selected;
+            preferred-width: label.preferred-width;
+
+            label := Text {
+                width: parent.width;
+                height: parent.height;
+                text: tab;
+                color: parent.chosen ? Theme.text-primary : Theme.text-muted;
+                font-size: Theme.text-value.size;
+                font-weight: Theme.text-value.weight;
+                vertical-alignment: center;
+            }
+            if tab-box.chosen: underline := Rectangle {
+                y: parent.height - self.height;
+                width: parent.width;
+                height: 2px;
+                background: Theme.text-primary;
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: tab;
+                accessible-checkable: true;
+                accessible-checked: parent.chosen;
+                accessible-action-default => { root.tab-selected(tab); }
+                clicked => { root.tab-selected(tab); }
+            }
+        }
+    }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
+    }
+}

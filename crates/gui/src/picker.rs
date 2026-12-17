@@ -17,14 +17,30 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::entry::RAW_EXTENSIONS;
-use crate::job::{DNG_EXTENSIONS, ExportFormat, JPEG_EXTENSIONS, PNG_EXTENSIONS, TIFF_EXTENSIONS};
+use crate::job::{ExportFormat, JPEG_EXTENSIONS, TIFF_EXTENSIONS};
+use crate::texts::{Text, TextKey};
+
+/// The words one dialog opens with, in the window's language.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DialogWords {
+    pub title: String,
+    /// The file type filter names, in the order the filters are added.
+    pub filters: Vec<String>,
+}
+
+/// A dialog titled as `words` say, each filter name over the extension list
+/// at the same position.
+fn worded<E: ToString>(words: &DialogWords, extensions: &[&[E]]) -> rfd::FileDialog {
+    words.filters.iter().zip(extensions).fold(
+        rfd::FileDialog::new().set_title(&words.title),
+        |dialog, (name, extensions)| dialog.add_filter(name, extensions),
+    )
+}
 
 /// Opens the OS folder picker. `None` on cancel (or a missing dialog
 /// backend, rfd#320).
-pub fn pick_entry() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title("Choose a folder")
-        .pick_folder()
+pub fn pick_entry(words: &DialogWords) -> Option<PathBuf> {
+    worded::<&str>(words, &[]).pick_folder()
 }
 
 /// `folder` or, while that does not exist, its nearest existing parent.
@@ -34,8 +50,8 @@ fn nearest_folder(folder: &Path) -> Option<&Path> {
 
 /// [`pick_entry`], opening in `folder` or, while that does not exist, its
 /// nearest existing parent.
-pub fn pick_folder_at(folder: &Path) -> Option<PathBuf> {
-    let dialog = rfd::FileDialog::new().set_title("Choose a folder");
+pub fn pick_folder_at(folder: &Path, words: &DialogWords) -> Option<PathBuf> {
+    let dialog = worded::<&str>(words, &[]);
     match nearest_folder(folder) {
         Some(start) => dialog.set_directory(start),
         None => dialog,
@@ -45,11 +61,8 @@ pub fn pick_folder_at(folder: &Path) -> Option<PathBuf> {
 
 /// Opens the OS file picker filtered to `.ffp` -- reopening a saved
 /// project.
-pub fn pick_project() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title("Open a FocusForge project")
-        .add_filter("FocusForge project", &["ffp"])
-        .pick_file()
+pub fn pick_project(words: &DialogWords) -> Option<PathBuf> {
+    worded(words, &[&["ffp"]]).pick_file()
 }
 
 static SAVE_FOLDER: OnceLock<PathBuf> = OnceLock::new();
@@ -71,13 +84,11 @@ pub fn in_save_folder(proposed: &Path) -> Option<PathBuf> {
 /// directory and name. A chosen name without the extension gets it, since
 /// GTK's dialog does not add it. `None` on cancel (or a missing dialog
 /// backend, rfd#320). A set save folder answers without a dialog.
-pub fn pick_save_project(proposed: &Path) -> Option<PathBuf> {
+pub fn pick_save_project(proposed: &Path, words: &DialogWords) -> Option<PathBuf> {
     if let Some(path) = in_save_folder(proposed) {
         return Some(path);
     }
-    let mut dialog = rfd::FileDialog::new()
-        .set_title("Save project")
-        .add_filter("FocusForge project", &["ffp"]);
+    let mut dialog = worded(words, &[&["ffp"]]);
     if let Some(dir) = proposed.parent() {
         dialog = dialog.set_directory(dir);
     }
@@ -94,35 +105,21 @@ pub fn pick_save_project(proposed: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The extensions `format`'s files carry, the preferred one first.
-fn image_extensions(format: ExportFormat) -> &'static [&'static str] {
-    match format {
-        ExportFormat::Tiff => TIFF_EXTENSIONS,
-        ExportFormat::Png => PNG_EXTENSIONS,
-        ExportFormat::Jpeg => JPEG_EXTENSIONS,
-        ExportFormat::Dng => DNG_EXTENSIONS,
-    }
-}
-
-/// The extension a proposed `format` file name carries.
-pub fn default_extension(format: ExportFormat) -> &'static str {
-    image_extensions(format)[0]
-}
-
 /// Opens the OS save dialog filtered to `format`, starting at `proposed`'s
 /// directory and name -- the export modal's own destination picker,
 /// mirroring [`pick_save_project`]. A chosen name that does not carry one
 /// of the format's extensions gets the preferred one appended. `None` on
 /// cancel (or a missing dialog backend, rfd#320). A set save folder answers
 /// without a dialog.
-pub fn pick_save_image(proposed: &Path, format: ExportFormat) -> Option<PathBuf> {
+pub fn pick_save_image(
+    proposed: &Path,
+    format: ExportFormat,
+    words: &DialogWords,
+) -> Option<PathBuf> {
     if let Some(path) = in_save_folder(proposed) {
         return Some(path);
     }
-    let name = format!("{} image", format.id().to_uppercase());
-    let mut dialog = rfd::FileDialog::new()
-        .set_title("Export image")
-        .add_filter(name, image_extensions(format));
+    let mut dialog = worded(words, &[format.extensions()]);
     if let Some(dir) = proposed.parent() {
         dialog = dialog.set_directory(dir);
     }
@@ -141,7 +138,7 @@ fn ensure_extension(path: PathBuf, format: ExportFormat) -> Option<PathBuf> {
     } else {
         let mut name = path.file_name()?.to_os_string();
         name.push(".");
-        name.push(default_extension(format));
+        name.push(format.extension());
         Some(path.with_file_name(name))
     }
 }
@@ -150,8 +147,8 @@ fn ensure_extension(path: PathBuf, format: ExportFormat) -> Option<PathBuf> {
 /// TIFF images, JPEG images and camera RAW as narrower filters -- the
 /// `Images` panel's Add path. `None` on cancel (or a missing dialog backend,
 /// rfd#320), the same as its two siblings.
-pub fn pick_frames() -> Option<Vec<PathBuf>> {
-    with_frame_filters(rfd::FileDialog::new().set_title("Add frames")).pick_files()
+pub fn pick_frames(words: &DialogWords) -> Option<Vec<PathBuf>> {
+    with_frame_filters(words).pick_files()
 }
 
 /// `extensions` in lower and upper case: portal filters are case-sensitive
@@ -163,34 +160,27 @@ fn both_cases(extensions: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The filters of every file the entry path reads as a frame: all of them
-/// first, since Linux and Windows dialogs open on the first filter, then one
-/// per kind.
-fn frame_filters() -> [(&'static str, Vec<String>); 4] {
+/// The extension lists of the files the entry path reads as frames: all of
+/// them first, since Linux and Windows dialogs open on the first filter, then
+/// one per kind.
+fn frame_filters() -> [Vec<String>; 4] {
     [
-        (
-            "All supported images",
-            both_cases(&[TIFF_EXTENSIONS, JPEG_EXTENSIONS, RAW_EXTENSIONS].concat()),
-        ),
-        ("TIFF images", both_cases(TIFF_EXTENSIONS)),
-        ("JPEG images", both_cases(JPEG_EXTENSIONS)),
-        ("Camera RAW", both_cases(RAW_EXTENSIONS)),
+        both_cases(&[TIFF_EXTENSIONS, JPEG_EXTENSIONS, RAW_EXTENSIONS].concat()),
+        both_cases(TIFF_EXTENSIONS),
+        both_cases(JPEG_EXTENSIONS),
+        both_cases(RAW_EXTENSIONS),
     ]
 }
 
-fn with_frame_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
-    frame_filters()
-        .into_iter()
-        .fold(dialog, |dialog, (name, extensions)| {
-            dialog.add_filter(name, &extensions)
-        })
+fn with_frame_filters(words: &DialogWords) -> rfd::FileDialog {
+    worded(words, &frame_filters().each_ref().map(Vec::as_slice))
 }
 
 /// Opens the OS file picker, multi-select, on every supported image, with
 /// TIFF images, JPEG images and camera RAW as narrower filters -- the empty
 /// state's `Open…`. `None` on cancel (or a missing dialog backend, rfd#320).
-pub fn pick_images() -> Option<Vec<PathBuf>> {
-    with_frame_filters(rfd::FileDialog::new().set_title("Open images")).pick_files()
+pub fn pick_images(words: &DialogWords) -> Option<Vec<PathBuf>> {
+    with_frame_filters(words).pick_files()
 }
 
 /// Which dialog [`request`] opens.
@@ -214,6 +204,37 @@ pub enum DialogRequest {
     SaveImage(PathBuf, ExportFormat),
 }
 
+impl DialogRequest {
+    /// The catalog texts of the dialog's title and of its filter names, in the
+    /// order the filters are added.
+    pub(crate) fn texts(&self) -> (Text, Vec<Text>) {
+        let (title, filters): (TextKey, &[TextKey]) = match self {
+            Self::Entry | Self::FolderAt(_) => (TextKey::DialogChooseFolder, &[]),
+            Self::Project => (TextKey::DialogOpenProject, &[TextKey::FilterProject]),
+            Self::SaveProject(_) => (TextKey::SaveProject, &[TextKey::FilterProject]),
+            Self::Frames => (TextKey::DialogAddFrames, FRAME_FILTER_KEYS),
+            Self::Images => (TextKey::DialogOpenImages, FRAME_FILTER_KEYS),
+            Self::SaveImage(_, format) => {
+                let filter =
+                    Text::new(TextKey::FilterFormatImage).value(format.id().to_uppercase());
+                return (Text::new(TextKey::DialogExportImage), vec![filter]);
+            }
+        };
+        (
+            Text::new(title),
+            filters.iter().map(|&key| Text::new(key)).collect(),
+        )
+    }
+}
+
+/// The names of [`frame_filters`]' lists, in their order.
+const FRAME_FILTER_KEYS: &[TextKey] = &[
+    TextKey::FilterAllImages,
+    TextKey::FilterTiff,
+    TextKey::FilterJpeg,
+    TextKey::FilterRaw,
+];
+
 /// A dialog's answer: `None` on cancel, otherwise the chosen paths -- one
 /// for every kind but [`DialogRequest::Frames`] and [`DialogRequest::Images`].
 pub type DialogAnswer = Option<Vec<PathBuf>>;
@@ -225,28 +246,36 @@ thread_local! {
     static OPEN_DIALOG: RefCell<Option<Continuation>> = const { RefCell::new(None) };
 }
 
-fn run(request: DialogRequest) -> DialogAnswer {
+fn run(request: DialogRequest, words: DialogWords) -> DialogAnswer {
     let one = |path: Option<PathBuf>| path.map(|path| vec![path]);
+    let words = &words;
     match request {
-        DialogRequest::Entry => one(pick_entry()),
-        DialogRequest::FolderAt(folder) => one(pick_folder_at(&folder)),
-        DialogRequest::Project => one(pick_project()),
-        DialogRequest::Frames => pick_frames(),
-        DialogRequest::Images => pick_images(),
-        DialogRequest::SaveProject(proposed) => one(pick_save_project(&proposed)),
-        DialogRequest::SaveImage(proposed, format) => one(pick_save_image(&proposed, format)),
+        DialogRequest::Entry => one(pick_entry(words)),
+        DialogRequest::FolderAt(folder) => one(pick_folder_at(&folder, words)),
+        DialogRequest::Project => one(pick_project(words)),
+        DialogRequest::Frames => pick_frames(words),
+        DialogRequest::Images => pick_images(words),
+        DialogRequest::SaveProject(proposed) => one(pick_save_project(&proposed, words)),
+        DialogRequest::SaveImage(proposed, format) => {
+            one(pick_save_image(&proposed, format, words))
+        }
     }
 }
 
-/// Opens `request`'s dialog and later calls `answer` on the event loop with
-/// the result. `false` -- and nothing opens -- while another dialog is open.
-pub fn request(request: DialogRequest, answer: impl FnOnce(DialogAnswer) + 'static) -> bool {
+/// Opens `request`'s dialog with `words` and later calls `answer` on the event
+/// loop with the result. `false` -- and nothing opens -- while another dialog
+/// is open.
+pub fn request(
+    request: DialogRequest,
+    words: DialogWords,
+    answer: impl FnOnce(DialogAnswer) + 'static,
+) -> bool {
     let dispatch = if cfg!(target_os = "macos") {
         Dispatch::Inline
     } else {
         Dispatch::Thread
     };
-    request_with(request, answer, dispatch, run, |deliver| {
+    request_with(request, words, answer, dispatch, run, |deliver| {
         // The loop only refuses once it has stopped; no one is left to answer.
         let _ = slint::invoke_from_event_loop(deliver);
     })
@@ -264,9 +293,10 @@ enum Dispatch {
 /// back; `post` must make the closure it is given run on the calling thread.
 fn request_with(
     request: DialogRequest,
+    words: DialogWords,
     answer: impl FnOnce(DialogAnswer) + 'static,
     dispatch: Dispatch,
-    run: impl FnOnce(DialogRequest) -> DialogAnswer + Send + 'static,
+    run: impl FnOnce(DialogRequest, DialogWords) -> DialogAnswer + Send + 'static,
     post: impl FnOnce(Box<dyn FnOnce() + Send>) + Send + 'static,
 ) -> bool {
     if OPEN_DIALOG.with(|slot| slot.borrow().is_some()) {
@@ -281,12 +311,12 @@ fn request_with(
         }
     }
     match dispatch {
-        Dispatch::Inline => deliver(run(request)),
+        Dispatch::Inline => deliver(run(request, words)),
         Dispatch::Thread => {
             let spawned = std::thread::Builder::new()
                 .name("file-dialog".into())
                 .spawn(move || {
-                    let answer = run(request);
+                    let answer = run(request, words);
                     post(Box::new(move || deliver(answer)));
                 });
             if spawned.is_err() {
@@ -326,7 +356,7 @@ mod tests {
     #[test]
     fn frame_filters_open_on_every_frame_extension() {
         let filters = frame_filters();
-        let (_, first) = &filters[0];
+        let first = &filters[0];
         assert_eq!(
             first[0], "tif",
             "Windows takes the default extension from it"
@@ -344,24 +374,31 @@ mod tests {
         assert!(!offered.contains(&"png") && !offered.contains(&"PNG"));
     }
 
+    // tier: synthetic; layer: GUI controller
     #[test]
     fn frame_filters_follow_the_union_with_one_per_kind() {
-        let kinds: Vec<(&str, Vec<String>)> = frame_filters().into_iter().skip(1).collect();
+        for request in [DialogRequest::Frames, DialogRequest::Images] {
+            let (_, names) = request.texts();
+            let keys: Vec<TextKey> = names.iter().map(|name| name.key).collect();
+            assert_eq!(
+                keys,
+                [
+                    TextKey::FilterAllImages,
+                    TextKey::FilterTiff,
+                    TextKey::FilterJpeg,
+                    TextKey::FilterRaw,
+                ],
+                "{request:?}"
+            );
+        }
         assert_eq!(
-            kinds,
+            frame_filters()[1..],
             [
-                ("TIFF images", both_cases(TIFF_EXTENSIONS)),
-                ("JPEG images", both_cases(JPEG_EXTENSIONS)),
-                ("Camera RAW", both_cases(RAW_EXTENSIONS)),
+                both_cases(TIFF_EXTENSIONS),
+                both_cases(JPEG_EXTENSIONS),
+                both_cases(RAW_EXTENSIONS),
             ]
         );
-    }
-
-    #[test]
-    fn default_extension_is_the_first_of_each_list() {
-        assert_eq!(default_extension(ExportFormat::Tiff), "tif");
-        assert_eq!(default_extension(ExportFormat::Png), "png");
-        assert_eq!(default_extension(ExportFormat::Jpeg), "jpg");
     }
 
     #[test]
@@ -412,6 +449,14 @@ mod tests {
         ]
     }
 
+    /// Words whose title and filter name `request`.
+    fn words_for(request: &DialogRequest) -> DialogWords {
+        DialogWords {
+            title: format!("{request:?}"),
+            filters: vec![format!("files of {request:?}")],
+        }
+    }
+
     #[test]
     fn folder_dialog_starts_at_the_nearest_existing_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -442,9 +487,11 @@ mod tests {
             let expected = fake_answer(&request);
             let accepted = request_with(
                 request.clone(),
+                words_for(&request),
                 move |answer| *sink.borrow_mut() = Some(answer),
                 Dispatch::Thread,
-                move |asked| {
+                move |asked, words| {
+                    assert_eq!(words, words_for(&asked));
                     assert_eq!(std::thread::current().name(), Some("file-dialog"));
                     gate.recv().expect("the test releases the dialog");
                     fake_answer(&asked)
@@ -477,9 +524,10 @@ mod tests {
         let sink = first.clone();
         assert!(request_with(
             DialogRequest::Entry,
+            DialogWords::default(),
             move |answer| sink.borrow_mut().push(answer),
             Dispatch::Thread,
-            move |asked| {
+            move |asked, _| {
                 assert_eq!(std::thread::current().name(), Some("file-dialog"));
                 gate.recv().unwrap();
                 fake_answer(&asked)
@@ -488,9 +536,10 @@ mod tests {
         ));
         let accepted = request_with(
             DialogRequest::Project,
+            DialogWords::default(),
             |_| panic!("the ignored request's continuation never runs"),
             Dispatch::Thread,
-            |_| panic!("the ignored request's dialog never opens"),
+            |_, _| panic!("the ignored request's dialog never opens"),
             |_| panic!("the ignored request posts nothing"),
         );
         assert!(!accepted);
@@ -505,9 +554,10 @@ mod tests {
         let (post_tx, post_rx) = std::sync::mpsc::channel::<Posted>();
         assert!(request_with(
             DialogRequest::Frames,
+            DialogWords::default(),
             move |answer| *sink.borrow_mut() = Some(answer),
             Dispatch::Thread,
-            |asked| fake_answer(&asked),
+            |asked, _| fake_answer(&asked),
             move |closure| post_tx.send(closure).unwrap(),
         ));
         post_rx
@@ -527,18 +577,21 @@ mod tests {
             let expected = fake_answer(&request);
             let accepted = request_with(
                 request.clone(),
+                words_for(&request),
                 move |answer| {
                     *sink.borrow_mut() = Some(answer);
                     asked_again.set(request_with(
                         DialogRequest::Entry,
+                        DialogWords::default(),
                         |_| {},
                         Dispatch::Inline,
-                        |_| None,
+                        |_, _| None,
                         |_| panic!("an inline dialog posts nothing"),
                     ));
                 },
                 Dispatch::Inline,
-                move |asked| {
+                move |asked, words| {
+                    assert_eq!(words, words_for(&asked));
                     ran_on.send(std::thread::current().id()).unwrap();
                     fake_answer(&asked)
                 },

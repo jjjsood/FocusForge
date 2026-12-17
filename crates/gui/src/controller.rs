@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use crate::analytics::{self, AnalyticsView, CountError, RowValue, SharpAreas};
 use crate::appearance_settings::{self, AppearanceSettings, SourcePresentation};
 use crate::brush;
-use crate::calculator::{Calculator, CalculatorView, trimmed};
+use crate::calculator::{Calculator, CalculatorView, caption, trimmed};
 use crate::canvas::{
     FrameView, LandedStroke, OpsKey, OverlayDraw, PaneSource, PeakingFile, SharedCheckpointSources,
     SharedOrigin, SharedPeaking, peaking_map,
@@ -45,15 +45,21 @@ use crate::function_bar_settings;
 use crate::function_registry::{Availability, FunctionId};
 use crate::images;
 use crate::input_map::{
-    Action, ActionEvent, Button, InputGroupView, InputTable, Modifiers, PointerKind, Trigger,
+    Action, ActionEvent, Button, FIXED_SHORTCUTS, InputTable, Modifiers, Platform, PointerKind,
+    ShortcutAreaView, Trigger, key_caps_on, key_has_cap_name,
 };
-use crate::job::{self, ExportFormat, ExportOptions, ProjectSnapshot, params_for};
+use crate::job::{
+    self, ExportFormat, ExportOptions, ProjectSnapshot, params_for, proposed_export_name,
+};
 use crate::live_stack::{
     self, AxisState, CaptureView, FrameList, GapMarks, JogBarView, JogMotion, LivePlanes,
     LivePreview, LiveSettingsView, LiveStack, RangeField, RunCard,
 };
-use crate::notifications::{Banner, CrashEvidence, Kind, Notification, Notifications, Source};
+use crate::notifications::{
+    CrashEvidence, Kind, Notification, NotificationAction, Notifications, PendingBanner, Source,
+};
 use crate::overlay::{self, CardView, FailureCard, FailureKind};
+use crate::param_texts;
 use crate::performance_settings::{self, CapNotes, CapUnit, DeviceState, PerformanceSettings};
 use crate::recent;
 use crate::rig::{
@@ -67,8 +73,12 @@ use crate::source_previews::{
     HeldSnapshot, MAX_CACHE_BYTES, PlaneCache, PreviewError, PreviewPixels, PreviewProject,
     PreviewRequest, PreviewSource, PreviewWorker,
 };
+use crate::storage_settings::{self, FolderSetting, StorageTable};
+use crate::storage_start::StartOutcome;
+use crate::texts::{Text, TextKey};
 use crate::update_settings::{self, UpdateSettings};
 use crate::viewport::{ImageSize, PaneDraw, PaneRect, Viewport};
+use crate::window_language::{self, Language};
 use focusforge_capture::run_folder::{RUN_PREFIX, UnfinishedRun, ZonedDateTime, free_run_dir};
 use focusforge_capture::sequencer::Start;
 use focusforge_gpu::blend::Blender;
@@ -185,9 +195,129 @@ pub struct StorageView {
     pub scratch: StoragePath,
     /// Whether the clear button can be pressed.
     pub clear_enabled: bool,
-    pub status: String,
+    pub status: Text,
     pub status_tone: StorageTone,
+    /// The four folder rows, in [`StorageFolder::ALL`] order.
+    pub folders: [FolderRowView; 4],
+    /// The confirmation, while one is open.
+    pub dialog: Option<FolderDialogView>,
 }
+
+impl StorageView {
+    pub fn row(&self, row: StorageFolder) -> &FolderRowView {
+        &self.folders[row.index()]
+    }
+}
+
+/// The four folders the Storage tab lets the user change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageFolder {
+    Settings,
+    Logs,
+    Crashes,
+    Working,
+}
+
+impl StorageFolder {
+    pub const ALL: [StorageFolder; 4] = [
+        StorageFolder::Settings,
+        StorageFolder::Logs,
+        StorageFolder::Crashes,
+        StorageFolder::Working,
+    ];
+
+    /// The id the window's callbacks carry for this row.
+    pub fn id(self) -> &'static str {
+        match self {
+            StorageFolder::Settings => "settings",
+            StorageFolder::Logs => "logs",
+            StorageFolder::Crashes => "crashes",
+            StorageFolder::Working => "working",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|row| row.id() == id)
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One folder row of the Storage tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderRowView {
+    /// What the field shows: the folder being typed, else the folder waiting
+    /// for the next start, else the folder in use.
+    pub folder: String,
+    /// The row's refusal or pending line, empty without one.
+    pub status: Text,
+    pub tone: StorageTone,
+    /// A saved folder waits for the next start; the line then ends in `Undo`.
+    pub pending: bool,
+    /// Counts the times the field must take `folder` over its typed text.
+    pub reset: i32,
+}
+
+/// Which confirmation is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderDialogKind {
+    Working,
+    Logs,
+    Crashes,
+    SettingsMove,
+    SettingsExisting,
+}
+
+/// What a folder confirmation shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderDialogView {
+    pub kind: FolderDialogKind,
+    /// The new folder.
+    pub context: String,
+    pub body: Vec<Text>,
+    /// The row's note under the body (free space, unsent reports), empty
+    /// when there is none.
+    pub info: Text,
+}
+
+/// The change of one folder row in progress: what is typed, the refusal that
+/// stands and the confirmation that waits.
+#[derive(Default)]
+struct FolderEdit {
+    /// The path typed or picked since the field last took a pushed value.
+    draft: Option<String>,
+    /// The draft the field keeps showing while a refusal or the dialog stands.
+    shown: Option<String>,
+    refusal: Option<Text>,
+    dialog: Option<FolderDialog>,
+    /// Counted by [`FolderRowView::reset`].
+    reset: i32,
+    /// `[storage]` as this start read it, and as it is saved now.
+    start: StorageTable,
+    saved: StorageTable,
+}
+
+struct FolderDialog {
+    folder: PathBuf,
+    /// The directories the write check created, outermost first.
+    created: Vec<PathBuf>,
+    view: FolderDialogView,
+}
+
+/// The folders under a working folder that hold FocusForge's own files.
+const WORKING_FOLDER_STORES: [&str; 9] = [
+    "developed",
+    "views",
+    "live",
+    "peaking",
+    "held",
+    "sources",
+    "planes",
+    "projects",
+    "stage-cache",
+];
 
 /// Everything the About tab's update controls show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,20 +327,19 @@ pub struct UpdateControlsView {
     pub check_enabled: bool,
     /// True only while a Check now request is in flight.
     pub checking: bool,
-    pub status: String,
+    pub status: Text,
     pub status_tone: StorageTone,
     /// A newer version or a failure is shown below the Check now row.
     pub result_visible: bool,
-    /// `FocusForge {version} is available.` with a newer version, else empty.
-    pub result_text: String,
+    /// The line naming a newer version, else empty.
+    pub result_text: Text,
     /// The newer version is the one the user skipped.
     pub skipped: bool,
     pub skip_enabled: bool,
-    /// `Couldn't check for updates: {reason}` after a failed check, else
-    /// empty.
-    pub failure: String,
+    /// The line naming why the last check failed, else empty.
+    pub failure: Text,
     /// The write error of the last settings save, empty without one.
-    pub save_error: String,
+    pub save_error: Text,
 }
 
 /// The calculator field slot Wait before shot takes on the Live stack tab, after
@@ -224,28 +353,66 @@ const SETTLE_ID: &str = "settle_s";
 const PREFETCH_ROWS: usize = 2;
 /// Rows past the visible window the list instantiates, on each side.
 const LIST_ROW_MARGIN: usize = 1;
-/// Shown while a run is live and the clear is refused.
-const STORAGE_REFUSAL: &str = "Not while fusing.";
-const BUILT_IN_BINDINGS_LINE: &str = "Default shortcuts.";
 
-/// The notice a run's refused drop-folder files share: its record once raised,
-/// the first refused file's words, how many files the run refused and the
-/// sentence counting the files that were in the folder before it.
+/// Why `key` can't be a shortcut, if it can't.
+fn key_refusal(key: char) -> Option<Text> {
+    let reason = match key {
+        ' ' => TextKey::ShortcutSpaceRefused,
+        _ if !key_has_cap_name(key) => TextKey::ShortcutKeyRefused,
+        _ => return None,
+    };
+    Some(Text::new(reason))
+}
+
+/// Why a table row's last rebind did not apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortcutNotice {
+    /// The key can't be a shortcut, or the table could not be saved.
+    Refused(Text),
+    /// Another shortcut has the chord: its key caps and that shortcut's name.
+    Taken { caps: Vec<String>, holder: TextKey },
+}
+
+/// The notice a run's refused drop-folder files share.
 #[derive(Default)]
 struct RejectionNotice {
     id: Option<u64>,
-    first: String,
+    /// The first refused file's name.
+    name: String,
+    /// Why that file was refused.
+    reason: String,
+    /// How many files the run has refused.
     files: usize,
-    existing: Option<String>,
+    /// How many files were in the folder before the run.
+    older: Option<usize>,
+    /// A refusal of the folder itself that counts no files.
+    note: Option<String>,
 }
 
-fn rejection_message(notice: &RejectionNotice) -> String {
-    let mut message = format!("{}.", notice.first);
-    if let Some(existing) = &notice.existing {
-        message.push_str(&format!(" {existing}."));
-    }
-    if notice.files > 1 {
-        message.push_str(&format!(" {} files so far.", notice.files));
+fn rejection_message(notice: &RejectionNotice) -> Text {
+    use TextKey::*;
+    let timeless = notice.reason == "no capture time: the file has no readable DateTimeOriginal"
+        && notice.note.is_none();
+    let (name, reason) = (&notice.name, &notice.reason);
+    let first = match &notice.note {
+        Some(note) => format!("{name}: {reason}. {note}"),
+        None if timeless => name.clone(),
+        None => format!("{name}: {reason}"),
+    };
+    let many = notice.files > 1;
+    let key = match (timeless, many, notice.older.is_some()) {
+        (false, false, false) => Rejected,
+        (false, true, false) => RejectedMany,
+        (false, false, true) => RejectedOlder,
+        (false, true, true) => RejectedManyOlder,
+        (true, false, false) => RejectedNoTime,
+        (true, true, false) => RejectedNoTimeMany,
+        (true, false, true) => RejectedNoTimeOlder,
+        (true, true, true) => RejectedNoTimeManyOlder,
+    };
+    let mut message = Text::new(key).value(first).count(notice.older.unwrap_or(0));
+    if many {
+        message = message.value(notice.files.to_string());
     }
     message
 }
@@ -273,7 +440,8 @@ fn home_relative(path: &Path, home: Option<&Path>) -> String {
 /// resolved. `home` only changes how a path is written, never which one.
 pub fn storage_view(
     config_dir: Option<&Path>,
-    data_dir: Option<&Path>,
+    log_dir: Option<&Path>,
+    crash_dir: Option<&Path>,
     scratch_root: &Path,
     home: Option<&Path>,
 ) -> StorageView {
@@ -288,13 +456,147 @@ pub fn storage_view(
     settings_file.missing = config_dir.is_some_and(|dir| !dir.is_dir());
     StorageView {
         settings_file,
-        logs: row(data_dir.map(focusforge_diagnostics::log_dir)),
-        crashes: row(data_dir.map(focusforge_diagnostics::crash_dir)),
+        logs: row(log_dir.map(Path::to_path_buf)),
+        crashes: row(crash_dir.map(Path::to_path_buf)),
         scratch: row(Some(scratch_root.to_path_buf())),
         clear_enabled: true,
-        status: String::new(),
+        status: Text::plain(""),
         status_tone: StorageTone::None,
+        folders: StorageFolder::ALL.map(|row| FolderRowView {
+            folder: match row {
+                StorageFolder::Settings => config_dir.map(Path::to_path_buf),
+                StorageFolder::Logs => log_dir.map(Path::to_path_buf),
+                StorageFolder::Crashes => crash_dir.map(Path::to_path_buf),
+                StorageFolder::Working => Some(scratch_root.to_path_buf()),
+            }
+            .map_or_else(String::new, |dir| home_relative(&dir, home)),
+            status: Text::plain(""),
+            tone: StorageTone::None,
+            pending: false,
+            reset: 0,
+        }),
+        dialog: None,
     }
+}
+
+/// Whether two paths name the same folder, compared component by component.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (std::path::absolute(a), std::path::absolute(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// The `[storage]` keys one row owns.
+fn row_keys(row: StorageFolder, table: &StorageTable) -> impl PartialEq + use<> {
+    match row {
+        StorageFolder::Settings => (
+            None,
+            None,
+            table.move_settings_to.clone(),
+            table.move_settings_keep_mine,
+        ),
+        StorageFolder::Logs => (Some(table.log.clone()), None, None, false),
+        StorageFolder::Crashes => (
+            Some(table.crash.clone()),
+            table.crash_since,
+            table.crash_from.clone(),
+            false,
+        ),
+        StorageFolder::Working => (Some(table.working.clone()), None, None, false),
+    }
+}
+
+/// Copies the keys `row` owns from `from` into `table`.
+fn copy_row_keys(row: StorageFolder, table: &mut StorageTable, from: &StorageTable) {
+    match row {
+        StorageFolder::Settings => {
+            table.move_settings_to.clone_from(&from.move_settings_to);
+            table.move_settings_keep_mine = from.move_settings_keep_mine;
+        }
+        StorageFolder::Logs => table.log.clone_from(&from.log),
+        StorageFolder::Crashes => {
+            table.crash.clone_from(&from.crash);
+            table.crash_since = from.crash_since;
+            table.crash_from.clone_from(&from.crash_from);
+        }
+        StorageFolder::Working => table.working.clone_from(&from.working),
+    }
+}
+
+/// Seconds since the Unix epoch, UTC.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Deletes FocusForge's own stores under `folder` and nothing else; whether
+/// all of them are gone. Directories of ended processes go from the
+/// per-process stores first; one that still holds an entry belongs to a
+/// running window, and the other stores stay.
+fn clear_working_files(folder: &Path) -> bool {
+    if SCRATCH_STORES
+        .iter()
+        .any(|store| job::holds_live_stores(&folder.join(store)))
+    {
+        return false;
+    }
+    let mut complete = true;
+    let mut gone = |result: std::io::Result<()>, dir: &Path| {
+        if let Err(error) = result
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, dir = %dir.display(), "an old working file store was not deleted");
+            complete = false;
+        }
+    };
+    for store in WORKING_FOLDER_STORES {
+        let dir = folder.join(store);
+        let result = if SCRATCH_STORES.contains(&store) {
+            std::fs::remove_dir(&dir)
+        } else {
+            std::fs::remove_dir_all(&dir)
+        };
+        gone(result, &dir);
+    }
+    complete
+}
+
+/// Removes the empty folders `created`, innermost first; a folder that holds
+/// anything stays.
+fn remove_created_folders(created: &[PathBuf]) {
+    for dir in created.iter().rev() {
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+    }
+}
+
+/// Where a window session keeps its scratch files: `<data_dir>/scratch`, or
+/// the OS temp directory when there is no data directory. In portable mode
+/// the temp directory also stands in for a scratch folder that cannot be
+/// created or written; that check creates the folder.
+///
+/// A `configured` folder that can be created and written is used as given.
+/// One that cannot is returned beside the folder the rule above names.
+pub fn scratch_root_in(
+    data_dir: Option<&Path>,
+    portable: bool,
+    configured: Option<&Path>,
+) -> (PathBuf, Option<PathBuf>) {
+    if let Some(dir) = configured
+        && focusforge_diagnostics::folders::writable(dir)
+    {
+        return (dir.to_path_buf(), None);
+    }
+    let root = data_dir
+        .map(|dir| dir.join("scratch"))
+        .filter(|dir| !portable || focusforge_diagnostics::folders::writable(dir))
+        .unwrap_or_else(|| std::env::temp_dir().join("focusforge-scratch"));
+    (root, configured.map(Path::to_path_buf))
 }
 
 /// Every event the shell can raise, reaching an installed sink through
@@ -367,9 +669,10 @@ pub enum ShellEvent {
     /// Only the settings panel's scroll offset or viewport height moved; no
     /// row changed.
     SettingsScrolled,
-    /// An open attempt was refused. Carries its already-rendered message:
-    /// `perform` (`crate::bridge`) must not format user-facing text.
-    EntryRefused(String),
+    /// An open or an action was refused; the refusal dialog's title and body
+    /// are [`AppController::refusal_title`] and
+    /// [`AppController::last_refusal`].
+    EntryRefused,
     /// A fuse run's state or progress moved -- started, paused, resumed,
     /// cancelled, failed or completed.
     JobChanged,
@@ -483,7 +786,14 @@ struct InputState {
     table: InputTable,
     /// The provenance line and one line per refused `[input]` problem;
     /// `None` until a source is installed.
-    source: Option<(String, Vec<String>)>,
+    source: Option<(Text, Vec<Text>)>,
+    /// The table row whose key the Shortcuts tab is waiting for.
+    listening: Option<usize>,
+    /// The table row, key and modifiers a pressed key proposes, until Apply
+    /// or Cancel.
+    pending: Option<(usize, char, Modifiers)>,
+    /// The table row and the reason its last rebind was refused or failed.
+    notice: Option<(usize, ShortcutNotice)>,
     space_held: bool,
     /// `Alt` as the last hover move reported it -- shows the pipette cursor
     /// while held; it arms nothing.
@@ -573,11 +883,19 @@ impl OverlayMode {
     /// Both modes, in the order the window lists them.
     pub(crate) const ALL: [Self; 2] = [Self::Depth, Self::FocusPeaking];
 
-    /// The mode's name as the window shows it.
-    pub fn label(self) -> &'static str {
+    /// The mode's stable spelling, which the window hands back on a choice.
+    pub fn id(self) -> &'static str {
         match self {
-            Self::Depth => "Depth",
-            Self::FocusPeaking => "Focus Peaking",
+            Self::Depth => "depth",
+            Self::FocusPeaking => "focus-peaking",
+        }
+    }
+
+    /// The mode's name as the window shows it.
+    pub fn label(self) -> TextKey {
+        match self {
+            Self::Depth => TextKey::OverlayDepth,
+            Self::FocusPeaking => TextKey::OverlayFocusPeaking,
         }
     }
 }
@@ -694,8 +1012,8 @@ pub struct BrushToolbarView {
 pub struct OverlayView {
     pub on: bool,
     pub opacity: f32,
-    /// The active mode's name.
-    pub mode_label: &'static str,
+    /// The active mode.
+    pub mode: OverlayMode,
     /// Whether the mode list shows.
     pub menu_open: bool,
 }
@@ -716,8 +1034,9 @@ pub enum FramePane {
     },
     /// The chosen checkpoint is still rendering; the pane shows nothing.
     Rendering,
-    /// The chosen checkpoint cannot be rendered; the pane shows these lines.
-    Refused(Vec<String>),
+    /// The chosen checkpoint cannot be rendered; the pane says so and names
+    /// it by the pane label.
+    Refused,
 }
 
 /// The mark ahead of the left pane label -- [`AppController::frame_pane_label_mark`]'s
@@ -762,6 +1081,8 @@ pub struct BrushCursorView {
 #[derive(Debug, Clone, Default)]
 struct DiagnosticsState {
     data_dir: Option<PathBuf>,
+    log_dir: Option<PathBuf>,
+    crash_dir: Option<PathBuf>,
     include_minidumps: bool,
     destination: PathBuf,
     status: DiagnosticsStatus,
@@ -788,6 +1109,8 @@ struct DiagnosticsState {
 /// fitted by the first `set_pane_geometry` call after the tab becomes
 /// active.
 struct ProjectTab {
+    /// The proposed stack the tab was opened from, kept across a save.
+    proposed: Option<overlay::ProposedStack>,
     /// Assigned once by a monotonic counter on [`AppController`] and never
     /// reused -- what the live-run slot and the queue identify a tab by, so
     /// a run stays attached to its own tab across a close that shifts every
@@ -1013,8 +1336,8 @@ struct OverlayOps {
 /// identity path -- [`ProjectTab::failure`]'s payload.
 struct TabFailure {
     kind: FailureKind,
-    stage: String,
-    reason: String,
+    stage: Option<Text>,
+    reason: Text,
 }
 
 /// What a refusal dialog offers beside dismissing it.
@@ -1026,11 +1349,13 @@ pub enum RefusalAction {
     LocateTab(u64),
     /// Nothing beyond closing the dialog.
     Close,
+    /// Nothing beyond closing the dialog, whose one button reads OK.
+    Acknowledge,
 }
 
 /// A refusal's own title and the action its dialog offers.
 struct Refusal {
-    title: String,
+    title: Text,
     action: RefusalAction,
 }
 
@@ -1052,7 +1377,7 @@ enum RowPlanes {
     /// The composite, and the Z-Map unless it failed to read.
     Ready(PathBuf, Option<PathBuf>),
     /// The right pane's refusal text, one entry per line.
-    Refused(Vec<String>),
+    Refused(Vec<Text>),
 }
 
 /// What the active tab can show in the right pane right now.
@@ -1073,7 +1398,7 @@ struct RenderSlot {
     outcome: Arc<Mutex<Option<RenderOutcome>>>,
 }
 
-type RenderOutcome = Result<(PathBuf, Option<PathBuf>), Vec<String>>;
+type RenderOutcome = Result<(PathBuf, Option<PathBuf>), Vec<Text>>;
 
 /// The card-picture decodes in flight and where their workers park the
 /// results: tab id, the generation the decode was requested for, and the
@@ -1229,7 +1554,7 @@ enum SessionOpen {
 /// badge), and how far the write itself has got.
 struct ExportDialog {
     tab_id: u64,
-    context: String,
+    context: Text,
     stage: ExportStage,
     /// The chosen destination's full path, set alongside
     /// `destination_name` -- kept so a refused export can be retried at the
@@ -1257,19 +1582,24 @@ enum ExportKind {
 /// The export modal's own context line for `kind`: a saved, retouch or
 /// live row names its algorithm and local time, a held fuse result does not
 /// -- it has neither yet, only its own "just fused" state.
-fn export_copy_for(kind: ExportKind, algorithm: &str, timestamp: &str) -> String {
+fn export_copy_for(kind: ExportKind, algorithm: &str, timestamp: &str) -> Text {
+    let named = |key| {
+        Text::new(key)
+            .method(algorithm, checkpoints::algorithm_label(algorithm))
+            .value(timestamp)
+    };
     match kind {
-        ExportKind::Saved => format!("{algorithm} · {timestamp}"),
-        ExportKind::Held => "Unsaved result".to_string(),
-        ExportKind::HeldRetouch => format!("Retouch checkpoint on {algorithm} · {timestamp}"),
-        ExportKind::Live => format!("Unsaved edits on {algorithm} · {timestamp}"),
+        ExportKind::Saved => named(TextKey::ExportSaved),
+        ExportKind::Held => Text::new(TextKey::ExportUnsavedResult),
+        ExportKind::HeldRetouch => named(TextKey::ExportRetouchOn),
+        ExportKind::Live => named(TextKey::ExportUnsavedEdits),
     }
 }
 
 enum ExportStage {
     Ready,
     Writing,
-    Refused { lines: Vec<String>, locate: bool },
+    Refused { lines: Vec<Text>, locate: bool },
 }
 
 /// An export write's own outcome, as [`ExportSlot`] parks it: written, or
@@ -1331,19 +1661,20 @@ fn held_stamp(held: &[job::InMemoryCheckpoint], index: usize) -> u64 {
 
 /// The left pane's label for the checkpoint of `row`, the fields its Results
 /// row shows.
-fn checkpoint_pane_label(row: &images::ResultRow) -> String {
-    let mut label = String::from("Checkpoint \u{b7} ");
+fn checkpoint_pane_label(row: &images::ResultRow) -> Vec<Text> {
+    let mut line = vec![Text::new(TextKey::PaneCheckpoint)];
     if let Some(name) = &row.label {
-        label.push_str(name);
-        label.push_str(" \u{b7} ");
+        line.push(Text::plain(name));
     }
-    label.push_str(&format!("{} {}", row.method, row.time));
-    let strokes = images::stroke_text(row.strokes);
-    if !strokes.is_empty() {
-        label.push(' ');
-        label.push_str(&strokes);
+    line.push(
+        Text::new(TextKey::PaneMethodTime)
+            .method(&row.method, checkpoints::algorithm_label(&row.method))
+            .value(&row.time),
+    );
+    if row.strokes > 0 {
+        line.push(Text::new(TextKey::ImagesStrokes).count(row.strokes));
     }
-    label
+    line
 }
 
 /// How many brush strokes `ops` hold.
@@ -1354,18 +1685,9 @@ fn stroke_count(ops: &[job::Op]) -> usize {
 }
 
 /// The delete question's body for a checkpoint `strokes` brush strokes
-/// paint from, empty when none does.
-fn used_checkpoint_body(strokes: usize) -> String {
-    match strokes {
-        0 => String::new(),
-        1 => "1 brush stroke paints from this checkpoint. It is hidden, not deleted, so it \
-              keeps working."
-            .to_string(),
-        n => format!(
-            "{n} brush strokes paint from this checkpoint. It is hidden, not deleted, so they \
-             keep working."
-        ),
-    }
+/// paint from, `None` when none does.
+fn used_checkpoint_body(strokes: usize) -> Option<Text> {
+    (strokes > 0).then(|| Text::new(TextKey::CheckpointInUse).count(strokes))
 }
 
 /// A held checkpoint whose run diverged on `diverged`, by frame file name.
@@ -1375,6 +1697,28 @@ struct ParkedRun {
 }
 
 impl ProjectTab {
+    /// The badge and unsure mark of the proposed stack the tab still holds.
+    fn capture_badge(&self) -> (String, bool) {
+        self.proposed
+            .as_ref()
+            .and_then(|proposed| proposed.badge_for(&self.frames))
+            .unwrap_or_default()
+    }
+
+    /// First to last capture time over the timed frames; empty with none.
+    fn time_span(&self) -> String {
+        let times = || {
+            self.frames
+                .iter()
+                .filter_map(|frame| self.meta.get(frame)?.time.as_ref())
+        };
+        times()
+            .min_by_key(|time| time.epoch_seconds)
+            .zip(times().max_by_key(|time| time.epoch_seconds))
+            .map(|(first, last)| overlay::time_span(&first.text, &last.text))
+            .unwrap_or_default()
+    }
+
     /// The RAW develop precision this tab's fuse runs at: an opened
     /// project's own, half precision for one not saved yet.
     fn raw_precision(&self) -> job::RawPrecision {
@@ -1409,6 +1753,7 @@ impl ProjectTab {
         let selected = images::first_included(&excluded);
         let meta = meta.unwrap_or_else(|| images::read_metadata(&frames));
         ProjectTab {
+            proposed: None,
             id,
             project,
             title,
@@ -1488,6 +1833,12 @@ impl ProjectTab {
     /// project, or anything [`Self::loses_on_close`] names.
     fn unsaved(&self) -> bool {
         matches!(self.project, GuiProject::Unsaved(_)) || self.loses_on_close()
+    }
+
+    /// Whether this tab holds a result or edits, which a merge would not
+    /// carry over.
+    fn modified(&self) -> bool {
+        self.checkpoint_count() > 0 || self.quit_loses_work()
     }
 
     /// Whether quitting now would lose work of this tab: what
@@ -1831,19 +2182,19 @@ impl ProjectTab {
             };
             let mut badges = Vec::new();
             if base == Some(key.as_str()) {
-                badges.push("BASE");
+                badges.push(TextKey::BadgeBase);
             } else if origin.as_deref() == Some(key.as_str()) {
-                badges.push("FUSION");
+                badges.push(TextKey::BadgeFusion);
             }
             if held_at.is_some() {
-                badges.push("UNSAVED");
+                badges.push(TextKey::BadgeUnsaved);
             }
             rows.push(images::ResultRow {
                 colour: self
                     .checkpoint_colour(&key)
                     .expect("a listed checkpoint has a colour"),
                 label,
-                method: checkpoints::algorithm_label(&algorithm),
+                method: algorithm,
                 time: checkpoints::local_hhmmss(created_at),
                 strokes,
                 badges,
@@ -2415,7 +2766,10 @@ impl ProjectTab {
 /// `ProjectTabView` Slint struct's twin with no Slint type in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectTabRow {
+    /// A project's name; empty for the Live stack tab.
     pub title: String,
+    /// The Live stack tab's title, which the window words.
+    pub title_key: Option<TextKey>,
     pub unsaved: bool,
     pub selected: bool,
     /// `""` idle, `"play"` running/paused/cancelling, `"ellipsis"` waiting
@@ -2438,7 +2792,7 @@ pub struct ProjectTabRow {
 pub struct RecentRow {
     pub name: String,
     pub folder: String,
-    pub date_text: String,
+    pub date_text: Text,
 }
 
 /// What a chrome key press means -- [`AppController::chrome_key`]'s return
@@ -2469,18 +2823,50 @@ enum FuseEntry {
 /// The close question's copy -- [`AppController::pending_close`]'s and
 /// [`AppController::pending_quit_copy`]'s return type. A single-tab close
 /// and a whole-window quit share one dialog, so the wording each proposes
-/// -- including its title and footer labels -- travels with the copy
-/// instead of living in `.slint`.
+/// -- including its title and footer labels -- travels with the copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloseGuardCopy {
-    pub title: String,
+    pub title: Text,
     /// The line under the title naming the tab, or the window for a quit.
-    pub context: String,
-    pub body: String,
-    /// Where the secondary answer writes.
-    pub info: String,
-    pub secondary_label: String,
-    pub confirm_label: String,
+    pub context: Text,
+    /// The context's first value where it is a text of its own, such as a
+    /// checkpoint row's name.
+    pub context_name: Option<Text>,
+    /// The counted phrases of the body, in the order they are read.
+    pub body: Vec<Text>,
+    pub secondary_label: Text,
+    pub confirm_label: Text,
+}
+
+impl CloseGuardCopy {
+    /// [`Self::context`] with [`Self::context_name`] as `word` words it.
+    pub fn worded_context(&self, word: impl Fn(&Text) -> String) -> Text {
+        let mut context = self.context.clone();
+        if let Some(name) = &self.context_name {
+            context.values.insert(0, word(name));
+        }
+        context
+    }
+}
+
+/// The merge confirmation's words ([`AppController::merge_confirmation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeCopy {
+    pub title: Text,
+    /// The question, still without its two values.
+    pub body: Text,
+    /// The project merged and the project merged into, each with its frame
+    /// count.
+    pub sides: [Text; 2],
+}
+
+impl MergeCopy {
+    /// [`Self::body`] naming both sides as `word` words them.
+    pub fn worded_body(&self, word: impl Fn(&Text) -> String) -> Text {
+        self.sides
+            .iter()
+            .fold(self.body.clone(), |body, side| body.value(word(side)))
+    }
 }
 
 /// What a count's worker has reached.
@@ -2539,6 +2925,8 @@ struct FunctionBarState {
     temporary: Option<FunctionId>,
     search_open: bool,
     search_query: String,
+    /// The name the window shows for each function, which a query matches.
+    search_words: Vec<(FunctionId, String)>,
     /// The position in the filtered list the keyboard selection is on; none
     /// until an arrow key moves it.
     search_highlight: Option<usize>,
@@ -2553,6 +2941,7 @@ impl Default for FunctionBarState {
             temporary: None,
             search_open: false,
             search_query: String::new(),
+            search_words: Vec::new(),
             search_highlight: None,
             capacity: function_bar::PIN_LIMIT,
         }
@@ -2604,8 +2993,8 @@ struct ShellState {
     /// [`AppController::cancel_mismatch`] -- no tab exists for it while
     /// this is `Some`.
     pending_mismatch: Option<PendingOpen>,
-    /// The most recent refusal's already-rendered message, if any.
-    last_refusal: Option<String>,
+    /// The most recent refusal's message, if any.
+    last_refusal: Option<Text>,
     /// The most recent refusal's title and the action its dialog offers.
     refusal: Option<Refusal>,
     /// Whether the refusal dialog is open -- raised by
@@ -2654,14 +3043,21 @@ struct ShellState {
     /// cleared by [`AppController::confirm_frame_change`] or
     /// [`AppController::cancel_frame_change`].
     pending_frame_change: Option<PendingFrameChange>,
+    /// The merge of two open projects under way, from its confirmation until
+    /// its frames land or anything on the way is cancelled.
+    pending_merge: Option<PendingMerge>,
     /// Whether the `Images` panel's sort menu is open -- the same
     /// externally-driven convention `tab.menu_open` uses for a settings row.
     images_sort_menu_open: bool,
+    /// Whether the `Checkpoints` panel has its line or list folded away.
+    checkpoints_folded: bool,
     /// A live filename/image drag, if any: which row it started on and the raw
     /// row-local `y` it reported at press time -- later `y` values
     /// minus this one, in whole [`images::ROW_HEIGHT`] steps, is how far
     /// the row has moved.
     drag_row: Option<DragRow>,
+    /// A gallery card pressed and not yet released, if any.
+    card_drag: Option<CardDrag>,
     /// Whether the projects overlay is open.
     overlay_open: bool,
     /// Whether the step calculator overlay is open.
@@ -2671,6 +3067,9 @@ struct ShellState {
     /// The overlay was opened while a load ran, so that load's arrival
     /// leaves it open. Cleared whenever the overlay closes.
     overlay_survives_load: bool,
+    /// How to merge the projects a folder just opened as, shown in the overlay
+    /// until it closes.
+    split_notice: Option<Text>,
     /// The tab, by id, whose close waits on the "save first?" answer --
     /// raised by [`AppController::request_close`] only when closing that tab
     /// loses something ([`ProjectTab::loses_on_close`]).
@@ -2920,6 +3319,37 @@ struct DragRow {
     capture_active: bool,
 }
 
+/// A gallery card drag, in the card grid's own coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CardDrag {
+    from: usize,
+    press: (f32, f32),
+    current: (f32, f32),
+    /// Set once the pointer strays past [`CARD_DRAG_SLOP`] and kept from
+    /// then on: until it is, a release is a click.
+    moved: bool,
+}
+
+/// How far, in logical px on either axis, a pressed card may stray and still
+/// count as a click -- the distance Slint's own drag recognition uses.
+const CARD_DRAG_SLOP: f32 = 8.0;
+
+/// A merge of one project into another, both named by tab id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingMerge {
+    source: u64,
+    target: u64,
+    stage: MergeStage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeStage {
+    /// The merge confirmation is open.
+    Asking,
+    /// The source's frames are on their way into the target.
+    Importing,
+}
+
 /// An import's resolved shape, staged for [`AppController::apply_add_frames`]:
 /// `add` are new, non-conflicting frames to append; `replace` is each
 /// conflicting existing frame's own position in the tab's frame list, paired
@@ -3056,16 +3486,13 @@ fn preview_image(planes: &LivePlanes) -> ImageSize {
 fn device_state() -> DeviceState {
     match focusforge_gpu::harness::settled_backend() {
         None => DeviceState::NotProbed,
-        Some(Ok(backend)) => DeviceState::Ready(backend.probed_budget().bytes()),
+        Some(Ok(backend)) => DeviceState::Ready(backend.cap_maximum()),
         Some(Err(_)) => DeviceState::NoAdapter,
     }
 }
 
 /// Opens a URL in the system browser.
 type UrlOpener = Arc<dyn Fn(&str) + Send + Sync>;
-
-/// Opens a folder in the system file manager.
-type FolderOpener = Arc<dyn Fn(&Path) + Send + Sync>;
 
 /// Builds the release source for one Check now request.
 pub type ReleaseSourceFactory = Arc<dyn Fn() -> ReleaseFetch + Send + Sync>;
@@ -3188,14 +3615,13 @@ pub struct AppController {
     /// the mouse-down only while the press is still being dispatched.
     native_drag: Option<Arc<dyn Fn(WindowTarget) + Send + Sync>>,
     url_opener: Option<UrlOpener>,
-    folder_opener: Option<FolderOpener>,
     /// The scroll-independent part of the last settings panel build: its
     /// placed rows and their content height. Cleared by every event whose
     /// push rebuilds those rows.
     settings_rows: Mutex<Option<SettingsRows>>,
     release_source: Option<ReleaseSourceFactory>,
     updates: UpdateSettings,
-    updates_save_error: Option<String>,
+    updates_save_error: Option<Text>,
     update_status: UpdateStatus,
     job: JobSlot,
     /// Test-only override for the window's scratch root: unset, a run's
@@ -3204,6 +3630,8 @@ pub struct AppController {
     /// live under whatever directory the test handed in, so a test run never
     /// depends on -- or collides with -- a shared directory.
     scratch_root_for_test: Option<PathBuf>,
+    /// The scratch root start-up settled on ([`AppController::install_working_folder`]).
+    scratch_root_installed: Option<PathBuf>,
     /// Test-only answer to the free-space query that precedes a developed-frame
     /// store; unset, the operating system answers.
     free_space_probe_for_test: Option<job::FreeSpaceProbe>,
@@ -3254,7 +3682,12 @@ pub struct AppController {
     /// the loaded value ([`Self::install_performance`]).
     performance: PerformanceSettings,
     appearance: AppearanceSettings,
-    appearance_save_error: Option<String>,
+    appearance_save_error: Option<Text>,
+    /// The saved language choice.
+    language: Language,
+    /// The language the window was started in.
+    running_language: &'static str,
+    system_locale: Option<String>,
     /// Owns the persistent source decoder. It is created with the controller
     /// and never runs on the window thread.
     previews: Option<PreviewWorker>,
@@ -3295,6 +3728,10 @@ pub struct AppController {
     /// A cap row's unit list is open; at most one is.
     host_unit_open: bool,
     vram_unit_open: bool,
+    /// The "Show images as" list is open.
+    appearance_menu_open: bool,
+    /// The "Language" list is open.
+    appearance_language_menu_open: bool,
     /// The VRAM cap was edited after this session's device budget settled,
     /// so the edit applies from the next launch.
     vram_pending: bool,
@@ -3304,7 +3741,14 @@ pub struct AppController {
     host_cap_draft: Option<String>,
     vram_cap_draft: Option<String>,
     /// The Storage tab's newest clear result: its status line and tone.
-    storage_result: Option<(String, StorageTone)>,
+    storage_result: Option<(Text, StorageTone)>,
+    /// The Storage tab's four folder changes, in [`StorageFolder::ALL`] order.
+    folder_edits: [FolderEdit; 4],
+    /// The saved working folder is the folder in use: it passed the write
+    /// check and the environment does not pin the data directory.
+    working_applied: bool,
+    /// The default settings folder, where a settings move is recorded.
+    default_settings_dir: Option<PathBuf>,
     /// The blend kernel on the display device, handed to every edit session
     /// while the device is attached.
     blender: Option<Blender>,
@@ -3422,15 +3866,15 @@ struct JobSlot {
 pub struct JobView {
     pub state: job::RunState,
     pub toolbar_run_state: String,
-    pub stage_word: String,
-    pub step_text: String,
+    pub stage_word: Text,
+    pub step_text: Text,
     pub bar_tone: String,
     pub fraction: f32,
     pub fuse_enabled: bool,
     /// Why the Live stack tab's last capture start was refused.
-    pub capture_error: String,
+    pub capture_error: Option<Text>,
     /// Why Resume of an ended capture is greyed; empty while it takes input.
-    pub resume_reason: String,
+    pub resume_reason: Option<Text>,
 }
 
 /// Everything one [`JobView`] is built from.
@@ -3454,6 +3898,7 @@ impl AppController {
     pub fn new() -> Self {
         let mut controller = Self::default();
         controller.performance.gpu = false;
+        controller.running_language = "en";
         controller.previews = Some(PreviewWorker::new());
         controller.state.tab_region_width = Self::BASE_TAB_REGION_WIDTH;
         controller
@@ -3803,14 +4248,189 @@ impl AppController {
     }
 
     /// Where runs stage, held checkpoints wait for a save and opened
-    /// projects' planes are cached: `<data dir>/scratch`, or the OS temp
-    /// directory when no data directory resolves. Never beside the frames.
+    /// projects' planes are cached: [`scratch_root_in`] for this process,
+    /// resolved once. Never beside the frames.
     fn scratch_root(&self) -> PathBuf {
-        self.scratch_root_for_test.clone().unwrap_or_else(|| {
-            focusforge_diagnostics::data_dir_from_env()
-                .map(|dir| dir.join("scratch"))
-                .unwrap_or_else(|| std::env::temp_dir().join("focusforge-scratch"))
-        })
+        static ROOT: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+            scratch_root_in(
+                focusforge_diagnostics::data_dir_from_env().as_deref(),
+                focusforge_diagnostics::portable_root().is_some(),
+                None,
+            )
+            .0
+        });
+        self.scratch_root_for_test
+            .clone()
+            .or_else(|| self.scratch_root_installed.clone())
+            .unwrap_or_else(|| ROOT.clone())
+    }
+
+    /// Settles the scratch root for this process from the `[storage]` setting
+    /// in `config_dir` and the environment; see
+    /// [`Self::install_working_folder_in`].
+    pub fn install_working_folder(&mut self, config_dir: Option<&Path>) {
+        self.install_working_folder_in(
+            config_dir,
+            focusforge_diagnostics::data_dir_from_env().as_deref(),
+            focusforge_diagnostics::portable_root().is_some(),
+            std::env::var_os("FOCUSFORGE_DATA_DIR").is_some(),
+        );
+    }
+
+    /// Reads the `[storage]` setting from `config_dir`, which becomes the
+    /// folder every later save goes to, and installs the scratch root of
+    /// [`scratch_root_in`] as the folder in use. `data_dir_pinned` (the
+    /// data directory comes from the environment) ignores the saved folder. A
+    /// saved folder that cannot be written is not used and raises a warning
+    /// that names it and the folder used instead.
+    pub fn install_working_folder_in(
+        &mut self,
+        config_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+        portable: bool,
+        data_dir_pinned: bool,
+    ) {
+        if let Some(dir) = config_dir {
+            self.state.config_dir = Some(dir.to_path_buf());
+        }
+        let saved = config_dir.map(storage_settings::load);
+        let configured = saved
+            .as_ref()
+            .and_then(|saved| saved.working.folder.as_deref())
+            .filter(|_| !data_dir_pinned);
+        let (root, refused) = scratch_root_in(data_dir, portable, configured);
+        let applied = configured.is_some() && refused.is_none();
+        if let Some(refused) = refused {
+            let mut record = Notification::new(
+                Kind::Warning,
+                Source::Startup,
+                Text::new(TextKey::WorkingFolderUnavailable),
+                Text::new(TextKey::WorkingFolderUnavailableDetail)
+                    .value(refused.display().to_string())
+                    .value(root.display().to_string()),
+            );
+            record.action = Some(NotificationAction::ChangeFolder);
+            self.publish_notification(record);
+        }
+        self.working_applied = applied;
+        self.scratch_root_installed = Some(root);
+        let saved = saved.unwrap_or_default();
+        for row in [
+            StorageFolder::Logs,
+            StorageFolder::Crashes,
+            StorageFolder::Working,
+        ] {
+            let edit = &mut self.folder_edits[row.index()];
+            edit.start = saved.clone();
+            edit.saved = saved.clone();
+        }
+    }
+
+    /// Names the default settings folder, where a settings move is recorded,
+    /// and reads the move that waits there.
+    pub fn set_default_settings_folder(&mut self, dir: Option<PathBuf>) {
+        let table = dir
+            .as_deref()
+            .map(storage_settings::load)
+            .unwrap_or_default();
+        let edit = &mut self.folder_edits[StorageFolder::Settings.index()];
+        edit.start = table.clone();
+        edit.saved = table;
+        self.default_settings_dir = dir;
+    }
+
+    /// Publishes one startup warning for each thing the start could not do
+    /// as asked, each with the `Change folder` action.
+    pub fn publish_start_outcomes(&mut self, outcomes: &[StartOutcome]) {
+        let shown = |dir: &Path| dir.display().to_string();
+        for outcome in outcomes {
+            let (title, detail) = match outcome {
+                StartOutcome::LogFolderUnavailable { folder, fallback } => (
+                    TextKey::LogFolderUnavailable,
+                    match fallback {
+                        Some(fallback) => Text::new(TextKey::LogFolderUnavailableDetail)
+                            .value(shown(folder))
+                            .value(shown(fallback)),
+                        None => {
+                            Text::new(TextKey::LogFolderUnavailableNowhere).value(shown(folder))
+                        }
+                    },
+                ),
+                StartOutcome::CrashFolderUnavailable { folder, fallback } => (
+                    TextKey::CrashFolderUnavailable,
+                    match fallback {
+                        Some(fallback) => Text::new(TextKey::CrashFolderUnavailableDetail)
+                            .value(shown(folder))
+                            .value(shown(fallback)),
+                        None => {
+                            Text::new(TextKey::CrashFolderUnavailableNowhere).value(shown(folder))
+                        }
+                    },
+                ),
+                StartOutcome::SettingsNotMoved { folder, old } => (
+                    TextKey::SettingsNotMoved,
+                    Text::new(TextKey::SettingsNotMovedDetail)
+                        .value(shown(folder))
+                        .value(shown(old)),
+                ),
+                StartOutcome::SettingsNotFound { folder } => (
+                    TextKey::SettingsNotFound,
+                    Text::new(TextKey::SettingsNotFoundDetail).value(shown(folder)),
+                ),
+                StartOutcome::OldFilesNotDeleted { folder } => (
+                    TextKey::OldFilesNotDeleted,
+                    Text::new(TextKey::OldFilesNotDeletedDetail).value(shown(folder)),
+                ),
+            };
+            let mut record =
+                Notification::new(Kind::Warning, Source::Startup, Text::new(title), detail);
+            record.action = Some(NotificationAction::ChangeFolder);
+            self.publish_notification(record);
+        }
+    }
+
+    /// Runs the clear the previous session saved, then drops it from
+    /// `[storage]`. Files are deleted only when the saved folder is the folder
+    /// in use and the folder to clear is another one. Anything left behind
+    /// raises a warning.
+    pub fn run_pending_clear(&mut self) {
+        let Some(clear) = self
+            .folder_edit(StorageFolder::Working)
+            .start
+            .working
+            .clear
+            .clone()
+        else {
+            return;
+        };
+        let allowed = self.working_applied && !same_folder(&clear, &self.scratch_root());
+        let complete = !allowed || clear_working_files(&clear);
+        if let Err(refusal) =
+            self.save_row(StorageFolder::Working, |table| table.working.clear = None)
+        {
+            tracing::warn!(
+                ?refusal,
+                "the spent clear could not be dropped from settings"
+            );
+            self.folder_edit_mut(StorageFolder::Working)
+                .saved
+                .working
+                .clear = None;
+        }
+        self.folder_edit_mut(StorageFolder::Working)
+            .start
+            .working
+            .clear = None;
+        if !complete {
+            let mut record = Notification::new(
+                Kind::Warning,
+                Source::Startup,
+                Text::new(TextKey::OldFilesNotDeleted),
+                Text::new(TextKey::OldFilesNotDeletedDetail).value(clear.display().to_string()),
+            );
+            record.action = Some(NotificationAction::ChangeFolder);
+            self.publish_notification(record);
+        }
     }
 
     /// Removes the developed-frame stores, viewed-result renders, live
@@ -3882,14 +4502,17 @@ impl AppController {
                 let Some(short) = short.first() else {
                     return;
                 };
-                let text = format!(
-                    "{} has {:.1} GB free, {:.1} GB needed. Switching frames will be slower.",
-                    short.path.display(),
-                    short.free as f64 / 1e9,
-                    short.needed as f64 / 1e9
+                let text = Text::new(TextKey::LowDiskSpaceDetail)
+                    .value(short.path.display().to_string())
+                    .value(format!("{:.1}", short.free as f64 / 1e9))
+                    .value(format!("{:.1}", short.needed as f64 / 1e9));
+                let mut record = Notification::new(
+                    Kind::Warning,
+                    Source::Run,
+                    Text::new(TextKey::LowDiskSpace),
+                    text,
                 );
-                let mut record =
-                    Notification::new(Kind::Warning, Source::Run, "Low disk space", text);
+                record.action = Some(NotificationAction::ChangeWorkingFolder);
                 self.fill_project(&mut record, Some(index));
                 self.publish_notification(record);
             }
@@ -3932,11 +4555,6 @@ impl AppController {
     /// Installs the hook that opens a URL in the system browser.
     pub fn set_url_opener(&mut self, opener: UrlOpener) {
         self.url_opener = Some(opener);
-    }
-
-    /// Installs the hook that opens a folder in the system file manager.
-    pub fn set_folder_opener(&mut self, opener: FolderOpener) {
-        self.folder_opener = Some(opener);
     }
 
     /// Installs the factory that builds the release source for each Check
@@ -4541,19 +5159,16 @@ impl AppController {
                     tracing::warn!(error = %reason, "the frame set could not be re-opened");
                     let (title, text) = match self.performance.max_host_memory.as_ref() {
                         Some(cap) => (
-                            "Memory limit too small",
-                            format!(
-                                "The memory limit ({}) is too small for this project. Raise it in \
-                                 Settings \u{203a} Performance.",
-                                cap.text
-                            ),
+                            TextKey::MemoryLimitTooSmall,
+                            Text::new(TextKey::MemoryLimitAdvice).value(&cap.text),
                         ),
                         None => (
-                            "Frames not reopened",
-                            format!("The frames couldn't be reopened: {reason}."),
+                            TextKey::FramesNotReopened,
+                            Text::new(TextKey::FramesNotReopenedCause).value(reason.to_string()),
                         ),
                     };
-                    let mut record = Notification::new(Kind::Warning, Source::Run, title, text);
+                    let mut record =
+                        Notification::new(Kind::Warning, Source::Run, Text::new(title), text);
                     self.fill_project(&mut record, Some(index));
                     self.publish_notification(record);
                 }
@@ -4867,7 +5482,7 @@ impl AppController {
         OverlayView {
             on: self.state.overlay.on,
             opacity: self.state.overlay.opacity,
-            mode_label: self.state.overlay.mode.label(),
+            mode: self.state.overlay.mode,
             menu_open: self.state.overlay.menu_open && self.overlay_available(),
         }
     }
@@ -4879,12 +5494,12 @@ impl AppController {
         self.emit(ShellEvent::EditorChanged);
     }
 
-    /// Selects the mode named `label` from the list and closes the list.
-    pub fn choose_overlay_mode(&mut self, label: &str) {
+    /// Selects the mode spelled `id` from the list and closes the list.
+    pub fn choose_overlay_mode(&mut self, id: &str) {
         self.state.overlay.menu_open = false;
         let mode = OverlayMode::ALL
             .into_iter()
-            .find(|mode| mode.label() == label)
+            .find(|mode| mode.id() == id)
             .unwrap_or(self.state.overlay.mode);
         self.set_overlay_mode(mode);
     }
@@ -5173,11 +5788,12 @@ impl AppController {
             model.content_height,
             viewport_height,
         );
-        if let Some((key, generation)) = &tab.fresh_checkpoint {
-            for entry in &mut model.entries {
-                if entry.id.as_ref() == Some(key) {
-                    entry.fresh = Some(*generation);
-                }
+        for entry in &mut model.entries {
+            entry.colour = entry.id.as_deref().and_then(|id| tab.checkpoint_colour(id));
+            if let Some((key, generation)) = &tab.fresh_checkpoint
+                && entry.id.as_ref() == Some(key)
+            {
+                entry.fresh = Some(*generation);
             }
         }
         model
@@ -5416,7 +6032,7 @@ impl AppController {
 
     /// The right pane's refusal text for the active tab's current row, one
     /// entry per line; empty while it shows, or is rendering, an image.
-    pub fn composite_message_lines(&self) -> Vec<String> {
+    pub fn composite_message_lines(&self) -> Vec<Text> {
         match self.state.active().and_then(|tab| tab.row_planes.as_ref()) {
             Some(RowPlanes::Refused(lines)) => lines.clone(),
             _ => Vec::new(),
@@ -5614,7 +6230,10 @@ impl AppController {
             .iter()
             .find(|t| t.id == tab_id)
             .filter(|tab| export_source_for(tab).is_some())
-            .map(|tab| export_proposed_path(tab, format));
+            .and_then(|tab| {
+                let algorithm = row_export_info(tab)?.algorithm;
+                Some(export_proposed_path(tab, &algorithm, format))
+            });
         if proposed.is_none() {
             self.state.export_dialog = None;
         }
@@ -5826,19 +6445,6 @@ impl AppController {
         self.set_export_value(id, ParamValue::Enum(variant_id.to_string()));
     }
 
-    /// [`Self::export_choose`] for a control that names its variant by
-    /// label.
-    pub fn export_choose_label(&mut self, id: &str, label: &str) {
-        let variant = self.export_view().and_then(|view| {
-            let row = view.rows.into_iter().find(|r| r.id == id)?;
-            let at = row.choices.iter().position(|c| c == label)?;
-            row.choice_ids.get(at).cloned()
-        });
-        if let Some(variant) = variant {
-            self.export_choose(id, &variant);
-        }
-    }
-
     /// Moves the JPEG quality slider to `fraction` of its range.
     pub fn export_set_quality_fraction(&mut self, fraction: f32) {
         let Some(desc) = params_for(ExportFormat::Jpeg)
@@ -5901,8 +6507,8 @@ impl AppController {
 
     /// The open export modal's own context line, already composed for its
     /// row -- `None` when it is closed.
-    pub fn export_copy(&self) -> Option<&str> {
-        Some(self.state.export_dialog.as_ref()?.context.as_str())
+    pub fn export_copy(&self) -> Option<&Text> {
+        Some(&self.state.export_dialog.as_ref()?.context)
     }
 
     /// The open export modal's own stage: `"ready"` / `"writing"` /
@@ -5917,7 +6523,7 @@ impl AppController {
 
     /// The export modal's refusal text, one entry per line; empty unless
     /// its last write refused.
-    pub fn export_refusal_lines(&self) -> &[String] {
+    pub fn export_refusal_lines(&self) -> &[Text] {
         match self.state.export_dialog.as_ref().map(|d| &d.stage) {
             Some(ExportStage::Refused { lines, .. }) => lines,
             _ => &[],
@@ -5978,14 +6584,13 @@ impl AppController {
         problems: &[crate::input_config::ConfigError],
     ) {
         let line = match provenance {
-            crate::input_config::Provenance::Defaults => BUILT_IN_BINDINGS_LINE.to_string(),
-            crate::input_config::Provenance::File { overridden, .. } => match overridden {
-                0 => String::new(),
-                1 => "1 shortcut changed.".to_string(),
-                n => format!("{n} shortcuts changed."),
+            crate::input_config::Provenance::Defaults => Text::new(TextKey::DefaultShortcuts),
+            crate::input_config::Provenance::File { overridden, .. } => match *overridden {
+                0 => Text::plain(""),
+                n => Text::new(TextKey::ShortcutsChanged).count(n),
             },
         };
-        let problems = problems.iter().map(ToString::to_string).collect();
+        let problems = problems.iter().map(|problem| problem.text()).collect();
         self.state.input.source = Some((line, problems));
     }
 
@@ -6577,7 +7182,8 @@ impl AppController {
     /// The pinned functions' chips in registry order, then the temporary
     /// one; `open` follows the open flyout. While the search is unavailable
     /// every function has a chip. A temporary chip beside a full set of pins
-    /// drops every chip's value text.
+    /// drops every chip's value text. A size dot takes the selected source's
+    /// colour.
     pub fn function_chips(&self) -> Vec<ChipModel> {
         let bar = &self.state.function_bar;
         let (pinned, temporary) = if self.function_search_available() {
@@ -6586,6 +7192,9 @@ impl AppController {
             (&FunctionId::ALL[..], None)
         };
         let full = function_bar::full_bar(pinned.len(), temporary.is_some());
+        let source_color = self
+            .frame_pane_label_mark()
+            .map(|(LabelMark::Icon(color) | LabelMark::Swatch(color))| color);
         pinned
             .iter()
             .map(|&id| (id, false))
@@ -6594,6 +7203,7 @@ impl AppController {
                 let chip = self.function_chip(id, self.state.brush.open_flyout == Some(id));
                 ChipModel {
                     temporary,
+                    dot_color: chip.dot_diameter.and(source_color),
                     value_text: if full { None } else { chip.value_text },
                     ..chip
                 }
@@ -6651,7 +7261,7 @@ impl AppController {
     }
 
     /// The search list's footer text.
-    pub fn function_search_footer(&self) -> String {
+    pub fn function_search_footer(&self) -> Text {
         function_bar::pin_footer(self.state.function_bar.pinned.len())
     }
 
@@ -6682,6 +7292,12 @@ impl AppController {
         if std::mem::take(&mut self.state.function_bar.search_open) {
             self.emit(ShellEvent::EditorChanged);
         }
+    }
+
+    /// The names the window shows for the functions; a function without one
+    /// is listed only for a blank query.
+    pub fn set_function_search_words(&mut self, words: Vec<(FunctionId, String)>) {
+        self.state.function_bar.search_words = words;
     }
 
     /// The text typed into the function search.
@@ -6739,6 +7355,16 @@ impl AppController {
             .unwrap_or_default()
     }
 
+    /// The caps of the trigger that fires `action`, empty while unbound.
+    pub fn action_key_caps(&self, action: Action) -> Vec<String> {
+        self.state
+            .input
+            .table
+            .trigger(action)
+            .map(|trigger| crate::input_map::key_caps(&trigger))
+            .unwrap_or_default()
+    }
+
     /// The ids of the rows matching the query, in list order.
     fn function_search_ids(&self) -> Vec<FunctionId> {
         self.function_search_groups()
@@ -6780,7 +7406,13 @@ impl AppController {
                 (entry.group, row)
             })
             .collect();
-        let mut groups = function_bar::search_groups(rows, &self.state.function_bar.search_query);
+        let bar = &self.state.function_bar;
+        let mut groups = function_bar::search_groups(rows, &bar.search_query, |id| {
+            bar.search_words
+                .iter()
+                .find(|(worded, _)| *worded == id)
+                .map_or("", |(_, words)| words)
+        });
         if let Some(at) = self.state.function_bar.search_highlight
             && let Some(row) = groups.iter_mut().flat_map(|g| g.rows.iter_mut()).nth(at)
         {
@@ -6853,15 +7485,15 @@ impl AppController {
         }
     }
 
-    /// A button group of the open flyout chose the variant labelled `label`.
-    pub fn flyout_choice_selected(&mut self, setting: &str, label: &str) {
+    /// A button group of the open flyout chose the variant `variant_id`.
+    pub fn flyout_choice_selected(&mut self, setting: &str, variant_id: &str) {
         let Some((id, desc)) = self.open_flyout_setting(setting) else {
             return;
         };
         let settings_panel::ParamKind::Enum { variants } = &desc.kind else {
             return;
         };
-        let Some(variant) = variants.iter().find(|v| v.label == label) else {
+        let Some(variant) = variants.iter().find(|v| v.id == variant_id) else {
             return;
         };
         self.set_function_value(id, setting, &ParamValue::Enum(variant.id.clone()));
@@ -7832,21 +8464,177 @@ impl AppController {
         self.state.input.alt_held = false;
     }
 
-    pub fn input_groups(&self) -> Vec<InputGroupView> {
+    /// The Shortcuts tab's blocks, with the caps this platform draws.
+    pub fn shortcut_areas(&self) -> Vec<ShortcutAreaView> {
         self.state
             .input
             .table
-            .display_groups(self.function_search_available())
+            .shortcut_areas(self.function_search_available(), Platform::current())
     }
 
     /// The Input map's provenance line and its refusal lines; the built-in
     /// line and no refusals until a source is installed.
-    pub fn input_source(&self) -> (String, Vec<String>) {
+    pub fn input_source(&self) -> (Text, Vec<Text>) {
         self.state
             .input
             .source
             .clone()
-            .unwrap_or_else(|| (BUILT_IN_BINDINGS_LINE.to_string(), Vec::new()))
+            .unwrap_or_else(|| (Text::new(TextKey::DefaultShortcuts), Vec::new()))
+    }
+
+    /// The table row whose key the Shortcuts tab is waiting for.
+    pub fn shortcut_listening(&self) -> Option<usize> {
+        self.state.input.listening
+    }
+
+    /// The table row and the reason its last rebind did not apply.
+    pub fn shortcut_notice(&self) -> Option<(usize, &ShortcutNotice)> {
+        self.state
+            .input
+            .notice
+            .as_ref()
+            .map(|(row, notice)| (*row, notice))
+    }
+
+    /// The table row holding a pressed key that waits for Apply, and that
+    /// key's caps.
+    pub fn shortcut_pending(&self) -> Option<(usize, Vec<String>)> {
+        self.state.input.pending.map(|(row, key, mods)| {
+            (
+                row,
+                key_caps_on(&Trigger::Key { key, mods }, Platform::current()),
+            )
+        })
+    }
+
+    /// Starts waiting for the new key of table row `binding`; refused for a
+    /// row that is not one keyboard trigger. Clears the previous reason and
+    /// any pending key.
+    pub fn start_listening(&mut self, binding: usize) -> bool {
+        let keyboard = self
+            .state
+            .input
+            .table
+            .bindings
+            .get(binding)
+            .is_some_and(|b| matches!(b.trigger, Trigger::Key { .. }));
+        if keyboard {
+            self.state.input.listening = Some(binding);
+            self.state.input.pending = None;
+            self.state.input.notice = None;
+        }
+        keyboard
+    }
+
+    /// Stops listening and drops a pending key.
+    pub fn cancel_listening(&mut self) {
+        self.state.input.listening = None;
+        self.state.input.pending = None;
+    }
+
+    /// A key press while a Shortcuts row listens or holds a pending key;
+    /// returns whether it was taken, which is always then and never
+    /// otherwise. A modifier pressed alone keeps waiting and `Esc` drops the
+    /// row's state. Any other key a shortcut can use becomes the pending key,
+    /// replacing an earlier one, and changes nothing until `apply_shortcut`;
+    /// one it can't leaves the reason as the notice.
+    pub fn shortcut_key(&mut self, text: &str, mods: Modifiers) -> bool {
+        let input = &self.state.input;
+        let Some(binding) = input.listening.or(input.pending.map(|(row, ..)| row)) else {
+            return false;
+        };
+        let Some(key) = text.chars().next() else {
+            return true;
+        };
+        if ('\u{10}'..='\u{18}').contains(&key) {
+            return true;
+        }
+        self.cancel_listening();
+        if key == '\u{1b}' {
+            return true;
+        }
+        let key = key.to_lowercase().next().unwrap_or(key);
+        let mods = Modifiers {
+            space: false,
+            ..mods
+        };
+        match key_refusal(key) {
+            Some(reason) => {
+                self.state.input.notice = Some((binding, ShortcutNotice::Refused(reason)));
+            }
+            None if self.state.input.table.bindings[binding].trigger
+                == (Trigger::Key { key, mods }) => {}
+            None => self.state.input.pending = Some((binding, key, mods)),
+        }
+        true
+    }
+
+    /// Runs the pending rebind; returns whether one was pending. A taken key
+    /// or a failed save leaves the reason as the notice and the table as it
+    /// was.
+    pub fn apply_shortcut(&mut self) -> bool {
+        let Some((binding, key, mods)) = self.state.input.pending.take() else {
+            return false;
+        };
+        self.state.input.notice = self
+            .rebind(binding, key, mods)
+            .err()
+            .map(|notice| (binding, notice));
+        true
+    }
+
+    /// Moves table row `binding` to `trigger` and saves the table; the table
+    /// and the provenance line change only once the file is written.
+    fn rebind(&mut self, binding: usize, key: char, mods: Modifiers) -> Result<(), ShortcutNotice> {
+        let trigger = Trigger::Key { key, mods };
+        let table = &self.state.input.table;
+        let current = table.bindings[binding];
+        if current.trigger == trigger {
+            return Ok(());
+        }
+        if let Some(reason) = key_refusal(key) {
+            return Err(ShortcutNotice::Refused(reason));
+        }
+        let holder = FIXED_SHORTCUTS
+            .iter()
+            .find(|(fixed, _)| *fixed == trigger)
+            .map(|&(_, label)| label)
+            .or_else(|| {
+                table
+                    .bindings
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, other)| *i != binding && other.trigger == trigger)
+                    .find_map(|(_, other)| {
+                        [ShellMode::Stacking, ShellMode::Editor]
+                            .into_iter()
+                            .find(|mode| {
+                                current.action_in(*mode).is_some()
+                                    && other.action_in(*mode).is_some()
+                            })
+                            .and_then(|mode| other.action_in(mode))
+                            .map(Action::label)
+                    })
+            });
+        if let Some(holder) = holder {
+            let caps = key_caps_on(&trigger, Platform::current());
+            return Err(ShortcutNotice::Taken { caps, holder });
+        }
+        let mut changed = table.clone();
+        changed.bindings[binding].trigger = trigger;
+        let dir =
+            self.state.config_dir.as_deref().ok_or_else(|| {
+                ShortcutNotice::Refused(Text::new(TextKey::ShortcutNoSettingsFolder))
+            })?;
+        let path = crate::input_config::save(dir, &changed)
+            .map_err(|e| ShortcutNotice::Refused(e.text()))?;
+        let overridden = crate::input_config::count_overridden(&changed);
+        self.state.input.table = changed;
+        self.install_input_source(
+            &crate::input_config::Provenance::File { path, overridden },
+            &[],
+        );
+        Ok(())
     }
 
     pub fn open_settings(&mut self) -> bool {
@@ -7854,7 +8642,12 @@ impl AppController {
         true
     }
 
+    pub fn settings_open(&self) -> bool {
+        self.state.settings_open
+    }
+
     pub fn close_settings(&mut self) -> bool {
+        self.cancel_listening();
         self.leave_cap_rows();
         self.state.settings_open = false;
         false
@@ -7877,6 +8670,10 @@ impl AppController {
             || self.state.pending_restore.is_some()
             || self.state.pending_checkpoint_delete.is_some()
             || self.state.pending_frame_change.is_some()
+            || self
+                .state
+                .pending_merge
+                .is_some_and(|merge| merge.stage == MergeStage::Asking)
             || self.pending_divergence().is_some()
             || self.state.pending.is_some()
             || self.state.refusal_open
@@ -8087,14 +8884,14 @@ impl AppController {
         self.state.pending.as_ref().map(|(question, _)| question)
     }
 
-    /// The most recent refusal's already-rendered message, if any.
-    pub fn last_refusal(&self) -> Option<&str> {
-        self.state.last_refusal.as_deref()
+    /// The most recent refusal's message, if any.
+    pub fn last_refusal(&self) -> Option<&Text> {
+        self.state.last_refusal.as_ref()
     }
 
     /// The most recent refusal's own title, `Some` once any refusal was raised.
-    pub fn refusal_title(&self) -> Option<&str> {
-        self.state.refusal.as_ref().map(|r| r.title.as_str())
+    pub fn refusal_title(&self) -> Option<&Text> {
+        self.state.refusal.as_ref().map(|r| &r.title)
     }
 
     /// The action the most recent refusal's dialog offers beside dismissing it.
@@ -8121,6 +8918,7 @@ impl AppController {
                     projects: Vec::new(),
                     skipped,
                     capture_times: HashMap::new(),
+                    proposal_root: None,
                 })
             }
             OpenOutcome::Question(question, proposal) => {
@@ -8144,12 +8942,11 @@ impl AppController {
         self.state.pending_mismatch.as_ref()
     }
 
-    /// The pending mismatch's own copy, if one is raised: title, body and
+    /// The pending mismatch's own copy, if one is raised: body and
     /// file name -- what the mismatch dialog reads.
-    pub fn mismatch_copy(&self) -> Option<(&'static str, String, &str)> {
+    pub fn mismatch_copy(&self) -> Option<(Text, &str)> {
         self.state.pending_mismatch.as_ref().map(|p| {
             (
-                overlay::MISMATCH_TITLE,
                 overlay::mismatch_body(p.frame_count()),
                 p.file_name.as_str(),
             )
@@ -8169,6 +8966,7 @@ impl AppController {
                 projects: vec![project],
                 skipped: Vec::new(),
                 capture_times: HashMap::new(),
+                proposal_root: None,
             },
             Vec::new(),
         );
@@ -8182,12 +8980,11 @@ impl AppController {
     }
 
     /// The pending missing-sources notice's own copy, if accepting an open
-    /// raised one: title, body and file name -- what the missing-sources
+    /// raised one: body and file name -- what the missing-sources
     /// dialog reads.
-    pub fn sources_notice(&self) -> Option<(&'static str, String, &str)> {
+    pub fn sources_notice(&self) -> Option<(Text, &str)> {
         self.state.sources_notice.as_ref().map(|n| {
             (
-                overlay::SOURCES_MISSING_TITLE,
                 overlay::sources_missing_body(n.missing, n.total),
                 n.file_name.as_str(),
             )
@@ -8225,8 +9022,11 @@ impl AppController {
             self.record_failure(not_a_project_card(skipped.clone()));
         }
         if !opened.projects.is_empty() {
+            let from_proposal = opened.proposal_root.is_some();
+            let count = opened.projects.len();
+            let split_root = opened.proposal_root.filter(|_| count > 1);
             self.set_active_tab(Some(self.state.projects.len()));
-            if !self.state.overlay_survives_load {
+            if split_root.is_none() && !self.state.overlay_survives_load {
                 self.close_projects_overlay();
             }
             let mut thumbnails = thumbnails.into_iter();
@@ -8254,11 +9054,18 @@ impl AppController {
                 };
                 self.next_tab_id += 1;
                 let id = self.next_tab_id;
+                let proposed = match &project {
+                    GuiProject::Unsaved(stack) if from_proposal => {
+                        Some(overlay::ProposedStack::of(stack))
+                    }
+                    _ => None,
+                };
                 let mut tab = ProjectTab::new(project, id, picture, meta, geometry);
+                tab.proposed = proposed;
                 if let Some((missing, total, accepted_mismatch, file_name)) = missing {
                     tab.failure = Some(TabFailure {
                         kind: FailureKind::SourcesMissing,
-                        stage: String::new(),
+                        stage: None,
                         reason: overlay::sources_missing_sentence(missing, total),
                     });
                     // A project that just landed through `Open anyway` shows no
@@ -8279,6 +9086,9 @@ impl AppController {
                 }
             }
             self.sync_analytics_to_active_tab();
+            if let Some(root) = split_root {
+                self.announce_split(&root, count);
+            }
         }
         self.settle_tab_scroll();
         self.state.settings_scroll.offset = 0.0;
@@ -8293,7 +9103,6 @@ impl AppController {
     }
 
     fn refuse(&mut self, err: EntryError) -> OpenOutcome {
-        let message = err.to_string();
         match &err {
             EntryError::Unreadable { path }
             | EntryError::NoReadableFrames { path }
@@ -8306,33 +9115,26 @@ impl AppController {
         }
         let (title, action) = match &err {
             EntryError::NoReadableFrames { .. } | EntryError::Unreadable { .. } => {
-                ("No frames here", RefusalAction::PickFolder)
+                (TextKey::RefusedNoFrames, RefusalAction::PickFolder)
             }
-            EntryError::Read { .. } => ("This folder cannot be read", RefusalAction::PickFolder),
-            EntryError::ProjectRefused { .. } => {
-                ("This project cannot be opened", RefusalAction::Close)
-            }
+            EntryError::Read { .. } => (TextKey::RefusedFolder, RefusalAction::PickFolder),
+            EntryError::ProjectRefused { .. } => (TextKey::RefusedProject, RefusalAction::Close),
             EntryError::MixedKinds { .. } | EntryError::SeveralFolders { .. } => {
-                ("These images are not one stack", RefusalAction::Close)
+                (TextKey::RefusedNotOneStack, RefusalAction::Close)
             }
-            EntryError::UnreadableFrame { .. } => {
-                ("These frames cannot be read", RefusalAction::Close)
-            }
+            EntryError::UnreadableFrame { .. } => (TextKey::RefusedFrames, RefusalAction::Close),
         };
-        self.refuse_message(title, action, message);
+        self.refuse_message(Text::new(title), action, err.text());
         OpenOutcome::Refused(err)
     }
 
     /// Raises the refusal dialog with its own `title`, the `action` it
-    /// offers and an already-rendered `message`.
-    fn refuse_message(&mut self, title: &str, action: RefusalAction, message: String) {
-        self.state.last_refusal = Some(message.clone());
-        self.state.refusal = Some(Refusal {
-            title: title.to_string(),
-            action,
-        });
+    /// offers and the `message`.
+    fn refuse_message(&mut self, title: Text, action: RefusalAction, message: Text) {
+        self.state.last_refusal = Some(message);
+        self.state.refusal = Some(Refusal { title, action });
         self.state.refusal_open = true;
-        self.emit(ShellEvent::EntryRefused(message));
+        self.emit(ShellEvent::EntryRefused);
     }
 
     // -- Tabs as controller state. --
@@ -8346,6 +9148,7 @@ impl AppController {
             .enumerate()
             .map(|(i, tab)| ProjectTabRow {
                 title: tab.title.clone(),
+                title_key: None,
                 unsaved: tab.unsaved(),
                 selected: self.state.active == Some(i),
                 run_mark_icon: match &tab.run {
@@ -8361,7 +9164,8 @@ impl AppController {
             .chain(self.state.live_stack.as_ref().map(|_| {
                 let capture = self.capture_view();
                 ProjectTabRow {
-                    title: live_stack::TAB_TITLE.to_string(),
+                    title: String::new(),
+                    title_key: Some(live_stack::TAB_TITLE),
                     unsaved: false,
                     selected: self.state.live_stack_selected,
                     run_mark_icon: String::new(),
@@ -8413,29 +9217,29 @@ impl AppController {
 
     /// Why Start capture is greyed on the Live stack tab; `None` when a run
     /// can start.
-    pub fn start_capture_reason(&self) -> Option<String> {
+    pub fn start_capture_reason(&self) -> Option<Text> {
         self.run_refusal().or_else(|| self.settings_refusal())
     }
 
     /// Why the rig, the range or the output folder cannot take a run.
-    fn run_refusal(&self) -> Option<String> {
+    fn run_refusal(&self) -> Option<Text> {
         let live = self.state.live_stack.as_ref();
         self.capture_refusal(
             live.is_some_and(|live| live.frames().is_some()),
             live.is_some_and(|live| live.range_outside_travel(self.rig.travel_nm())),
         )
-        .or_else(|| Some(live?.output_folder_refusal()?.to_owned()))
+        .or_else(|| live?.output_folder_refusal())
     }
 
     /// The open Rig settings overlay holds a capture back without a line of
     /// its own: an empty reason.
-    fn settings_refusal(&self) -> Option<String> {
-        self.rig_settings_open().then(String::new)
+    fn settings_refusal(&self) -> Option<Text> {
+        self.rig_settings_open().then(|| Text::plain(""))
     }
 
     /// Why no capture can start over a range that is valid or not, inside the
     /// travel or outside it.
-    fn capture_refusal(&self, range_valid: bool, range_outside_travel: bool) -> Option<String> {
+    fn capture_refusal(&self, range_valid: bool, range_outside_travel: bool) -> Option<Text> {
         live_stack::start_capture_reason(
             self.state.calculator_open,
             &self.rig.status(),
@@ -8449,7 +9253,7 @@ impl AppController {
             self.job
                 .control
                 .is_some()
-                .then(|| "Wait for Fuse stack to finish".to_string())
+                .then(|| Text::new(TextKey::StartWaitFuse))
         })
     }
 
@@ -8460,7 +9264,7 @@ impl AppController {
         let ready = self.run_refusal().is_none();
         let mut view = live_stack::capture_view(self.rig.capture(), ready, self.unfinished().len());
         if view.toolbar == "resumable" {
-            view.resume_reason = self.resume_refusal().unwrap_or_default();
+            view.resume_reason = self.resume_refusal();
         }
         // A refusal names the run's files from the run folder on, not by their
         // whole path.
@@ -8469,16 +9273,18 @@ impl AppController {
             .as_ref()
             .and_then(|request| request.out_dir.parent())
             .filter(|above| !above.as_os_str().is_empty());
-        if let Some(above) = above {
+        if let (Some(above), Some(error)) = (above, &mut view.error) {
             let above = above.join("");
-            view.error = view.error.replace(&*above.to_string_lossy(), "");
+            for value in &mut error.values {
+                *value = value.replace(&*above.to_string_lossy(), "");
+            }
         }
         view
     }
 
     /// Why an ended capture cannot be resumed now. The range fields do not
     /// enter into it.
-    fn resume_refusal(&self) -> Option<String> {
+    fn resume_refusal(&self) -> Option<Text> {
         self.capture_refusal(true, false)
             .or_else(|| self.settings_refusal())
     }
@@ -8543,7 +9349,7 @@ impl AppController {
 
     /// The list's rows, newest first: when the run started, its folder's path
     /// as the row's key, and its progress with the folder's name.
-    pub fn resume_list(&self) -> Vec<(String, String, String)> {
+    pub fn resume_list(&self) -> Vec<(String, String, Text)> {
         self.unfinished()
             .iter()
             .map(|run| {
@@ -8551,12 +9357,10 @@ impl AppController {
                 (
                     checkpoints::local_date_and_time((run.started_unix_ms / 1000) as i64),
                     run.dir.to_string_lossy().into_owned(),
-                    format!(
-                        "{} of {} shots · {}",
-                        run.done,
-                        run.total,
-                        name.to_string_lossy()
-                    ),
+                    Text::new(TextKey::ResumeListRun)
+                        .value(run.done.to_string())
+                        .value(name.to_string_lossy())
+                        .count(run.total),
                 )
             })
             .collect()
@@ -8750,10 +9554,10 @@ impl AppController {
 
     /// Why no live preview runs: the connected rig has no frame source and no
     /// earlier preview is on screen.
-    pub fn live_preview_reason(&self) -> Option<&'static str> {
+    pub fn live_preview_reason(&self) -> Option<Text> {
         let shown = self.live_preview().is_some();
         (!shown && self.rig.status() == RigStatus::Connected && !self.rig.frame_source())
-            .then_some("No preview: this rig does not send frames.")
+            .then(|| Text::new(TextKey::NoPreview))
     }
 
     /// Whether a failure ended the run's live preview.
@@ -8823,26 +9627,20 @@ impl AppController {
             // prints them as they are.
             if rejected.path.is_dir() {
                 let count = rejected.reason.split(' ').next().map(str::parse::<usize>);
-                notice.existing = Some(match count {
-                    Some(Ok(1)) => "1 older file is ignored".to_string(),
-                    Some(Ok(n)) => format!("{n} older files are ignored"),
-                    _ => rejected.reason,
-                });
+                match count {
+                    Some(Ok(n)) => notice.older = Some(n),
+                    _ => notice.note = Some(rejected.reason),
+                }
             } else {
                 notice.files += 1;
                 if notice.files == 1 {
-                    let name = rejected
+                    notice.name = rejected
                         .path
                         .file_name()
                         .unwrap_or_default()
-                        .to_string_lossy();
-                    let reason = match rejected.reason.as_str() {
-                        "no capture time: the file has no readable DateTimeOriginal" => {
-                            "no capture time in the file"
-                        }
-                        reason => reason,
-                    };
-                    notice.first = format!("{name}: {reason}");
+                        .to_string_lossy()
+                        .into_owned();
+                    notice.reason = rejected.reason;
                 }
             }
             if notice.files == 0 {
@@ -8859,10 +9657,10 @@ impl AppController {
                     let mut record = Notification::new(
                         Kind::Warning,
                         Source::Run,
-                        "Some frames were not used",
+                        Text::new(TextKey::FramesNotUsed),
                         message,
                     );
-                    record.project_title = Some(live_stack::TAB_TITLE.to_string());
+                    record.project_title = Some(Text::new(live_stack::TAB_TITLE));
                     self.rejection_notice.id = Some(self.publish_notification(record));
                 }
             }
@@ -8922,10 +9720,10 @@ impl AppController {
     /// The connected rig as the tab shows it; `None` while no rig is
     /// connected.
     fn axis_state(&self) -> Option<AxisState> {
-        let (_, provenance) = self.rig.axis_report()?;
+        let provenance = self.rig.axis_report()?;
         Some(AxisState {
             position_nm: self.rig.position_nm(),
-            provenance,
+            provenance: Some(provenance),
             travel_nm: self.rig.travel_nm(),
             moving: self.rig.moving() || self.held_by_test(),
             last_move: self.rig.last_move().clone(),
@@ -8947,21 +9745,22 @@ impl AppController {
             .unwrap_or_default();
         if self.rig.sweeping() {
             let sweep = self.rig.sweep();
-            view.motion = if self.rig.sweep_stopping() {
-                "Stopping\u{2026}".to_string()
+            view.motion = Some(if self.rig.sweep_stopping() {
+                Text::new(TextKey::JogStopping)
             } else {
-                format!("Searching, swept {} of {}", sweep.done, sweep.total)
-            };
+                Text::new(TextKey::JogSearchingSwept)
+                    .value(sweep.done.to_string())
+                    .value(sweep.total.to_string())
+            });
         }
         if self.held_by_test() {
             // Set here too: the run can outlast the connection, after a profile
             // switch.
             view.moving = true;
-            view.motion = if self.rig.test_stopped() {
-                "Stopping\u{2026}".to_string()
-            } else {
-                String::new()
-            };
+            view.motion = self
+                .rig
+                .test_stopped()
+                .then(|| Text::new(TextKey::JogStopping));
         }
         view
     }
@@ -9234,13 +10033,14 @@ impl AppController {
     fn report_capture_end(&mut self) {
         let run = self.rig.capture();
         let (kind, title, message) = match run.state {
-            CaptureState::Failed => (Kind::Failure, "Capture failed", run.message.clone()),
-            CaptureState::Finished => (Kind::Info, "Capture finished", String::new()),
+            CaptureState::Failed => (Kind::Failure, TextKey::CaptureFailed, run.message.clone()),
+            CaptureState::Finished => (Kind::Info, TextKey::CaptureFinished, None),
             _ => return,
         };
-        let mut record = Notification::new(kind, Source::Run, title, message);
+        let message = message.unwrap_or_else(|| Text::plain(""));
+        let mut record = Notification::new(kind, Source::Run, Text::new(title), message);
         // The tab stands where a fuse's record names its project.
-        record.project_title = Some(live_stack::TAB_TITLE.to_string());
+        record.project_title = Some(Text::new(live_stack::TAB_TITLE));
         if kind == Kind::Failure {
             self.publish_notification(record);
         } else {
@@ -9253,7 +10053,7 @@ impl AppController {
     /// returns the load error. An open Rig settings overlay follows to the
     /// chosen profile, loaded fresh; its unsaved edits are dropped, as Cancel
     /// drops them.
-    pub fn select_rig_profile(&mut self, name: &str) -> Result<(), String> {
+    pub fn select_rig_profile(&mut self, name: &str) -> Result<(), Text> {
         self.rig_menu_open = false;
         self.rig.select(name)?;
         if self.rig_settings_open() {
@@ -9367,13 +10167,12 @@ impl AppController {
     /// Opens the Rig settings overlay on the chosen profile, closing the
     /// popover and the overlays that share its place.
     pub fn open_rig_settings(&mut self) {
-        let view = self.rig.view();
-        if !view.chosen {
+        let Some(name) = self.rig.selected_name().map(str::to_string) else {
             return;
-        }
+        };
         self.close_for_rig_settings();
-        if let Err(err) = self.rig.open_editor(Some(&view.name)) {
-            tracing::warn!("capture profile {}: {err}", view.name);
+        if let Err(err) = self.rig.open_editor(Some(&name)) {
+            tracing::warn!("capture profile {name}: {err:?}");
         }
     }
 
@@ -9386,7 +10185,7 @@ impl AppController {
         }
         self.close_for_rig_settings();
         if let Err(err) = self.rig.open_editor(None) {
-            tracing::warn!("new capture profile: {err}");
+            tracing::warn!("new capture profile: {err:?}");
         }
     }
 
@@ -9398,14 +10197,11 @@ impl AppController {
         self.emit(ShellEvent::LiveStackChanged);
     }
 
-    /// Writes the edited profile; the overlay closes once it is saved, and a
-    /// new profile's save opens the popover on the reread list.
+    /// Writes the edited profile; the overlay closes once it is saved, and the
+    /// saved profile is the chosen one.
     pub fn save_rig_settings(&mut self) {
         self.rig_settings_menu = None;
-        let new = self.rig.editor().is_some_and(crate::rig::RigEditor::is_new);
-        if self.rig.save_editor() && new {
-            self.rig_menu_open = true;
-        }
+        self.rig.save_editor();
     }
 
     /// Whether the overlay's Delete waits for confirmation.
@@ -9495,7 +10291,7 @@ impl AppController {
             )
         })?;
         if self.rig.travel_reported() == Some(false) {
-            view.step_caption = "Rail travel unknown".to_owned();
+            view.step_caption = Some(Text::new(TextKey::RailTravelUnknown));
         }
         Some(view)
     }
@@ -9628,7 +10424,9 @@ impl AppController {
         if self.state.active != active {
             self.discard_live_stroke();
             self.cancel_frame_drag();
+            self.state.card_drag = None;
             self.state.pending_frame_change = None;
+            self.state.pending_merge = None;
         }
         self.state.active = active;
         // A list hidden by an unavailable overlay must not come back by itself.
@@ -9747,8 +10545,12 @@ impl AppController {
     /// tab closes, and "+" stays selected if it already was.
     fn remove_tab(&mut self, index: usize, now: Instant) {
         self.cancel_frame_drag();
+        self.state.card_drag = None;
         self.state.last_close = Some(now);
         let closed = self.state.projects.remove(index);
+        self.state
+            .pending_merge
+            .take_if(|merge| merge.source == closed.id || merge.target == closed.id);
         self.state.analytics.cache.remove(&closed.id);
         if self.state.analytics.tab == Some(closed.id) {
             self.stop_analytics_count();
@@ -9968,17 +10770,44 @@ impl AppController {
     /// Opens the overlay, or closes it if it is already open -- the
     /// four-square button's own toggle, and `Esc`'s.
     pub fn toggle_projects_overlay(&mut self) {
-        self.state.overlay_open = !self.state.overlay_open;
         if self.state.overlay_open {
-            self.close_calculator();
-            self.close_analytics();
-            self.close_function_search();
+            self.close_projects_overlay();
+        } else {
+            self.open_projects_overlay();
         }
-        self.state.overlay_survives_load = self.state.overlay_open && self.load_in_flight();
-        self.notifications
-            .set_projects_open(self.state.overlay_open);
+    }
+
+    fn open_projects_overlay(&mut self) {
+        self.state.overlay_open = true;
+        self.close_calculator();
+        self.close_analytics();
+        self.close_function_search();
+        self.state.overlay_survives_load = self.load_in_flight();
+        self.notifications.set_projects_open(true);
         self.set_gallery_scroll(self.state.gallery_scroll.offset);
         self.emit(ShellEvent::OverlayChanged);
+    }
+
+    /// The sentence about the projects a folder just opened as, until the
+    /// overlay closes.
+    pub fn split_notice(&self) -> Option<&Text> {
+        self.state.split_notice.as_ref()
+    }
+
+    /// Opens the overlay over the `count` projects `root` opened as and says
+    /// how to merge them, there and in one notification.
+    fn announce_split(&mut self, root: &Path, count: usize) {
+        self.open_projects_overlay();
+        let message = Text::new(TextKey::SplitHowToMerge)
+            .value(images::file_name(root))
+            .count(count);
+        self.state.split_notice = Some(message.clone());
+        self.publish_notification(Notification::new(
+            Kind::Info,
+            Source::Import,
+            Text::new(TextKey::OpenedAsProjects).count(count),
+            message,
+        ));
     }
 
     /// Closes the overlay if it is open; a no-op otherwise.
@@ -9986,6 +10815,8 @@ impl AppController {
         if self.state.overlay_open {
             self.state.overlay_open = false;
             self.state.overlay_survives_load = false;
+            self.state.split_notice = None;
+            self.state.card_drag = None;
             self.notifications.set_projects_open(false);
             self.emit(ShellEvent::OverlayChanged);
         }
@@ -10389,14 +11220,12 @@ impl AppController {
         let mut view = self.state.calculator.view();
         if let Some(live) = self.selected_live_stack() {
             let settle = live.timing_field(SETTLE_ID);
-            let caption = settle
-                .label
-                .split_once(" (")
-                .map_or(settle.label.as_str(), |(head, _)| head)
-                .to_string();
             let value = format!("{} s", trimmed(live.timing_value(SETTLE_ID)));
-            view.entered.push((caption, value));
+            view.entered.push((caption(&settle.label), value));
             view.fields.push(Some(settle));
+            let key = (param_texts::CAPTURE_SEQUENCER, SETTLE_ID);
+            view.entered_params.push(key);
+            view.field_params.push(Some(key));
         }
         view
     }
@@ -10420,9 +11249,9 @@ impl AppController {
         self.close_calculator();
     }
 
-    /// Selects the calculator's optics by its variant label.
-    pub fn calculator_set_optics(&mut self, label: &str) {
-        self.state.calculator.set_optics(label);
+    /// Selects the calculator's optics by its variant id.
+    pub fn calculator_set_optics(&mut self, variant_id: &str) {
+        self.state.calculator.set_optics(variant_id);
         self.emit(ShellEvent::CalculatorChanged);
     }
 
@@ -10543,26 +11372,28 @@ impl AppController {
 
     /// The gallery's own heading: `"Open projects"` while every attempt this
     /// session opened, `"Projects"` the moment any did not.
-    pub fn gallery_heading(&self) -> &'static str {
-        if self.state.failures.is_empty() {
-            "Open projects"
+    pub fn gallery_heading(&self) -> Text {
+        Text::new(if self.state.failures.is_empty() {
+            TextKey::GalleryOpenProjects
         } else {
-            "Projects"
+            TextKey::GalleryProjects
+        })
+    }
+
+    /// The count beside the gallery's heading: every card it shows, empty
+    /// while it shows none.
+    pub fn gallery_count_text(&self) -> String {
+        match self.state.projects.len() + self.state.failures.len() {
+            0 => String::new(),
+            cards => cards.to_string(),
         }
     }
 
-    /// The gallery's own count line, beside its heading: `"N open"`, or
-    /// `"N · M did not open"` once a failure card exists.
-    pub fn gallery_count_text(&self) -> String {
-        if self.state.failures.is_empty() {
-            format!("{} open", self.state.projects.len())
-        } else {
-            format!(
-                "{} · {} did not open",
-                self.state.projects.len() + self.state.failures.len(),
-                self.state.failures.len()
-            )
-        }
+    /// The note at the heading's trailing edge: `"M did not open"` once a
+    /// failure card exists, `None` before.
+    pub fn gallery_note(&self) -> Option<Text> {
+        let failed = self.state.failures.len();
+        (failed > 0).then(|| Text::new(TextKey::GalleryNotOpened).count(failed))
     }
 
     /// Every card the gallery shows, positioned on the grid: one per open
@@ -10579,7 +11410,6 @@ impl AppController {
         let mut cards = Vec::with_capacity(self.state.projects.len() + self.state.failures.len());
         for (i, tab) in self.state.projects.iter().enumerate() {
             let fusing = running == Some(i);
-            let frame_count = entry::tab_frame_count(&tab.project);
             let phase_line = fusing
                 .then(|| job::phase_line(&tab.run, progress.as_ref()))
                 .flatten();
@@ -10589,21 +11419,19 @@ impl AppController {
             let (kind, headline, stage, reason, action_label) = match showing_failure {
                 Some(failure) => (
                     failure.kind.card_kind().to_string(),
-                    failure.kind.headline().to_string(),
+                    Some(failure.kind.headline()),
                     failure.stage.clone(),
-                    failure.reason.clone(),
-                    failure.kind.action_label().to_string(),
+                    Some(failure.reason.clone()),
+                    failure.kind.action_label(),
                 ),
-                None => (
-                    "open".to_string(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                ),
+                None => ("open".to_string(), None, None, None, None),
             };
             let (x, y) = overlay::card_origin(cards.len(), columns);
+            let (badge, unsure) = tab.capture_badge();
             cards.push(CardView {
+                badge,
+                unsure,
+                time_span: tab.time_span(),
                 kind,
                 opened: true,
                 current: self.state.active == Some(i),
@@ -10616,9 +11444,9 @@ impl AppController {
                 },
                 project_name: tab.title.clone(),
                 meta_text: open_card_meta(
-                    frame_count,
+                    tab.frames.len(),
                     tab.listed_checkpoint_count(),
-                    phase_line.as_deref(),
+                    phase_line,
                 ),
                 headline,
                 stage,
@@ -10639,11 +11467,14 @@ impl AppController {
                 fusing: false,
                 fusing_fraction: 0.0,
                 project_name: failure.title.clone(),
-                meta_text: failure.meta.clone(),
-                headline: failure.kind.headline().to_string(),
+                meta_text: Vec::new(),
+                badge: String::new(),
+                unsure: false,
+                time_span: String::new(),
+                headline: Some(failure.kind.headline()),
                 stage: failure.stage.clone(),
-                reason: failure.reason.clone(),
-                action_label: failure.kind.action_label().to_string(),
+                reason: Some(failure.reason.clone()),
+                action_label: failure.kind.action_label(),
                 picture: None,
                 x,
                 y,
@@ -10673,13 +11504,223 @@ impl AppController {
 
     /// A gallery card's own click, by its position in [`Self::project_cards`]:
     /// switches to that project and closes the overlay for an open card, a
-    /// no-op for a not-opened one -- there is nothing to switch to.
+    /// no-op for a not-opened one -- there is nothing to switch to. Releasing
+    /// a drag on the card it started from is not a click.
     pub fn select_gallery_card(&mut self, index: usize) {
-        if index >= self.state.projects.len() {
+        // The toolkit reports the click before the release that ends the drag.
+        if self.dragged_card().is_some() || index >= self.state.projects.len() {
             return;
         }
         // Closes the overlay too -- `select_project`'s own job now.
         self.select_project(index);
+    }
+
+    /// Asks to merge the project of card `source` into that of card `onto`,
+    /// both positions in [`Self::project_cards`]. Silent for a card dropped
+    /// onto itself, past the last card or while a dialog is open; any other
+    /// merge that cannot run pops up why.
+    pub fn request_merge(&mut self, source: usize, onto: usize) {
+        let open = self.state.projects.len();
+        if source == onto || source >= open || onto >= open + self.state.failures.len() {
+            return;
+        }
+        if !self.check_merge(source, onto) {
+            return;
+        }
+        self.state.pending_merge = Some(PendingMerge {
+            source: self.state.projects[source].id,
+            target: self.state.projects[onto].id,
+            stage: MergeStage::Asking,
+        });
+        self.emit(ShellEvent::ProjectsChanged);
+    }
+
+    /// Whether tab `source` can be merged into card `onto` now, popping up why
+    /// not. An open dialog covers the overview, so it refuses without a word.
+    fn check_merge(&mut self, source: usize, onto: usize) -> bool {
+        if self.dialog_open() {
+            return false;
+        }
+        let Some(message) = self.merge_refusal(source, onto) else {
+            return true;
+        };
+        self.refuse_merge(message);
+        false
+    }
+
+    fn refuse_merge(&mut self, message: Text) {
+        self.refuse_message(
+            Text::new(TextKey::MergeRefusedTitle),
+            RefusalAction::Acknowledge,
+            message,
+        );
+    }
+
+    /// Why tab `source` cannot be merged into card `onto` now, if it cannot.
+    fn merge_refusal(&self, source: usize, onto: usize) -> Option<Text> {
+        let from = &self.state.projects[source];
+        let Some(into) = self.state.projects.get(onto) else {
+            return Some(Text::new(TextKey::MergeOnlyOpen));
+        };
+        let refused = if job::is_live(&from.run) || job::is_live(&into.run) {
+            ImportRefused::JobRunning
+        } else if self.saving_tab(from.id) {
+            return Some(Text::new(TextKey::MergeWaitsForSave));
+        } else if let Some(tab) = [from, into].into_iter().find(|tab| tab.modified()) {
+            return Some(Text::new(TextKey::MergeAlreadyModified).value(tab.title.as_str()));
+        } else if self.state.import.in_flight {
+            ImportRefused::StillChecking
+        } else if self.mode() != ShellMode::Stacking {
+            ImportRefused::NotStacking
+        } else {
+            entry::expand_import(&from.included_frames(), &into.frames).err()?
+        };
+        Some(refused.text())
+    }
+
+    /// The merge confirmation's words, while it is open.
+    pub fn merge_confirmation(&self) -> Option<MergeCopy> {
+        let merge = self
+            .state
+            .pending_merge
+            .filter(|merge| merge.stage == MergeStage::Asking)?;
+        let from = &self.state.projects[self.tab_index(merge.source)?];
+        let into = &self.state.projects[self.tab_index(merge.target)?];
+        let side = |tab: &ProjectTab, count: usize| {
+            let span = tab.time_span();
+            let side = |key| Text::new(key).value(tab.title.as_str()).count(count);
+            if span.is_empty() {
+                side(TextKey::MergeSide)
+            } else {
+                side(TextKey::MergeSideSpan).value(span)
+            }
+        };
+        Some(MergeCopy {
+            title: Text::new(TextKey::MergeTitle),
+            body: Text::new(TextKey::MergeBody),
+            sides: [
+                side(from, from.included_frames().len()),
+                side(into, into.frames.len()),
+            ],
+        })
+    }
+
+    /// `Cancel` on the merge confirmation: both projects stay as they are.
+    pub fn cancel_merge(&mut self) {
+        let asked = self
+            .state
+            .pending_merge
+            .take_if(|merge| merge.stage == MergeStage::Asking);
+        if asked.is_some() {
+            self.emit(ShellEvent::ProjectsChanged);
+        }
+    }
+
+    /// `Merge` on the confirmation: the target becomes active, the overlay
+    /// stays open and the source's kept frames are imported, returning the
+    /// scan's thread.
+    pub fn confirm_merge(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        let merge = self
+            .state
+            .pending_merge
+            .take_if(|merge| merge.stage == MergeStage::Asking)?;
+        let source = self.tab_index(merge.source)?;
+        let target = self.tab_index(merge.target)?;
+        if !self.check_merge(source, target) {
+            self.emit(ShellEvent::ProjectsChanged);
+            return None;
+        }
+        let frames = self.state.projects[source].included_frames();
+        self.set_active_tab(Some(target));
+        self.settle_tab_scroll();
+        self.settle_settings_scroll();
+        self.emit(ShellEvent::ProjectsChanged);
+        let scan = self
+            .try_add_frames(&frames)
+            .map_err(|refused| self.refuse_merge(refused.text()))
+            .ok()
+            .flatten()?;
+        self.state.pending_merge = Some(PendingMerge {
+            stage: MergeStage::Importing,
+            ..merge
+        });
+        Some(scan)
+    }
+
+    /// Closes the source once its frames have landed in the active target.
+    fn finish_merge(&mut self) {
+        let active = self.state.active().map(|tab| tab.id);
+        let landed = self
+            .state
+            .pending_merge
+            .take_if(|merge| merge.stage == MergeStage::Importing && Some(merge.target) == active);
+        if let Some(source) = landed.and_then(|merge| self.tab_index(merge.source)) {
+            self.remove_tab(source, Instant::now());
+        }
+    }
+
+    /// A press, movement or release on card `position`, at a point in the
+    /// card grid's coordinates. Only an open card can be dragged; releasing a
+    /// moved one over another card asks to merge it there.
+    pub fn card_drag_pointer(&mut self, position: usize, kind: PointerKind, x: f32, y: f32) {
+        match kind {
+            PointerKind::Down => {
+                if position >= self.state.projects.len() {
+                    return;
+                }
+                self.state.card_drag = Some(CardDrag {
+                    from: position,
+                    press: (x, y),
+                    current: (x, y),
+                    moved: false,
+                });
+            }
+            PointerKind::Move => {
+                let Some(drag) = self.state.card_drag.as_mut() else {
+                    return;
+                };
+                drag.current = (x, y);
+                drag.moved |= (x - drag.press.0).abs() > CARD_DRAG_SLOP
+                    || (y - drag.press.1).abs() > CARD_DRAG_SLOP;
+            }
+            PointerKind::Up => {
+                let Some(drag) = self.state.card_drag.take() else {
+                    return;
+                };
+                if drag.moved
+                    && let Some(onto) = self.card_under((x, y))
+                {
+                    self.request_merge(drag.from, onto);
+                }
+            }
+        }
+        self.emit(ShellEvent::OverlayChanged);
+    }
+
+    fn card_under(&self, (x, y): (f32, f32)) -> Option<usize> {
+        let columns = overlay::columns(self.state.gallery_width);
+        let cards = self.state.projects.len() + self.state.failures.len();
+        overlay::card_at(x, y, columns, cards)
+    }
+
+    /// The card being dragged, once it has moved.
+    pub fn dragged_card(&self) -> Option<usize> {
+        let drag = self.state.card_drag.filter(|drag| drag.moved)?;
+        Some(drag.from)
+    }
+
+    /// How far the dragged card is from where it was pressed.
+    pub fn card_drag_offset(&self) -> (f32, f32) {
+        self.state.card_drag.map_or((0.0, 0.0), |drag| {
+            (drag.current.0 - drag.press.0, drag.current.1 - drag.press.1)
+        })
+    }
+
+    /// The open card other than the dragged one under the pointer.
+    pub fn drop_target(&self) -> Option<usize> {
+        let drag = self.state.card_drag.filter(|drag| drag.moved)?;
+        self.card_under(drag.current)
+            .filter(|&onto| onto != drag.from && onto < self.state.projects.len())
     }
 
     /// The card at gallery index `index`'s own kind string, if it is showing
@@ -10806,6 +11847,7 @@ impl AppController {
                             Some(project) => {
                                 self.accept(
                                     Opened {
+                                        proposal_root: None,
                                         projects: vec![project],
                                         skipped: Vec::new(),
                                         capture_times: HashMap::new(),
@@ -10815,9 +11857,10 @@ impl AppController {
                             }
                             None => {
                                 self.refuse_message(
-                                    "This project cannot be opened",
+                                    Text::new(TextKey::RefusedProject),
                                     RefusalAction::Close,
-                                    format!("{} couldn't be opened.", pending.file_name),
+                                    Text::new(TextKey::ProjectCouldNotOpen)
+                                        .value(pending.file_name.as_str()),
                                 );
                             }
                         }
@@ -10854,9 +11897,9 @@ impl AppController {
             },
             Err(refused) => {
                 self.refuse_message(
-                    "These are not the project's frames",
+                    Text::new(TextKey::NotProjectFramesTitle),
                     RefusalAction::Close,
-                    refused.message(),
+                    refused.text(),
                 );
             }
         }
@@ -10866,12 +11909,16 @@ impl AppController {
         self.set_gallery_scroll(self.state.gallery_scroll.offset + delta_px);
     }
 
+    /// The scrollable height: the card rows plus the clip slack the gallery
+    /// keeps on both sides of its grid, so the last row ends as far inside the
+    /// viewport as the first starts.
     fn gallery_content_height(&self) -> f32 {
         let columns = overlay::columns(self.state.gallery_width);
-        overlay::content_height(
-            self.state.projects.len() + self.state.failures.len(),
-            columns,
-        )
+        let cards = self.state.projects.len() + self.state.failures.len();
+        match overlay::content_height(cards, columns) {
+            0.0 => 0.0,
+            rows => rows + 2.0 * overlay::GALLERY_CLIP_SLACK,
+        }
     }
 
     fn set_gallery_scroll(&mut self, offset_px: f32) {
@@ -11085,6 +12132,25 @@ impl AppController {
         self.set_algorithm("fuse", id);
     }
 
+    /// Selects `fuse_id` on the active tab and types each `(key, text)` pair
+    /// into the field declaring `key`: the algorithm's or a project one.
+    pub fn choose_launch_settings(&mut self, fuse_id: &str, pairs: &[(String, String)]) {
+        self.set_fuse_algorithm(fuse_id);
+        for (key, text) in pairs {
+            let section = [
+                "fuse",
+                settings_panel::ALIGN_SWITCH_SECTION,
+                "prepare",
+                "finish",
+            ]
+            .into_iter()
+            .find(|section| settings_panel::find_desc(section, fuse_id, "", key).is_some());
+            if let Some(section) = section {
+                self.set_param_text(section, key, text);
+            }
+        }
+    }
+
     pub fn set_align_algorithm(&mut self, id: &str) {
         self.set_algorithm("align", id);
     }
@@ -11138,7 +12204,8 @@ impl AppController {
     }
 
     /// Opens or closes one picker/enum menu, `key` being the row's own
-    /// `"<section>:<id>"` -- only one menu is ever open at a time.
+    /// `"<section>:<id>"` -- only one menu is ever open at a time. The panel
+    /// scrolls until the opened list shows whole.
     fn toggle_param_menu(&mut self, key: &str) {
         let Some(tab) = self.state.active_mut() else {
             return;
@@ -11149,6 +12216,13 @@ impl AppController {
             Some(key.to_string())
         };
         self.emit(ShellEvent::SettingsChanged);
+        let scroll = self.state.settings_scroll;
+        let offset = settings_panel::scroll_to_open_menu(
+            &self.settings_rows().0,
+            scroll.offset,
+            scroll.viewport,
+        );
+        self.set_settings_scroll(offset);
     }
 
     /// `toggle_param_menu`, composing the row key from its own
@@ -11818,7 +12892,7 @@ impl AppController {
     fn image_row_height(&self) -> f32 {
         match self.source_presentation() {
             SourcePresentation::List => images::ROW_HEIGHT,
-            SourcePresentation::ImageList => 120.0,
+            SourcePresentation::ImageList => images::IMAGE_LIST_ROW_HEIGHT,
             SourcePresentation::Large => 200.0,
         }
     }
@@ -11971,9 +13045,7 @@ impl AppController {
                     == (tab.id, tab.session_generation, row.key.as_str())
             });
         if failed {
-            return Some(FramePane::Refused(job::checkpoint_refusal_lines(
-                &checkpoint_pane_label(&row),
-            )));
+            return Some(FramePane::Refused);
         }
         Some(match (tab.result_preview(&row.key), display_image(tab)) {
             (Some(pixels), Some(image)) => FramePane::Preview {
@@ -11991,20 +13063,31 @@ impl AppController {
         groups.rows.into_iter().find(|row| row.key == key)
     }
 
-    /// The left pane's label: `Checkpoint · [<name> · ]<method> <time>[ · N
-    /// strokes]` while a checkpoint is chosen, else the selected
-    /// frame's file name; empty with no tab active or nothing selected. On the
-    /// Live stack tab, the latest frame's file name, empty before the first.
-    pub fn frame_pane_label(&self) -> String {
+    /// The left pane's label as the parts of a line: `Checkpoint · [<name> · ]
+    /// <method> <time>[ · N strokes]` while a checkpoint is chosen, else the
+    /// selected frame's file name; empty with no tab active or nothing
+    /// selected. On the Live stack tab, the latest frame's file name, "Frame"
+    /// before the first.
+    pub fn frame_pane_line(&self) -> Vec<Text> {
         if self.state.live_stack_selected {
-            return self.live_frame().map(images::file_name).unwrap_or_default();
+            return vec![match self.live_frame() {
+                Some(path) => Text::plain(images::file_name(path)),
+                None => Text::new(TextKey::Frame),
+            }];
         }
         if let Some(row) = self.source_row() {
             return checkpoint_pane_label(&row);
         }
         self.selected_frame_path()
-            .map(|path| images::file_name(&path))
-            .unwrap_or_default()
+            .map(|path| Text::plain(images::file_name(&path)))
+            .into_iter()
+            .collect()
+    }
+
+    /// [`Self::frame_pane_line`] as the test window words it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn frame_pane_label(&self) -> String {
+        crate::texts::english_line(&self.frame_pane_line())
     }
 
     /// The mark ahead of the left pane label: the checkpoint icon in the
@@ -12033,7 +13116,7 @@ impl AppController {
     ) -> Result<Option<std::thread::JoinHandle<()>>, ImportRefused> {
         let result = self.try_add_frames(paths);
         if let Err(refused) = &result {
-            let message = refused.to_string();
+            let message = refused.text();
             let mut record =
                 Notification::new(Kind::Failure, Source::Import, message.clone(), message);
             self.fill_active_project(&mut record);
@@ -12122,11 +13205,18 @@ impl AppController {
         let Some(index) = self.tab_index(scan.tab_id) else {
             return;
         };
+        let merging = self.state.pending_merge.is_some_and(|merge| {
+            merge.stage == MergeStage::Importing && merge.target == scan.tab_id
+        });
         if self.state.active != Some(index)
             || self.mode() != ShellMode::Stacking
             || self.job_running()
             || self.state.projects[index].frames != scan.frames
+            || (merging && self.state.projects[index].modified())
         {
+            if merging {
+                self.state.pending_merge = None;
+            }
             return;
         }
         let tab = &mut self.state.projects[index];
@@ -12158,6 +13248,7 @@ impl AppController {
             }
         }
         self.emit(ShellEvent::ImagesChanged);
+        self.finish_merge();
     }
 
     fn apply_add_frames(&mut self, plan: &ImportPlan) {
@@ -12287,6 +13378,16 @@ impl AppController {
 
     pub fn images_sort_menu_open(&self) -> bool {
         self.state.images_sort_menu_open
+    }
+
+    /// Folds the `Checkpoints` panel's line or list away, or back.
+    pub fn toggle_checkpoints_folded(&mut self) {
+        self.state.checkpoints_folded = !self.state.checkpoints_folded;
+        self.emit(ShellEvent::CheckpointsChanged);
+    }
+
+    pub fn checkpoints_folded(&self) -> bool {
+        self.state.checkpoints_folded
     }
 
     /// The [`Self::images_panel`] row currently being dragged, if any -- the
@@ -12482,34 +13583,24 @@ impl AppController {
         let id = self.state.pending_close?;
         let tab = self.state.projects.iter().find(|tab| tab.id == id)?;
         let (listed, deletes) = tab.unsaved_parts();
-        let ops: Vec<&job::Op> = tab
-            .edit
-            .as_ref()
-            .map(|edit| edit.ops().collect())
-            .unwrap_or_default();
+        let ops = tab.edit.as_ref().map_or(0, |edit| edit.ops().count());
         let mut parts = Vec::new();
-        if !ops.is_empty() {
-            parts.push(unsaved_ops(ops.iter().copied()));
+        if ops > 0 {
+            parts.push(Text::new(TextKey::UnsavedStrokes).count(ops));
         }
         if listed > 0 {
-            parts.push(format!(
-                "{listed} unsaved checkpoint{}",
-                if listed == 1 { "" } else { "s" }
-            ));
+            parts.push(Text::new(TextKey::UnsavedCheckpoints).count(listed));
         }
         if deletes > 0 {
-            parts.push(format!(
-                "{deletes} checkpoint{} to delete",
-                if deletes == 1 { "" } else { "s" }
-            ));
+            parts.push(Text::new(TextKey::CheckpointsToDelete).count(deletes));
         }
         Some(CloseGuardCopy {
-            title: "Save this state first?".to_string(),
-            context: format!("Closing {}", tab.title),
-            body: format!("{}.", parts.join(", ")),
-            info: String::new(),
-            secondary_label: "Save and close".to_string(),
-            confirm_label: "Close anyway".to_string(),
+            title: Text::new(TextKey::SaveStateFirst),
+            context: Text::new(TextKey::ClosingProject).value(&tab.title),
+            context_name: None,
+            body: parts,
+            secondary_label: Text::new(TextKey::SaveAndClose),
+            confirm_label: Text::new(TextKey::CloseAnyway),
         })
     }
 
@@ -12518,14 +13609,14 @@ impl AppController {
     pub fn pending_fuse_copy(&self) -> Option<CloseGuardCopy> {
         let (id, _) = self.state.pending_fuse?;
         let tab = self.state.projects.iter().find(|tab| tab.id == id)?;
-        let ops: Vec<&job::Op> = tab.edit.as_ref()?.ops().collect();
+        let ops = tab.edit.as_ref()?.ops().count();
         Some(CloseGuardCopy {
-            title: "Save your edits first?".to_string(),
-            context: format!("Fusing {}", tab.title),
-            body: format!("{} will be lost.", unsaved_ops(ops)),
-            info: String::new(),
-            secondary_label: "Save and fuse".to_string(),
-            confirm_label: "Fuse anyway".to_string(),
+            title: Text::new(TextKey::SaveEditsFirst),
+            context: Text::new(TextKey::FusingProject).value(&tab.title),
+            context_name: None,
+            body: vec![Text::new(TextKey::StrokesWillBeLost).count(ops)],
+            secondary_label: Text::new(TextKey::SaveAndFuse),
+            confirm_label: Text::new(TextKey::FuseAnyway),
         })
     }
 
@@ -12553,23 +13644,19 @@ impl AppController {
     pub fn pending_restore_copy(&self) -> Option<CloseGuardCopy> {
         let (id, key) = self.state.pending_restore.as_ref()?;
         let tab = self.state.active().filter(|tab| tab.id == *id)?;
-        let ops: Vec<&job::Op> = tab.edit.as_ref()?.ops().collect();
+        let ops = tab.edit.as_ref()?.ops().count();
         let panel = self.checkpoints_panel();
         let target = panel
             .entries
             .iter()
             .find(|entry| entry.id.as_deref() == Some(key.as_str()))?;
-        let are = if ops.len() == 1 { "is" } else { "are" };
         Some(CloseGuardCopy {
-            title: "Save this state first?".to_string(),
-            context: format!("Restoring {} · {}", target.algorithm, target.time_text),
-            body: format!(
-                "{} since the last checkpoint {are} not saved.",
-                checkpoints::op_summary(ops)
-            ),
-            info: String::new(),
-            secondary_label: "Save first, then restore".to_string(),
-            confirm_label: "Discard and restore".to_string(),
+            title: Text::new(TextKey::SaveStateFirst),
+            context: Text::new(TextKey::RestoringCheckpoint).value(&target.time_text),
+            context_name: Some(target.algorithm.clone()),
+            body: vec![Text::new(TextKey::StrokesNotSaved).count(ops)],
+            secondary_label: Text::new(TextKey::SaveFirstThenRestore),
+            confirm_label: Text::new(TextKey::DiscardAndRestore),
         })
     }
 
@@ -12686,18 +13773,13 @@ impl AppController {
             .iter()
             .filter(|tab| tab.quit_loses_work())
             .count();
-        let body = if n == 1 {
-            "1 project has unsaved work.".to_string()
-        } else {
-            format!("{n} projects have unsaved work.")
-        };
         Some(CloseGuardCopy {
-            title: "Quit without saving?".to_string(),
-            context: "Quitting FocusForge".to_string(),
-            body,
-            info: String::new(),
-            secondary_label: "Save all and quit".to_string(),
-            confirm_label: "Quit without saving".to_string(),
+            title: Text::new(TextKey::QuitWithoutSavingTitle),
+            context: Text::new(TextKey::QuittingApp),
+            context_name: None,
+            body: vec![Text::new(TextKey::ProjectsUnsaved).count(n)],
+            secondary_label: Text::new(TextKey::SaveAllAndQuit),
+            confirm_label: Text::new(TextKey::QuitWithoutSaving),
         })
     }
 
@@ -12960,6 +14042,7 @@ impl AppController {
     /// project stays exactly as it was.
     pub fn cancel_frame_change(&mut self) {
         self.state.pending_frame_change = None;
+        self.state.pending_merge = None;
         self.emit(ShellEvent::ImagesChanged);
     }
 
@@ -13314,6 +14397,7 @@ impl AppController {
             max_host_memory: self.performance.max_host_memory_bytes(),
             max_vram: self.performance.max_vram_bytes(),
             raw_precision: tab.raw_precision(),
+            free_space: self.free_space_probe_for_test.clone(),
         })
     }
 
@@ -13388,11 +14472,31 @@ impl AppController {
         self.host_unit_open = false;
     }
 
-    /// Closes whichever unit list is open; the key that does it is not the
-    /// one that closes Settings.
-    pub fn close_unit_lists(&mut self) {
+    /// Opens the "Show images as" list, or closes it when open.
+    pub fn toggle_appearance_menu(&mut self) {
+        self.appearance_menu_open = !self.appearance_menu_open;
+    }
+
+    /// [`Self::toggle_appearance_menu`] for the "Language" list.
+    pub fn toggle_appearance_language_menu(&mut self) {
+        self.appearance_language_menu_open = !self.appearance_language_menu_open;
+    }
+
+    pub fn appearance_menu_open(&self) -> bool {
+        self.appearance_menu_open
+    }
+
+    pub fn appearance_language_menu_open(&self) -> bool {
+        self.appearance_language_menu_open
+    }
+
+    /// Closes every list in Settings; the key that does it is not the one
+    /// that closes Settings.
+    pub fn close_settings_lists(&mut self) {
         self.host_unit_open = false;
         self.vram_unit_open = false;
+        self.appearance_menu_open = false;
+        self.appearance_language_menu_open = false;
     }
 
     #[cfg(feature = "test-hooks")]
@@ -13487,6 +14591,35 @@ impl AppController {
         self.appearance_save_error = None;
     }
 
+    /// Installs the saved language choice loaded at startup.
+    pub fn install_language(&mut self, saved: Language) {
+        self.language = saved;
+    }
+
+    /// Installs the language the window was started in and the machine's
+    /// locale.
+    pub fn install_window_language(&mut self, running: &'static str, system: Option<String>) {
+        self.running_language = running;
+        self.system_locale = system;
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    /// Stores the choice for the next start and writes `[appearance]`.
+    pub fn set_language(&mut self, choice: Language) {
+        self.language = choice;
+        self.appearance_language_menu_open = false;
+        self.save_appearance();
+    }
+
+    /// Whether a start would now run in another language than this window.
+    pub fn language_restart_pending(&self) -> bool {
+        window_language::effective(self.language, self.system_locale.as_deref())
+            != self.running_language
+    }
+
     /// Installs the `[updates]` settings loaded at startup.
     pub fn install_updates(&mut self, settings: UpdateSettings) {
         self.updates = settings;
@@ -13518,7 +14651,7 @@ impl AppController {
             .config_dir
             .as_deref()
             .and_then(|dir| update_settings::save(dir, &self.updates).err())
-            .map(|error| error.to_string());
+            .map(|error| error.text());
     }
 
     /// Follows the link of the newer version Check now shows.
@@ -13530,13 +14663,21 @@ impl AppController {
         }
     }
 
+    /// Follows the About tab's source link to the repository page.
+    pub fn open_source_page(&self) {
+        if let Some(opener) = &self.url_opener {
+            opener(env!("CARGO_PKG_REPOSITORY"));
+        }
+    }
+
     /// What the About tab's update controls show.
     pub fn update_controls_view(&self) -> UpdateControlsView {
         let checking = self.update_status == UpdateStatus::Checking;
+        let none = || Text::plain("");
         let (status, status_tone) = match &self.update_status {
-            UpdateStatus::Checking => ("Checking for updates…", StorageTone::None),
-            UpdateStatus::UpToDate => ("FocusForge is up to date.", StorageTone::Success),
-            _ => ("", StorageTone::None),
+            UpdateStatus::Checking => (Text::new(TextKey::UpdateChecking), StorageTone::None),
+            UpdateStatus::UpToDate => (Text::new(TextKey::UpdateUpToDate), StorageTone::Success),
+            _ => (none(), StorageTone::None),
         };
         let newer_version = match &self.update_status {
             UpdateStatus::Newer { version, .. } => version.clone(),
@@ -13552,26 +14693,29 @@ impl AppController {
                 .zip(parse(&newer_version).ok())
                 .is_some_and(|(skipped, newer)| skipped.cmp_precedence(&newer).is_eq());
         let result_text = match (newer_version.as_str(), skipped) {
-            ("", _) => String::new(),
-            (version, false) => format!("FocusForge {version} is available."),
-            (version, true) => format!("FocusForge {version} is available (skipped)."),
+            ("", _) => none(),
+            (version, false) => Text::new(TextKey::UpdateNewer).value(version),
+            (version, true) => Text::new(TextKey::UpdateNewerSkipped).value(version),
         };
-        let failure = match &self.update_status {
-            UpdateStatus::Failed(reason) => format!("Couldn't check for updates: {reason}"),
-            _ => String::new(),
+        let (failed, failure) = match &self.update_status {
+            UpdateStatus::Failed(reason) => (
+                true,
+                Text::new(TextKey::UpdateCheckFailed).value(reason.as_str()),
+            ),
+            _ => (false, none()),
         };
         UpdateControlsView {
             check_on_start: self.updates.check_on_start,
             check_enabled: !checking,
             checking,
-            status: status.to_owned(),
+            status,
             status_tone,
-            result_visible: !result_text.is_empty() || !failure.is_empty(),
+            result_visible: !newer_version.is_empty() || failed,
             skip_enabled: !newer_version.is_empty() && !skipped,
             result_text,
             skipped,
             failure,
-            save_error: self.updates_save_error.clone().unwrap_or_default(),
+            save_error: self.updates_save_error.clone().unwrap_or_else(none),
         }
     }
 
@@ -13579,12 +14723,13 @@ impl AppController {
         self.appearance.presentation
     }
 
-    pub fn appearance_save_error(&self) -> Option<&str> {
-        self.appearance_save_error.as_deref()
+    pub fn appearance_save_error(&self) -> Option<&Text> {
+        self.appearance_save_error.as_ref()
     }
 
     pub fn set_source_presentation(&mut self, presentation: SourcePresentation) {
         self.appearance.presentation = presentation;
+        self.appearance_menu_open = false;
         // A row's pixel geometry changes with its presentation.  A drag is
         // only meaningful in the geometry in which it began.
         self.cancel_frame_drag();
@@ -13620,8 +14765,8 @@ impl AppController {
             .state
             .config_dir
             .as_deref()
-            .and_then(|dir| appearance_settings::save(dir, self.appearance).err())
-            .map(|error| error.to_string());
+            .and_then(|dir| appearance_settings::save(dir, self.appearance, self.language).err())
+            .map(|error| error.text());
     }
 
     /// Saves `performance` when a config directory is installed; a failed
@@ -13688,38 +14833,362 @@ impl AppController {
         let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
         let mut view = storage_view(
             self.state.config_dir.as_deref(),
-            self.state.diagnostics.data_dir.as_deref(),
+            self.state.diagnostics.log_dir.as_deref(),
+            self.state.diagnostics.crash_dir.as_deref(),
             &self.scratch_root(),
             home.as_deref(),
         );
         if self.any_job_running() {
             view.clear_enabled = false;
-            view.status = STORAGE_REFUSAL.to_string();
+            view.status = Text::new(TextKey::StorageRefused);
             view.status_tone = StorageTone::Warning;
         } else if let Some((status, tone)) = &self.storage_result {
             view.status.clone_from(status);
             view.status_tone = *tone;
         }
+        for row in StorageFolder::ALL {
+            view.folders[row.index()] = self.folder_row(row);
+        }
+        view.dialog = StorageFolder::ALL
+            .into_iter()
+            .find_map(|row| self.folder_edit(row).dialog.as_ref())
+            .map(|dialog| dialog.view.clone());
         view
     }
 
-    /// Opens the folder of the Storage row `row` (`settings-file`, `logs`,
-    /// `crashes` or `scratch`) in the file manager; for the settings file,
-    /// the folder that holds it. A folder that does not exist opens nothing.
-    pub fn open_storage_folder(&self, row: &str) {
-        let data_dir = self.state.diagnostics.data_dir.as_deref();
-        let folder = match row {
-            "settings-file" => self.state.config_dir.clone(),
-            "logs" => data_dir.map(focusforge_diagnostics::log_dir),
-            "crashes" => data_dir.map(focusforge_diagnostics::crash_dir),
-            "scratch" => Some(self.scratch_root()),
-            _ => None,
-        };
-        if let (Some(folder), Some(opener)) = (folder, &self.folder_opener)
-            && folder.is_dir()
-        {
-            opener(&folder);
+    fn folder_edit(&self, row: StorageFolder) -> &FolderEdit {
+        &self.folder_edits[row.index()]
+    }
+
+    fn folder_edit_mut(&mut self, row: StorageFolder) -> &mut FolderEdit {
+        &mut self.folder_edits[row.index()]
+    }
+
+    /// The folder `row` is using in this session.
+    fn folder_in_use(&self, row: StorageFolder) -> Option<PathBuf> {
+        match row {
+            StorageFolder::Settings => self.state.config_dir.clone(),
+            StorageFolder::Logs => self.state.diagnostics.log_dir.clone(),
+            StorageFolder::Crashes => self.state.diagnostics.crash_dir.clone(),
+            StorageFolder::Working => Some(self.scratch_root()),
         }
+    }
+
+    /// The row's saved folder when it waits for the next start, with whether
+    /// the old folder's files go (a settings move keeps nothing behind).
+    fn pending_folder(&self, row: StorageFolder) -> Option<(PathBuf, bool)> {
+        let saved = &self.folder_edit(row).saved;
+        let (folder, delete) = match row {
+            StorageFolder::Settings => (
+                saved.move_settings_to.as_ref(),
+                saved.move_settings_keep_mine,
+            ),
+            StorageFolder::Logs => (saved.log.folder.as_ref(), saved.log.clear.is_some()),
+            StorageFolder::Crashes => (saved.crash.folder.as_ref(), saved.crash.clear.is_some()),
+            StorageFolder::Working => {
+                (saved.working.folder.as_ref(), saved.working.clear.is_some())
+            }
+        };
+        let in_use = self.folder_in_use(row);
+        folder
+            .filter(|folder| {
+                !in_use
+                    .as_deref()
+                    .is_some_and(|dir| same_folder(folder, dir))
+            })
+            .map(|folder| (folder.clone(), delete))
+    }
+
+    /// One folder row: the folder being typed, else the saved folder that
+    /// waits for the next start, else the folder in use.
+    fn folder_row(&self, row: StorageFolder) -> FolderRowView {
+        let edit = self.folder_edit(row);
+        let pending = self.pending_folder(row);
+        let folder = edit
+            .shown
+            .clone()
+            .or_else(|| {
+                pending
+                    .as_ref()
+                    .map(|(folder, _)| folder.display().to_string())
+            })
+            .or_else(|| self.folder_in_use(row).map(|dir| dir.display().to_string()))
+            .unwrap_or_default();
+        let mut view = FolderRowView {
+            folder,
+            status: Text::plain(""),
+            tone: StorageTone::None,
+            pending: false,
+            reset: edit.reset,
+        };
+        match (&edit.refusal, pending) {
+            (Some(refusal), _) => {
+                view.status = refusal.clone();
+                view.tone = StorageTone::Failure;
+            }
+            (None, Some((_, delete))) if edit.shown.is_none() => {
+                view.status = Text::new(match (row, delete) {
+                    (StorageFolder::Settings, true) => TextKey::SettingsPendingMove,
+                    (StorageFolder::Settings, false) => TextKey::SettingsPendingUse,
+                    (StorageFolder::Logs, true) => TextKey::LogFolderPendingDelete,
+                    (StorageFolder::Logs, false) => TextKey::LogFolderPendingKeep,
+                    (StorageFolder::Crashes, true) => TextKey::CrashFolderPendingDelete,
+                    (StorageFolder::Crashes, false) => TextKey::CrashFolderPendingKeep,
+                    (StorageFolder::Working, true) => TextKey::WorkingFolderPendingDelete,
+                    (StorageFolder::Working, false) => TextKey::WorkingFolderPendingKeep,
+                });
+                view.pending = true;
+            }
+            _ => {}
+        }
+        view
+    }
+
+    /// Keeps the path typed into a folder field; nothing is checked until
+    /// [`Self::commit_folder`].
+    pub fn edit_folder(&mut self, row: StorageFolder, text: &str) {
+        self.folder_edit_mut(row).draft = Some(text.to_string());
+    }
+
+    /// Where the folder picker opens: the folder the field holds, else the
+    /// folder in use.
+    pub fn folder_picker_start(&self, row: StorageFolder) -> PathBuf {
+        Some(PathBuf::from(self.folder_row(row).folder))
+            .filter(|path| path.is_absolute())
+            .or_else(|| self.folder_in_use(row))
+            .unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR_STR))
+    }
+
+    /// Takes the picked folder as if it had been typed and committed.
+    pub fn choose_folder(&mut self, row: StorageFolder, folder: PathBuf) {
+        self.folder_edit_mut(row).draft = Some(folder.display().to_string());
+        self.commit_folder(row);
+        self.folder_edit_mut(row).reset += 1;
+    }
+
+    /// Checks the typed folder against the folder in use. The folder in use
+    /// itself drops a pending change; a relative path, a folder that cannot
+    /// be written and, for the working folder, one inside the folder in use
+    /// are refused on the status line; any other opens the confirmation.
+    /// Nothing is saved yet.
+    pub fn commit_folder(&mut self, row: StorageFolder) {
+        let Some(draft) = self.folder_edit_mut(row).draft.take() else {
+            return;
+        };
+        let in_use = self.folder_in_use(row);
+        let edit = self.folder_edit_mut(row);
+        edit.refusal = None;
+        edit.shown = Some(draft.clone());
+        let typed = PathBuf::from(draft.trim());
+        let key = if !typed.is_absolute() {
+            Some(TextKey::WorkingFolderNotAbsolute)
+        } else if in_use
+            .as_deref()
+            .is_some_and(|dir| same_folder(&typed, dir))
+        {
+            self.undo_folder(row);
+            return;
+        } else if row == StorageFolder::Working
+            && in_use.as_deref().is_some_and(|dir| typed.starts_with(dir))
+        {
+            Some(TextKey::WorkingFolderInsideCurrent)
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            self.folder_edit_mut(row).refusal = Some(Text::new(key));
+            return;
+        }
+        let created: Vec<PathBuf> = {
+            let mut missing: Vec<_> = typed.ancestors().take_while(|dir| !dir.exists()).collect();
+            missing.reverse();
+            missing.into_iter().map(Path::to_path_buf).collect()
+        };
+        if !focusforge_diagnostics::folders::writable(&typed) {
+            remove_created_folders(&created);
+            self.folder_edit_mut(row).refusal = Some(Text::new(TextKey::WorkingFolderNotWritable));
+            return;
+        }
+        let (kind, body, info) = match row {
+            StorageFolder::Working => {
+                let root = self.scratch_root();
+                let probe = self.free_space_probe_for_test.as_ref();
+                let gigabytes = |bytes: u64| format!("{:.1}", bytes as f64 / 1e9);
+                let info = match (
+                    job::free_space(probe, &typed),
+                    job::free_space(probe, &root),
+                ) {
+                    (Ok(here), Ok(there)) => Text::new(TextKey::WorkingFolderFreeSpace)
+                        .value(gigabytes(here))
+                        .value(gigabytes(there)),
+                    _ => Text::plain(""),
+                };
+                let mut body = vec![Text::new(TextKey::WorkingFolderChangeBody)];
+                if WORKING_FOLDER_STORES
+                    .iter()
+                    .any(|store| typed.join(store).exists())
+                {
+                    body.push(Text::new(TextKey::WorkingFolderHoldsFiles));
+                }
+                (FolderDialogKind::Working, body, info)
+            }
+            StorageFolder::Logs => (
+                FolderDialogKind::Logs,
+                vec![Text::new(TextKey::LogFolderChangeBody)],
+                Text::plain(""),
+            ),
+            StorageFolder::Crashes => {
+                let unsent = in_use.as_deref().map_or(0, |dir| {
+                    focusforge_diagnostics::crash_notice::unreported(dir).len()
+                });
+                let info = if unsent == 0 {
+                    Text::plain("")
+                } else {
+                    Text::new(TextKey::CrashFolderUnsent).count(unsent)
+                };
+                (
+                    FolderDialogKind::Crashes,
+                    vec![Text::new(TextKey::CrashFolderChangeBody)],
+                    info,
+                )
+            }
+            StorageFolder::Settings => (
+                FolderDialogKind::SettingsMove,
+                vec![Text::new(TextKey::SettingsMoveBody)],
+                Text::plain(""),
+            ),
+        };
+        self.folder_edit_mut(row).dialog = Some(FolderDialog {
+            view: FolderDialogView {
+                kind,
+                context: typed.display().to_string(),
+                body,
+                info,
+            },
+            folder: typed,
+            created,
+        });
+    }
+
+    /// Answers the open confirmation of `row` with its second button
+    /// (`danger`) or its first. Working, log and crash folders save the new
+    /// folder, and with `danger` also mark the folder in use for clearing at
+    /// the next start. `Move settings` saves the move, or, when the target
+    /// already holds settings, asks which settings win; that question's two
+    /// buttons are `Use its settings` and, as `danger`, `Keep my settings`.
+    pub fn confirm_folder(&mut self, row: StorageFolder, danger: bool) {
+        let Some(mut dialog) = self.folder_edit_mut(row).dialog.take() else {
+            return;
+        };
+        let in_use = self.folder_in_use(row);
+        let clear = || in_use.clone().filter(|_| danger);
+        let folder = dialog.folder.clone();
+        let saved = match (row, dialog.view.kind) {
+            (StorageFolder::Working, _) => self.save_row(row, |table| {
+                table.working = FolderSetting {
+                    folder: Some(folder.clone()),
+                    clear: clear(),
+                };
+            }),
+            (StorageFolder::Logs, _) => self.save_row(row, |table| {
+                table.log = FolderSetting {
+                    folder: Some(folder.clone()),
+                    clear: clear(),
+                };
+            }),
+            (StorageFolder::Crashes, _) => {
+                let since = unix_now();
+                self.save_row(row, |table| {
+                    table.crash = FolderSetting {
+                        folder: Some(folder.clone()),
+                        clear: clear(),
+                    };
+                    table.crash_since = Some(since);
+                    table.crash_from.clone_from(&in_use);
+                })
+            }
+            (StorageFolder::Settings, FolderDialogKind::SettingsMove) => {
+                let at_default = self
+                    .default_settings_dir
+                    .as_deref()
+                    .is_some_and(|default| same_folder(&folder, default));
+                if !at_default
+                    && folder
+                        .join(focusforge_diagnostics::folders::SETTINGS_FILE)
+                        .is_file()
+                {
+                    dialog.view.kind = FolderDialogKind::SettingsExisting;
+                    dialog.view.body = vec![Text::new(TextKey::SettingsExistingBody)];
+                    self.folder_edit_mut(row).dialog = Some(dialog);
+                    return;
+                }
+                self.save_row(row, |table| {
+                    table.move_settings_to = Some(folder.clone());
+                    table.move_settings_keep_mine = true;
+                })
+            }
+            (StorageFolder::Settings, _) => self.save_row(row, |table| {
+                table.move_settings_to = Some(folder.clone());
+                table.move_settings_keep_mine = danger;
+            }),
+        };
+        match saved {
+            Ok(()) => self.folder_edit_mut(row).shown = None,
+            Err(refusal) => {
+                remove_created_folders(&dialog.created);
+                self.folder_edit_mut(row).refusal = Some(refusal);
+            }
+        }
+    }
+
+    /// Closes the confirmation, saves nothing, puts the field back and
+    /// removes the folders the write check created.
+    pub fn cancel_folder(&mut self, row: StorageFolder) {
+        let edit = self.folder_edit_mut(row);
+        if let Some(dialog) = edit.dialog.take() {
+            remove_created_folders(&dialog.created);
+        }
+        edit.shown = None;
+        edit.refusal = None;
+        edit.reset += 1;
+    }
+
+    /// Puts the row's `[storage]` keys back to what this start read,
+    /// dropping a pending change.
+    pub fn undo_folder(&mut self, row: StorageFolder) {
+        let edit = self.folder_edit_mut(row);
+        edit.shown = None;
+        edit.refusal = None;
+        edit.reset += 1;
+        let start = edit.start.clone();
+        if row_keys(row, &edit.saved) != row_keys(row, &start)
+            && let Err(refusal) = self.save_row(row, |table| copy_row_keys(row, table, &start))
+        {
+            self.folder_edit_mut(row).refusal = Some(refusal);
+        }
+    }
+
+    /// Edits the row's keys in the settings file that holds them (the default
+    /// location for a settings move, else the settings folder in use) and
+    /// keeps the result as the row's saved value; the error is the failure
+    /// status text.
+    fn save_row(
+        &mut self,
+        row: StorageFolder,
+        edit: impl Fn(&mut StorageTable),
+    ) -> Result<(), Text> {
+        let dir = match row {
+            StorageFolder::Settings => self.default_settings_dir.as_deref(),
+            _ => self.state.config_dir.as_deref(),
+        };
+        let Some(dir) = dir else {
+            return Err(Text::new(TextKey::WorkingFolderNotWritable));
+        };
+        storage_settings::update(dir, &edit).map_err(|err| err.text())?;
+        let state = self.folder_edit_mut(row);
+        edit(&mut state.saved);
+        state.reset += 1;
+        Ok(())
     }
 
     /// Empties the stage cache and keeps the outcome for [`Self::storage_view`].
@@ -13730,7 +15199,7 @@ impl AppController {
             return;
         }
         self.storage_result = Some(match job::clear_stage_cache(&self.scratch_root()) {
-            Ok(_) => ("Cache cleared.".to_string(), StorageTone::Success),
+            Ok(_) => (Text::new(TextKey::CacheCleared), StorageTone::Success),
             Err(err) => {
                 tracing::warn!(error = %err, "the stage cache could not be cleared");
                 let cause = match &err {
@@ -13738,7 +15207,7 @@ impl AppController {
                     job::StageCacheError::Json { source, .. } => source.to_string(),
                 };
                 (
-                    format!("Couldn't clear the cache: {}.", plain_cause(&cause)),
+                    Text::new(TextKey::CacheNotCleared).value(plain_cause(&cause)),
                     StorageTone::Failure,
                 )
             }
@@ -13764,19 +15233,13 @@ impl AppController {
             .and_then(|index| self.state.projects.get(index))
             .is_some_and(|tab| matches!(tab.project, GuiProject::Opened(_)));
         self.refuse_message(
-            "Frame missing",
+            Text::new(TextKey::FrameMissingTitle),
             if saved {
                 RefusalAction::LocateTab(id)
             } else {
                 RefusalAction::Close
             },
-            format!(
-                "{} is missing. Put it back to fuse again.",
-                missing.file_name().map_or_else(
-                    || missing.display().to_string(),
-                    |name| name.to_string_lossy().into_owned()
-                )
-            ),
+            Text::new(TextKey::FrameMissingBody).value(crate::images::file_name(missing)),
         );
         for tab in &mut self.state.projects {
             if let Some(meta) = tab.meta.get_mut(missing) {
@@ -13986,7 +15449,11 @@ impl AppController {
         let algorithms = match job::resolve_request(&request) {
             Ok(algorithms) => algorithms,
             Err(message) => {
-                self.refuse_message("Can't start fusing", RefusalAction::Close, message);
+                self.refuse_message(
+                    Text::new(TextKey::CantStartFusing),
+                    RefusalAction::Close,
+                    Text::plain(message),
+                );
                 return false;
             }
         };
@@ -14000,10 +15467,9 @@ impl AppController {
             .saturating_sub(retained_preview_bytes);
         if processing_budget == 0 {
             self.refuse_message(
-                "Can't start fusing",
+                Text::new(TextKey::CantStartFusing),
                 RefusalAction::Close,
-                "The image previews use all free memory. Close or change them, then try again."
-                    .to_string(),
+                Text::new(TextKey::PreviewsUseMemory),
             );
             return false;
         }
@@ -14156,18 +15622,25 @@ impl AppController {
         self.notifications.open_center_at(id);
     }
 
-    /// Follows a toast's link: a record with a download page hands it to the
-    /// URL opener and closes the toast; any other record opens the center on
-    /// it.
-    pub fn activate_toast(&mut self, id: u64) {
-        let Some(url) = self.notifications.get(id).and_then(|n| n.url.clone()) else {
-            self.open_center_at(id);
-            return;
+    /// Runs toast `id`'s button and closes the toast: the record's Settings
+    /// shortcut, its crash diagnostics or its download page. Returns whether
+    /// it opened the settings modal.
+    pub fn run_toast_action(&mut self, id: u64) -> bool {
+        let Some(record) = self.notifications.get(id) else {
+            return false;
         };
-        if let Some(opener) = &self.url_opener {
+        if record.action.is_some() {
+            return self.open_storage_settings(id);
+        }
+        let (url, crash) = (record.url.clone(), record.crash.is_some());
+        self.notifications.dismiss(id, Instant::now());
+        if crash {
+            return self.crash_diagnostics(id);
+        }
+        if let (Some(url), Some(opener)) = (url, &self.url_opener) {
             opener(&url);
         }
-        self.notifications.dismiss(id, Instant::now());
+        false
     }
 
     /// Selects record `id` and shows its full message.
@@ -14211,7 +15684,7 @@ impl AppController {
     }
 
     /// The native banners due since the last call, each record once.
-    pub fn take_native_notifications(&mut self) -> Vec<Banner> {
+    pub fn take_native_notifications(&mut self) -> Vec<PendingBanner> {
         self.notifications.take_native()
     }
 
@@ -14224,7 +15697,7 @@ impl AppController {
     /// Names the project of tab `index` on `record`.
     fn fill_project(&self, record: &mut Notification, index: Option<usize>) {
         if let Some(tab) = index.and_then(|i| self.state.projects.get(i)) {
-            record.project_title = Some(tab.title.clone());
+            record.project_title = Some(Text::plain(tab.title.clone()));
             record.project_path = Some(project_identity_path(&tab.project));
         }
     }
@@ -14239,11 +15712,6 @@ impl AppController {
         if skipped.is_empty() {
             return;
         }
-        let count = format!(
-            "{} subfolder{} skipped",
-            skipped.len(),
-            if skipped.len() == 1 { "" } else { "s" }
-        );
         let names: Vec<String> = skipped
             .iter()
             .map(|p| {
@@ -14253,12 +15721,13 @@ impl AppController {
                 )
             })
             .collect();
-        let message = format!("{count}: {}", names.join(", "));
         self.publish_notification(Notification::new(
             Kind::Info,
             Source::Import,
-            "Some images were skipped",
-            message,
+            Text::new(TextKey::ImagesSkipped),
+            Text::new(TextKey::SubfoldersSkipped)
+                .value(names.join(", "))
+                .count(skipped.len()),
         ));
     }
 
@@ -14329,8 +15798,8 @@ impl AppController {
             fraction: job::bar_fraction(progress.as_ref()),
             fuse_enabled: self.fuse_enabled(),
             state: run,
-            capture_error: String::new(),
-            resume_reason: String::new(),
+            capture_error: None,
+            resume_reason: None,
         }
     }
 
@@ -14340,8 +15809,8 @@ impl AppController {
         let capture = self.capture_view();
         JobView {
             toolbar_run_state: capture.toolbar.to_string(),
-            stage_word: capture.stage_word.to_string(),
-            step_text: capture.shot,
+            stage_word: capture.stage_word,
+            step_text: capture.shot.unwrap_or_else(|| Text::plain("")),
             bar_tone: capture.bar_tone.to_string(),
             fraction: capture.fraction,
             fuse_enabled: false,
@@ -14421,19 +15890,16 @@ impl AppController {
                 image.extent.x = 0;
                 image.extent.y = 0;
             }
-            image.label = match image.frame {
-                Some(frame) => {
-                    let name = self
-                        .job
-                        .frames
-                        .get(frame)
-                        .and_then(|path| path.file_name())
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    format!("Aligned · {name}")
-                }
-                None => "Composite".to_string(),
-            };
+            if let Some(frame) = image.frame {
+                let name = self
+                    .job
+                    .frames
+                    .get(frame)
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                image.label = Text::new(TextKey::PaneAligned).value(name);
+            }
         }
         Some(view)
     }
@@ -14444,35 +15910,48 @@ impl AppController {
     /// tab. An unknown `state` gets the idle numbers and labels but keeps
     /// its own string as `toolbar_run_state`, so callers validate first.
     pub fn set_toolbar_preview(&mut self, state: &str) {
+        let none = || Text::plain("");
         let (run, stage_word, step_text, fraction, tone) = match state {
             "running" => (
                 job::RunState::Running,
-                "Aligning",
-                "42 of 61",
+                Text::new(TextKey::PhaseAligning),
+                Text::new(TextKey::StepOf).value("42").value("61"),
                 0.62,
                 "running",
             ),
-            "paused" => (job::RunState::Paused, "Paused", "", 0.62, "held"),
-            "cancelling" => (job::RunState::Cancelling, "Cancelling", "", 0.0, "held"),
+            "paused" => (
+                job::RunState::Paused,
+                Text::new(TextKey::RunPaused),
+                none(),
+                0.62,
+                "held",
+            ),
+            "cancelling" => (
+                job::RunState::Cancelling,
+                Text::new(TextKey::RunCancelling),
+                none(),
+                0.0,
+                "held",
+            ),
             "failed" => (
                 job::RunState::Failed(String::new()),
-                "Failed",
-                "",
+                Text::new(TextKey::RunFailed),
+                none(),
                 0.28,
                 "failed",
             ),
-            _ => (job::RunState::Idle, "", "", 0.0, "held"),
+            _ => (job::RunState::Idle, none(), none(), 0.0, "held"),
         };
         self.toolbar_preview = Some(JobView {
             state: run,
             toolbar_run_state: state.to_string(),
-            stage_word: stage_word.to_string(),
-            step_text: step_text.to_string(),
+            stage_word,
+            step_text,
             bar_tone: tone.to_string(),
             fraction,
             fuse_enabled: self.fuse_enabled(),
-            capture_error: String::new(),
-            resume_reason: String::new(),
+            capture_error: None,
+            resume_reason: None,
         });
     }
 
@@ -14480,21 +15959,13 @@ impl AppController {
     /// holding two or more frames -- `false` with `"+"` selected, with no
     /// tab, or below two frames, `Unsaved` or `Opened` alike.
     pub fn fuse_enabled(&self) -> bool {
-        self.state
-            .active()
-            .is_some_and(|tab| entry::tab_frame_count(&tab.project) >= 2)
+        self.state.active().is_some_and(|tab| tab.frames.len() >= 2)
     }
 
     /// The active tab's checkpoint count -- real, incrementing on every
     /// successful run, `None` while no tab is active.
     pub fn checkpoint_count(&self) -> Option<usize> {
         self.state.active().map(ProjectTab::checkpoint_count)
-    }
-
-    /// The checkpoints panel's own empty-state line, shown in place of the
-    /// row list while no tab is active or it holds no checkpoint yet.
-    pub fn checkpoint_panel_line(&self) -> String {
-        "None yet — fuse a stack".to_string()
     }
 
     /// Whether the active tab has a composite to show: at least one
@@ -14536,7 +16007,7 @@ impl AppController {
             self.last_backend_line = Some(line);
         }
         let run_frames = std::mem::take(&mut self.job.frames);
-        let settled = job::settle(handle.join(), &run_frames, &observer);
+        let settled = job::settle(handle.join(), &run_frames, &observer, &self.scratch_root());
         self.landing = Landing::after(run_tab_id, &settled.state, &observer);
         self.job.control = None;
         self.apply_analytics_priority();
@@ -14566,14 +16037,12 @@ impl AppController {
             // observer; the record says what happened in plain words.
             let (title, text) = match &frame {
                 Some(file) => (
-                    "Brightness not fully matched",
-                    format!(
-                        "{file} could not be brought to the same brightness as the other frames."
-                    ),
+                    TextKey::BrightnessNotMatched,
+                    Text::new(TextKey::BrightnessFrame).value(file),
                 ),
-                None => ("Processing notice", text),
+                None => (TextKey::ProcessingNotice, Text::plain(text)),
             };
-            let mut record = Notification::new(Kind::Warning, Source::Run, title, text);
+            let mut record = Notification::new(Kind::Warning, Source::Run, Text::new(title), text);
             record.frame = frame;
             self.fill_project(&mut record, tab_index);
             self.publish_notification(record);
@@ -14584,20 +16053,25 @@ impl AppController {
                 let operation = settled
                     .operation
                     .expect("settle() sets operation exactly when state is Failed");
-                let copy = job::failure_copy(operation, phase, settled.failed_file.as_deref());
-                let mut record = Notification::new(
-                    Kind::Failure,
-                    Source::Run,
-                    copy.title,
-                    format!("{}\n{message}", copy.lead),
+                let copy = job::failure_copy(
+                    operation,
+                    phase,
+                    settled.failed_file.as_deref(),
+                    settled.disk_full,
                 );
+                let mut record =
+                    Notification::new(Kind::Failure, Source::Run, copy.title, copy.lead);
+                record.detail = Some(message.clone());
+                if settled.disk_trouble() {
+                    record.action = Some(NotificationAction::ChangeWorkingFolder);
+                }
                 self.fill_project(&mut record, tab_index);
                 self.publish_notification(record);
                 if let Some(tab) = tab_index.and_then(|i| self.state.projects.get_mut(i)) {
                     tab.failure = Some(TabFailure {
                         kind: FailureKind::Failed,
-                        stage: copy.stage,
-                        reason: message.clone(),
+                        stage: Some(copy.stage),
+                        reason: Text::plain(message),
                     });
                 }
             }
@@ -14605,8 +16079,8 @@ impl AppController {
                 if let Some(tab) = tab_index.and_then(|i| self.state.projects.get_mut(i)) {
                     tab.failure = Some(TabFailure {
                         kind: FailureKind::Cancelled,
-                        stage: format!("STOPPED WHILE {}", phase.name().to_uppercase()),
-                        reason: "Nothing was saved.".to_string(),
+                        stage: Some(job::cancelled_stage(phase)),
+                        reason: Text::new(TextKey::CardNothingSaved),
                     });
                 }
             }
@@ -14798,7 +16272,7 @@ impl AppController {
         self.state.projects[index].run = job::RunState::Fused { at, unaligned };
         self.state.canvas_dirty = true;
         if let Some(title) = job::unaligned_notice(unaligned) {
-            let mut record = Notification::new(Kind::Warning, Source::Run, title, String::new());
+            let mut record = Notification::new(Kind::Warning, Source::Run, title, Text::plain(""));
             self.fill_project(&mut record, Some(index));
             self.publish_notification(record);
         }
@@ -15132,9 +16606,9 @@ impl AppController {
         self.emit(ShellEvent::ProjectsChanged);
     }
 
-    /// The delete question still open, if any: the row's `algorithm · time`
-    /// and how many brush strokes paint from it.
-    pub fn pending_checkpoint_delete_copy(&self) -> Option<(String, String)> {
+    /// The delete question still open, if any: the row's name and time, and
+    /// how many brush strokes paint from it.
+    pub fn pending_checkpoint_delete_copy(&self) -> Option<([Text; 2], Option<Text>)> {
         let (id, key) = self.state.pending_checkpoint_delete.as_ref()?;
         self.state.active().filter(|tab| tab.id == *id)?;
         let panel = self.checkpoints_panel();
@@ -15144,7 +16618,8 @@ impl AppController {
             .find(|entry| entry.id.as_deref() == Some(key.as_str()))?;
         let ((stored, _), live) = self.state.active()?.strokes_using(key);
         let body = used_checkpoint_body(stored + live);
-        Some((format!("{} · {}", row.algorithm, row.time_text), body))
+        let context = [row.algorithm.clone(), Text::plain(row.time_text.clone())];
+        Some((context, body))
     }
 
     /// Closes the delete question without changing anything.
@@ -15565,7 +17040,7 @@ impl AppController {
             tab.preview_failed.clear();
             remove_in_memory(&tab.held);
             tab.held.clear();
-            self.ensure_checkpoint_sources(index);
+            self.start_checkpoint_sources(index);
             let tab = &mut self.state.projects[index];
             tab.compressing.clear();
             tab.pending_deletes.clear();
@@ -15581,6 +17056,9 @@ impl AppController {
             if reopen && self.state.active == Some(index) {
                 self.leave_editor_if_unfit();
             }
+            // The rows took their saved ids, so their thumbnails are asked for
+            // anew; nothing else may arrive to ask.
+            self.refresh_source_previews();
         }
         Some(self.advance_saves())
     }
@@ -15591,13 +17069,12 @@ impl AppController {
             Kind::Failure,
             Source::Save,
             job::FailedOperation::Save.summary(),
-            format!(
-                "Couldn't save {}: {cause}",
-                target.file_name().map_or_else(
+            Text::new(TextKey::CouldNotSave)
+                .value(target.file_name().map_or_else(
                     || target.display().to_string(),
-                    |name| name.to_string_lossy().into_owned()
-                )
-            ),
+                    |name| name.to_string_lossy().into_owned(),
+                ))
+                .value(cause),
         );
         self.fill_project(&mut record, Some(index));
         record.target = Some(target.to_path_buf());
@@ -15751,17 +17228,18 @@ impl AppController {
     }
 
     pub fn select_settings_section(&mut self, section: SettingsSection) {
+        self.cancel_listening();
         self.leave_cap_rows();
         self.state.settings_section = section;
     }
 
     /// Commits a number typed in a cap row, then clears the limit lines and
-    /// closes the unit lists: the rows are being left.
+    /// closes every list in Settings: the rows are being left.
     fn leave_cap_rows(&mut self) {
         self.commit_cap_drafts();
         self.host_notes.limit = None;
         self.vram_notes.limit = None;
-        self.close_unit_lists();
+        self.close_settings_lists();
     }
 
     /// Feeds the diagnostics panel its data directory and derives the
@@ -15770,7 +17248,22 @@ impl AppController {
     /// bundle's configuration entry reads the settings file under the
     /// directory `install_recent` installed.
     pub fn set_diagnostics_dirs(&mut self, data_dir: Option<PathBuf>) {
+        let log_dir = data_dir.as_deref().map(focusforge_diagnostics::log_dir);
+        let crash_dir = data_dir.as_deref().map(focusforge_diagnostics::crash_dir);
+        self.set_diagnostics_folders(data_dir, log_dir, crash_dir);
+    }
+
+    /// [`Self::set_diagnostics_dirs`] with the log and crash report folders
+    /// in use, which a saved setting can move away from the data directory.
+    pub fn set_diagnostics_folders(
+        &mut self,
+        data_dir: Option<PathBuf>,
+        log_dir: Option<PathBuf>,
+        crash_dir: Option<PathBuf>,
+    ) {
         self.state.diagnostics.data_dir = data_dir;
+        self.state.diagnostics.log_dir = log_dir;
+        self.state.diagnostics.crash_dir = crash_dir;
         let destination = self.default_destination();
         self.set_diagnostics_destination(destination);
     }
@@ -15809,6 +17302,29 @@ impl AppController {
 
     pub fn set_destination(&mut self, text: &str) -> std::thread::JoinHandle<()> {
         self.set_diagnostics_destination(PathBuf::from(text))
+    }
+
+    /// The folder the support-file destination is in, where the folder picker
+    /// opens; the working directory for a bare file name.
+    pub fn diagnostics_folder_start(&self) -> PathBuf {
+        self.state
+            .diagnostics
+            .destination
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map_or_else(
+                || std::env::current_dir().unwrap_or_default(),
+                Path::to_path_buf,
+            )
+    }
+
+    /// Moves the support-file destination into `folder`, keeping its file name.
+    pub fn choose_diagnostics_folder(&mut self, folder: PathBuf) -> std::thread::JoinHandle<()> {
+        let name = self.state.diagnostics.destination.file_name().map_or_else(
+            || focusforge_diagnostics::bundle::default_file_name().into(),
+            std::ffi::OsStr::to_os_string,
+        );
+        self.set_diagnostics_destination(folder.join(name))
     }
 
     /// Stores an existence check's answer, called once
@@ -15851,7 +17367,8 @@ impl AppController {
         self.state.diagnostics.status = DiagnosticsStatus::Writing;
         let sink = self.sink.clone();
         let options = focusforge_diagnostics::bundle::Options {
-            data_dir: self.state.diagnostics.data_dir.clone(),
+            log_dir: self.state.diagnostics.log_dir.clone(),
+            crash_dir: self.state.diagnostics.crash_dir.clone(),
             config_dir: self.state.config_dir.clone(),
             include_minidumps: self.state.diagnostics.include_minidumps,
         };
@@ -15870,14 +17387,14 @@ impl AppController {
                 &redaction,
             ) {
                 Ok(written) => {
-                    if let Some(data_dir) = options.data_dir.as_deref() {
+                    if let Some(crash_dir) = options.crash_dir.as_deref() {
                         let bundled = focusforge_diagnostics::crash_notice::crash_ids(
-                            data_dir,
+                            crash_dir,
                             &written.sources,
                         );
                         // Best effort: the bundle is written either way.
                         if let Err(e) =
-                            focusforge_diagnostics::crash_notice::mark_reported(data_dir, &bundled)
+                            focusforge_diagnostics::crash_notice::mark_reported(crash_dir, &bundled)
                         {
                             tracing::warn!(
                                 error = %e,
@@ -15908,7 +17425,8 @@ impl AppController {
         let generation = self.state.diagnostics.scan_generation;
         let sink = self.sink.clone();
         let options = focusforge_diagnostics::bundle::Options {
-            data_dir: self.state.diagnostics.data_dir.clone(),
+            log_dir: self.state.diagnostics.log_dir.clone(),
+            crash_dir: self.state.diagnostics.crash_dir.clone(),
             config_dir: self.state.config_dir.clone(),
             include_minidumps: self.state.diagnostics.include_minidumps,
         };
@@ -16044,7 +17562,7 @@ impl AppController {
                         path: self.state.config_dir.clone().unwrap_or_default(),
                         source: std::io::ErrorKind::PermissionDenied.into(),
                     }
-                    .to_string(),
+                    .text(),
                 );
                 return None;
             }
@@ -16066,8 +17584,8 @@ impl AppController {
                 let mut record = Notification::new(
                     Kind::Info,
                     Source::Startup,
-                    format!("FocusForge {version} is available"),
-                    url.clone(),
+                    Text::new(TextKey::UpdateAvailable).value(version.to_string()),
+                    Text::plain(url.clone()),
                 );
                 record.url = Some(url);
                 self.publish_notification(record);
@@ -16125,9 +17643,9 @@ impl AppController {
     /// start. Never fails the window's start-up. Called once at start;
     /// nothing re-scans mid-session.
     pub fn scan_crash_notice(&mut self) {
-        let (ids, unavailable) = match &self.state.diagnostics.data_dir {
+        let (ids, unavailable) = match &self.state.diagnostics.crash_dir {
             Some(dir) => {
-                let unreadable = focusforge_diagnostics::crash_dir(dir)
+                let unreadable = dir
                     .read_dir()
                     .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
                 (
@@ -16141,8 +17659,8 @@ impl AppController {
             Notification::new(
                 Kind::Crash,
                 Source::Startup,
-                "Crash reports unavailable",
-                "Earlier crash reports can't be read.",
+                Text::new(TextKey::CrashReportsUnavailable),
+                Text::new(TextKey::CrashReportsUnreadable),
             )
         } else if ids.is_empty() {
             return;
@@ -16150,8 +17668,8 @@ impl AppController {
             Notification::new(
                 Kind::Crash,
                 Source::Startup,
-                "Last session crashed",
-                "FocusForge stopped unexpectedly last time.",
+                Text::new(TextKey::LastSessionCrashed),
+                Text::new(TextKey::StoppedUnexpectedly),
             )
         };
         record.crash = Some(CrashEvidence {
@@ -16167,7 +17685,7 @@ impl AppController {
     /// keeps the evidence unreported and stores its error on the record.
     /// Viewing or timing out a record never calls this.
     pub fn acknowledge_crash(&mut self, id: u64) -> Result<(), String> {
-        let data_dir = self.state.diagnostics.data_dir.clone();
+        let crash_dir = self.state.diagnostics.crash_dir.clone();
         let Some(crash) = self
             .notifications
             .get_mut(id)
@@ -16178,10 +17696,10 @@ impl AppController {
         if crash.acknowledged || crash.ids.is_empty() {
             return Ok(());
         }
-        let outcome = match data_dir {
+        let outcome = match crash_dir {
             Some(dir) => focusforge_diagnostics::crash_notice::mark_reported(&dir, &crash.ids)
                 .map_err(|e| e.to_string()),
-            None => Err("no data directory is available".to_string()),
+            None => Err("no crash report folder is available".to_string()),
         };
         match outcome {
             Ok(()) => {
@@ -16206,6 +17724,16 @@ impl AppController {
         let _ = self.acknowledge_crash(id);
         let open = self.open_settings();
         self.select_settings_section(SettingsSection::Diagnostics);
+        open
+    }
+
+    /// Dismisses record `id`'s toast, then opens the settings modal on the
+    /// storage section. Returns the settings-open state the way
+    /// [`Self::open_settings`] does.
+    pub fn open_storage_settings(&mut self, id: u64) -> bool {
+        self.notifications.dismiss(id, Instant::now());
+        let open = self.open_settings();
+        self.select_settings_section(SettingsSection::Storage);
         open
     }
 
@@ -16275,8 +17803,8 @@ impl AppController {
             Some((generation, _)) if *generation == current_generation
         );
 
-        let (entries, note): (Vec<DiagnosticsEntryView>, Option<String>) = if loading {
-            (Vec::new(), Some("Collecting…".to_string()))
+        let (entries, note): (Vec<DiagnosticsEntryView>, Option<Text>) = if loading {
+            (Vec::new(), Some(Text::new(TextKey::ManifestCollecting)))
         } else {
             let scan = &self
                 .state
@@ -16286,16 +17814,17 @@ impl AppController {
                 .expect("loading is false only when a scan is stored")
                 .1;
             let note = (!scan.has_logs && !scan.has_crash_evidence)
-                .then(|| "Nothing to include.".to_string());
+                .then(|| Text::new(TextKey::ManifestNothing));
             let entries = scan
                 .entries
                 .iter()
                 .map(|entry| {
                     let not_redacted = !entry.redacted;
+                    let size = size_text(entry.bytes);
                     let value = if not_redacted {
-                        format!("{} · private data", size_text(entry.bytes))
+                        Text::new(TextKey::ManifestPrivateData).value(size)
                     } else {
-                        size_text(entry.bytes)
+                        Text::plain(size)
                     };
                     DiagnosticsEntryView {
                         name: entry.name.clone(),
@@ -16307,16 +17836,20 @@ impl AppController {
             (entries, note)
         };
 
+        let none = || Text::plain("");
         let (primary_label, message) = match self.state.diagnostics.status {
-            DiagnosticsStatus::Idle => ("Create support file", String::new()),
+            DiagnosticsStatus::Idle => (TextKey::SupportFileCreate, none()),
             DiagnosticsStatus::ExistingFile => {
-                ("Replace", "Replaces the existing file.".to_string())
+                (TextKey::Replace, Text::new(TextKey::SupportFileReplaces))
             }
-            DiagnosticsStatus::Writing => ("Writing…", String::new()),
-            DiagnosticsStatus::Written => ("Create support file", "Saved.".to_string()),
+            DiagnosticsStatus::Writing => (TextKey::SupportFileWriting, none()),
+            DiagnosticsStatus::Written => (
+                TextKey::SupportFileCreate,
+                Text::new(TextKey::SupportFileSaved),
+            ),
             DiagnosticsStatus::Failed => (
-                "Create support file",
-                "Couldn't save the support file.".to_string(),
+                TextKey::SupportFileCreate,
+                Text::new(TextKey::SupportFileNotSaved),
             ),
         };
 
@@ -16331,7 +17864,7 @@ impl AppController {
             destination: self.state.diagnostics.destination.display().to_string(),
             status: self.state.diagnostics.status,
             message,
-            primary_label: primary_label.to_string(),
+            primary_label: Text::new(primary_label),
             busy: self.state.diagnostics.status == DiagnosticsStatus::Writing,
             loading,
             manifest_scroll_offset: self.state.diagnostics.manifest_scroll.offset,
@@ -16341,14 +17874,14 @@ impl AppController {
 }
 
 /// `ShellGeometry.tab-pitch` (`crates/ui/ui/geometry.slint`): one tab plus its gap.
-pub const TAB_PITCH: f32 = 228.0;
+pub const TAB_PITCH: f32 = 246.0;
 /// `ShellGeometry.tab-width` (`crates/ui/ui/geometry.slint`).
-pub const TAB_WIDTH: f32 = 224.0;
+pub const TAB_WIDTH: f32 = 246.0;
 /// `ShellGeometry.strip-box-width` (`crates/ui/ui/geometry.slint`): each scroll arrow
 /// and "+".
-pub const STRIP_BOX_WIDTH: f32 = 30.0;
-/// `ShellGeometry.strip-box-gap` (`crates/ui/ui/geometry.slint`, `Theme.space-1`).
-pub const STRIP_BOX_GAP: f32 = 4.0;
+pub const STRIP_BOX_WIDTH: f32 = 36.0;
+/// `ShellGeometry.strip-box-gap` (`crates/ui/ui/geometry.slint`).
+pub const STRIP_BOX_GAP: f32 = 0.0;
 
 /// Whether `tab_count` tabs plus the trailing "+" outrun a tabs-region
 /// `region_width` wide. The overflow layout reserves more room than this
@@ -16414,23 +17947,6 @@ fn tab_values_mut<'a>(tab: &'a mut ProjectTab, section: &str) -> Option<&'a mut 
         "align" => Some(&mut tab.align_values),
         _ => None,
     }
-}
-
-/// `"frame"` for exactly one, `"frames"` otherwise -- every card meta line's
-/// own pluralization.
-fn frame_word(count: usize) -> &'static str {
-    if count == 1 { "frame" } else { "frames" }
-}
-
-/// `"1 checkpoint"` / `"N checkpoints"` -- the open card's meta line's own
-/// wording for a non-zero count.
-fn checkpoint_phrase(count: usize) -> String {
-    let word = if count == 1 {
-        "checkpoint"
-    } else {
-        "checkpoints"
-    };
-    format!("{count} {word}")
 }
 
 /// The local `HH:MM` a notification is stamped with.
@@ -16572,11 +18088,10 @@ fn export_dialog_for(tab: &ProjectTab, choice: &ExportChoice) -> Option<ExportDi
     } else {
         ExportKind::Saved
     };
-    let algorithm = checkpoints::algorithm_label(&info.algorithm);
     let timestamp = checkpoints::local_date_and_time(info.created_at);
     Some(ExportDialog {
         tab_id: tab.id,
-        context: export_copy_for(kind, &algorithm, &timestamp),
+        context: export_copy_for(kind, &info.algorithm, &timestamp),
         stage: ExportStage::Ready,
         destination: None,
         choice: choice.clone(),
@@ -16642,11 +18157,11 @@ fn export_source_for(tab: &ProjectTab) -> Option<job::ExportSource> {
     })
 }
 
-/// The export save dialog's own starting point: `<project dir>/<tab
-/// title>.<format's extension>` -- built from the tab's own title, not the
-/// project file's name, so no extension of the identity path is ever
-/// touched.
-fn export_proposed_path(tab: &ProjectTab, format: ExportFormat) -> PathBuf {
+/// The export save dialog's own starting point: `<project dir>/<name>`,
+/// with the name from [`proposed_export_name`] over the tab's title and the
+/// exported row's `algorithm` -- the title, not the project file's name, so
+/// no extension of the identity path is ever touched.
+fn export_proposed_path(tab: &ProjectTab, algorithm: &str, format: ExportFormat) -> PathBuf {
     let dir = match &tab.project {
         GuiProject::Unsaved(group) => group.dir.clone(),
         GuiProject::Opened(project) => project
@@ -16654,11 +18169,7 @@ fn export_proposed_path(tab: &ProjectTab, format: ExportFormat) -> PathBuf {
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
     };
-    dir.join(format!(
-        "{}.{}",
-        tab.title,
-        crate::picker::default_extension(format)
-    ))
+    dir.join(proposed_export_name(&tab.title, algorithm, format))
 }
 
 /// Where saving a tab goes: straight to a file, or through the save dialog.
@@ -16738,42 +18249,81 @@ fn not_a_project_card(path: PathBuf) -> FailureCard {
         kind: FailureKind::NotAProject,
         path,
         title,
-        stage: String::new(),
-        reason: "No stack images in this folder.".to_string(),
-        meta: String::new(),
+        stage: None,
+        reason: Text::new(TextKey::CardNoStackImages),
     }
 }
 
-/// [`checkpoints::op_summary`] with "unsaved" after the first count:
-/// "2 unsaved brush strokes".
-fn unsaved_ops<'a>(ops: impl IntoIterator<Item = &'a job::Op>) -> String {
-    let summary = checkpoints::op_summary(ops);
-    match summary.split_once(' ') {
-        Some((count, rest)) => format!("{count} unsaved {rest}"),
-        None => summary,
-    }
-}
-
-/// An open card's second meta line: `phase_line` (already rendered, e.g.
-/// `"aligning, 3 of 8"` or `"fusing, 12 of 64 tiles"`) while a run is live
-/// against this tab, otherwise the checkpoint count -- `"no checkpoint yet"`
-/// at zero.
-fn open_card_meta(frame_count: u32, checkpoints: usize, phase_line: Option<&str>) -> String {
-    let frames = frame_word(frame_count as usize);
-    if let Some(phase) = phase_line {
-        return format!("{frame_count} {frames} · {phase}");
-    }
-    if checkpoints == 0 {
-        return format!("{frame_count} {frames} · no checkpoint yet");
-    }
-    format!(
-        "{frame_count} {frames} · {}",
-        checkpoint_phrase(checkpoints)
-    )
+/// An open card's second meta line: the frame count, then `phase_line` while a
+/// run is live against this tab, otherwise the checkpoint count, worded as no
+/// checkpoint yet at zero.
+fn open_card_meta(frame_count: usize, checkpoints: usize, phase_line: Option<Text>) -> Vec<Text> {
+    let state = phase_line.unwrap_or_else(|| match checkpoints {
+        0 => Text::new(TextKey::CardNoCheckpoint),
+        _ => Text::new(TextKey::CardCheckpoints).count(checkpoints),
+    });
+    vec![Text::new(TextKey::CardFrames).count(frame_count), state]
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    #[test]
+    fn the_card_meta_counts_frames_and_checkpoints_or_names_the_phase() {
+        use crate::texts::{Text, TextKey};
+
+        for frames in [1, 3] {
+            let count = Text::new(TextKey::CardFrames).count(frames);
+            assert_eq!(
+                super::open_card_meta(frames, 0, None),
+                [count.clone(), Text::new(TextKey::CardNoCheckpoint)]
+            );
+            for checkpoints in [1, 2] {
+                assert_eq!(
+                    super::open_card_meta(frames, checkpoints, None),
+                    [
+                        count.clone(),
+                        Text::new(TextKey::CardCheckpoints).count(checkpoints)
+                    ]
+                );
+            }
+            let phase = Text::new(TextKey::LineFusing);
+            assert_eq!(
+                super::open_card_meta(frames, 2, Some(phase.clone())),
+                [count, phase]
+            );
+        }
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn the_export_context_line_names_the_method_in_the_window_language() {
+        use super::{ExportKind, export_copy_for};
+
+        crate::window_language::init_test_window();
+        let app = crate::AppWindow::new().expect("the testing backend creates a window");
+        let lines = [ExportKind::Saved, ExportKind::HeldRetouch, ExportKind::Live]
+            .map(|kind| export_copy_for(kind, "weighted-average", "14:05:09"));
+        let shown = || {
+            lines
+                .each_ref()
+                .map(|line| crate::texts::render(&app, line))
+        };
+        assert_eq!(
+            shown(),
+            [
+                "Soft transitions \u{b7} 14:05:09",
+                "Retouch checkpoint on Soft transitions \u{b7} 14:05:09",
+                "Unsaved edits on Soft transitions \u{b7} 14:05:09",
+            ]
+        );
+
+        crate::window_language::apply(Some("qps"));
+        for line in shown() {
+            assert!(!line.contains("Soft transitions"), "{line:?}");
+            assert!(line.contains("14:05:09"), "{line:?}");
+        }
+    }
+
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
@@ -16869,7 +18419,7 @@ mod tests {
             .any(|request| frame_path(request) == source)
     }
 
-    fn seal_project_with_sources(dir: &Path, sources: &[PathBuf]) -> PathBuf {
+    pub(crate) fn seal_project_with_sources(dir: &Path, sources: &[PathBuf]) -> PathBuf {
         use focusforge_core::io::{Rect, TiffSpec, TiffWriter};
         use focusforge_core::params::ParamValues;
         use focusforge_core::project::{Metrics, SealRequest, seal};
@@ -16961,7 +18511,7 @@ mod tests {
             presentation: SourcePresentation::ImageList,
             ..AppearanceSettings::default()
         });
-        controller.set_images_viewport_height(120.0);
+        controller.set_images_viewport_height(crate::images::IMAGE_LIST_ROW_HEIGHT);
 
         let (started_rx, release_tx, completed_rx) =
             install_blocked_preview_worker(&mut controller, source.clone());
@@ -17018,8 +18568,8 @@ mod tests {
             presentation: SourcePresentation::ImageList,
             ..AppearanceSettings::default()
         });
-        controller.set_images_viewport_height(120.0);
-        controller.images_viewport_scrolled(360.0);
+        controller.set_images_viewport_height(crate::images::IMAGE_LIST_ROW_HEIGHT);
+        controller.images_viewport_scrolled(3.0 * crate::images::IMAGE_LIST_ROW_HEIGHT);
         let (tab_id, frames) = {
             let tab = controller.state.active().expect("a tab is open");
             (tab.id, tab.frames.clone())
@@ -17143,7 +18693,7 @@ mod tests {
             presentation: SourcePresentation::ImageList,
             ..AppearanceSettings::default()
         });
-        controller.set_images_viewport_height(120.0);
+        controller.set_images_viewport_height(crate::images::IMAGE_LIST_ROW_HEIGHT);
         let (started_rx, release_tx, completed_rx) =
             install_blocked_preview_worker(&mut controller, source.clone());
         controller.refresh_source_previews();
@@ -17206,7 +18756,7 @@ mod tests {
             presentation: SourcePresentation::ImageList,
             ..AppearanceSettings::default()
         });
-        controller.set_images_viewport_height(120.0);
+        controller.set_images_viewport_height(crate::images::IMAGE_LIST_ROW_HEIGHT);
         let (started_rx, release_tx, completed_rx) =
             install_blocked_preview_worker(&mut controller, old_source.clone());
         controller.refresh_source_previews();
@@ -17341,11 +18891,53 @@ mod tests {
     }
 
     #[test]
+    fn rejection_message_words_every_combination() {
+        use crate::texts::english;
+
+        let no_time = "no capture time: the file has no readable DateTimeOriginal";
+        for (reason, shown) in [(no_time, "no capture time in the file"), ("why", "why")] {
+            for files in [1, 3] {
+                for (older, sentence) in [
+                    (None, ""),
+                    (Some(1), " 1 older file is ignored."),
+                    (Some(2), " 2 older files are ignored."),
+                ] {
+                    let notice = super::RejectionNotice {
+                        name: "a.tif".into(),
+                        reason: reason.into(),
+                        files,
+                        older,
+                        ..Default::default()
+                    };
+                    let so_far = if files > 1 { " 3 files so far." } else { "" };
+                    assert_eq!(
+                        english(&super::rejection_message(&notice)),
+                        format!("a.tif: {shown}.{sentence}{so_far}")
+                    );
+                }
+            }
+        }
+        // A folder note keeps the reader's own words for the reason.
+        let noted = super::RejectionNotice {
+            name: "a.tif".into(),
+            reason: no_time.into(),
+            files: 1,
+            note: Some("why".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            english(&super::rejection_message(&noted)),
+            format!("a.tif: {no_time}. why.")
+        );
+    }
+
+    #[test]
     fn rejected_drop_files_raise_one_notice_per_run() {
         use focusforge_capture::folder_watch::Rejected;
         use focusforge_capture::sequencer::Event;
 
         use crate::notifications::{Kind, Source};
+        use crate::texts::{Text, TextKey, english};
 
         let folder = std::env::temp_dir();
         let entry = |name: &str, reason: &str| {
@@ -17376,13 +18968,15 @@ mod tests {
         assert_eq!(controller.notifications().len(), before + 1);
         let first = &controller.notifications()[before];
         assert_eq!((first.kind, first.source), (Kind::Warning, Source::Run));
-        assert_eq!(first.title, "Some frames were not used");
+        assert_eq!(first.title, Text::new(TextKey::FramesNotUsed));
+        let named = "IMG_1.CR3: captured at 14:02:11.300, outside 14:05:00.000 \u{b1} 1.500 s";
         assert_eq!(
             first.message,
-            format!(
-                "IMG_1.CR3: captured at 14:02:11.300, outside 14:05:00.000 \u{b1} 1.500 s. \
-                 2 older files are ignored."
-            )
+            Text::new(TextKey::RejectedOlder).value(named).count(2)
+        );
+        assert_eq!(
+            english(&first.message),
+            format!("{named}. 2 older files are ignored.")
         );
         let unread = controller.unread_notifications();
 
@@ -17395,11 +18989,17 @@ mod tests {
         );
         assert_eq!(controller.unread_notifications(), unread);
         let message = &controller.notifications()[before].message;
-        assert!(message.starts_with("IMG_1.CR3: "), "{message}");
-        assert!(message.contains("2 older files are ignored."), "{message}");
-        assert!(
-            message.ends_with(" 3 files so far."),
-            "the files already there are not counted: {message}"
+        assert_eq!(
+            message,
+            &Text::new(TextKey::RejectedManyOlder)
+                .value(named)
+                .value("3")
+                .count(2),
+            "the files already there are not counted"
+        );
+        assert_eq!(
+            english(message),
+            format!("{named}. 2 older files are ignored. 3 files so far.")
         );
 
         controller.end_rejection_notice();
@@ -17410,9 +19010,20 @@ mod tests {
             "a second run, a second record"
         );
         assert_eq!(
-            controller.notifications()[before + 1].message,
+            english(&controller.notifications()[before + 1].message),
             "IMG_4.CR3: no capture time."
         );
+        controller.end_rejection_notice();
+        controller.rig_run_event_for_test(entry(
+            "IMG_5.CR3",
+            "no capture time: the file has no readable DateTimeOriginal",
+        ));
+        let message = &controller.notifications()[before + 2].message;
+        assert_eq!(
+            message,
+            &Text::new(TextKey::RejectedNoTime).value("IMG_5.CR3")
+        );
+        assert_eq!(english(message), "IMG_5.CR3: no capture time in the file.");
     }
 
     thread_local! {
@@ -17628,9 +19239,10 @@ mod landing_tests {
             controller.stage_view(now),
             Some(StageView::Placeholder { .. })
         ));
-        controller.state.active_mut().unwrap().row_planes = Some(RowPlanes::Refused(vec![
-            "Cannot show this position.".into(),
-        ]));
+        controller.state.active_mut().unwrap().row_planes =
+            Some(RowPlanes::Refused(vec![crate::texts::Text::new(
+                crate::texts::TextKey::PaneCheckpointUnavailable,
+            )]));
         assert_eq!(controller.stage_view(now), None);
         let _ = std::fs::remove_dir_all(&root);
     }

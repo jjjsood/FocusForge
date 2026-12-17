@@ -3,12 +3,10 @@
 use crate::common;
 use crate::raw_dng;
 
-use std::process::Command;
-
 #[cfg(unix)]
 use std::io::{BufRead, BufReader};
 #[cfg(unix)]
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use focusforge_core::algorithm::{ReadReq, TileReader};
 #[cfg(unix)]
@@ -194,7 +192,7 @@ fn identical_raw_frames_stack_to_the_frame() {
         let project = output.join(format!("input-{count}.ffp"));
         assert!(project.is_file());
         let composite = output.join("composite.tif");
-        let exported = Command::new(env!("CARGO_BIN_EXE_focusforge-cli"))
+        let exported = common::bin()
             .current_dir(&*cwd)
             .args([
                 "export",
@@ -236,7 +234,7 @@ fn identical_raw_frames_stack_to_the_frame() {
         eprintln!("raw stack frames={count} max_diff={max_diff}");
         assert!(max_diff <= 1, "{count} frames: max difference {max_diff}");
 
-        let review = Command::new(env!("CARGO_BIN_EXE_focusforge-cli"))
+        let review = common::bin()
             .current_dir(&*cwd)
             .args(["review", output.to_str().expect("UTF-8 output"), "--json"])
             .output()
@@ -356,7 +354,7 @@ fn info_and_stack_refuse_a_directory_with_only_prior_tiff_outputs() {
         std::fs::write(input.join(name), b"prior output").expect("write output marker");
     }
 
-    let info = Command::new(env!("CARGO_BIN_EXE_focusforge-cli"))
+    let info = common::bin()
         .current_dir(&*cwd)
         .args(["info", input.to_str().expect("UTF-8 input"), "--json"])
         .output()
@@ -775,7 +773,7 @@ fn raw_stack_resumes_and_hits_stage_cache() {
         (&reference_project, &reference_tiff),
         (&resumed_project, &resumed_tiff),
     ] {
-        let export = Command::new(env!("CARGO_BIN_EXE_focusforge-cli"))
+        let export = common::bin()
             .current_dir(&*cwd)
             .args([
                 "export",
@@ -931,7 +929,7 @@ fn corpus_frame_stacks_on_default_backend() {
     for (out, name) in [(&default_out, "default.tif"), (&cpu_out, "cpu.tif")] {
         let project = out.join("input.ffp");
         let tiff = out.join(name);
-        let export = Command::new(env!("CARGO_BIN_EXE_focusforge-cli"))
+        let export = common::bin()
             .current_dir(&*cwd)
             .args([
                 "export",
@@ -1263,7 +1261,7 @@ fn raw_stack_output_is_identical_in_ram_and_on_disk() {
             };
             assert_eq!(report["developed_store"], want, "{name}: {report}");
             let composite = cwd.join(format!("{precision}-{store}.tif"));
-            let exported = Command::new(env!("CARGO_BIN_EXE_focusforge-cli"))
+            let exported = common::bin()
                 .current_dir(&*cwd)
                 .args([
                     "export",
@@ -1319,7 +1317,7 @@ fn raw_scratch_stack_completes_under_a_low_open_file_limit() {
             "{name}: {report}"
         );
         let composite = cwd.join(format!("{name}.tif"));
-        let exported = Command::new(env!("CARGO_BIN_EXE_focusforge-cli"))
+        let exported = common::bin()
             .current_dir(&*cwd)
             .args([
                 "export",

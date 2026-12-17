@@ -24,6 +24,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -40,6 +41,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
     ]

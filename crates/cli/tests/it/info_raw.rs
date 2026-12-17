@@ -742,3 +742,32 @@ fn info_binned_preview_reads_a_linear_dng() {
         assert_eq!(*header.bits_per_sample, [16; 3]);
     }
 }
+
+#[test]
+fn a_decoder_panic_is_an_error_and_not_a_crash() {
+    // An X3F header with an empty directory: the decoder opens it and panics
+    // on the first read.
+    let mut bytes = b"FOVbSECd".to_vec();
+    for word in [0x0002_0000_u32, 0, 4] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("sigma.x3f");
+    std::fs::write(&path, bytes).expect("write x3f");
+
+    let mut cmd = common::cli_bin("info_raw_decoder_panic");
+    let run = cmd.arg("info").arg(&path).output().expect("run info");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+
+    assert_eq!(run.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("RAW decoder panicked"), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked at"), "stderr: {stderr}");
+    let crashes = common::data_dir_of(&cmd).join("focusforge").join("crashes");
+    let reports: Vec<_> = std::fs::read_dir(crashes)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(reports.is_empty(), "{reports:?}");
+}

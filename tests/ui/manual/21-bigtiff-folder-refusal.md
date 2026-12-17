@@ -1,5 +1,5 @@
 # Open folders of BigTIFF frames, read the refusal, then fuse a readable 8-bit stack
-Start: --open fixtures/mantis8-64 --open .scratch/bigtiff-gui/one-bigtiff --open .scratch/bigtiff-gui/all-bigtiff
+Start: --language en --open fixtures/mantis8-64 --open .scratch/bigtiff-gui/one-bigtiff --open .scratch/bigtiff-gui/all-bigtiff
 Before the first step, build the two refused folders. A BigTIFF file starts with the 8-byte header below: `II` or `MM`, the number 43, then the offset size 8. No picture is needed, the header alone is refused:
 `mkdir -p .scratch/bigtiff-gui/all-bigtiff .scratch/bigtiff-gui/one-bigtiff`
 `printf 'II\x2b\x00\x08\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00' > .scratch/bigtiff-gui/all-bigtiff/00.tif`
@@ -16,14 +16,14 @@ The window opens the three inputs in order: the 8-bit stack becomes a project, a
 3. Click **Close** within the refusal (`click "Close" AppWindow::refusal-dialog`).
    Expect: the dialog is gone and the tab strip shows one tab, "mantis8-64", and no tab for either BigTIFF folder.
 4. Click **Projects** (`FFTabStrip::projects-button`).
-   Expect: the overview shows the count "3 · 2 did not open"; the card "mantis8-64" reads "3 frames · no checkpoint yet" and carries the "CURRENT" chip; two cards are headed "Not a project", named "one-bigtiff" and "all-bigtiff".
+   Expect: the overview shows the count "3" and the note "2 did not open"; the card "mantis8-64" reads "3 frames · no checkpoint yet" and carries the "Current" chip; two cards are headed "Not a project", named "one-bigtiff" and "all-bigtiff".
 5. Click the card "one-bigtiff" (`FFProjectCard::card-area` 1).
-   Expect: Must not: a tab opens or the overview closes; the count still reads "3 · 2 did not open" and the tab strip shows one tab.
+   Expect: Must not: a tab opens or the overview closes; the count still reads "3" and the note "2 did not open" and the tab strip shows one tab.
 6. Click **Projects** (`FFTabStrip::projects-button`).
    Expect: the overview is gone and the toolbar shows **Fuse stack** (`FFToolbar::fuse-button`).
 ## The readable 8-bit folder shows its frames
-7. Click **Images** (`FFDockTabs::images-tab`).
-   Expect: the dock header reads "3 frames · 0 excluded" and the list shows 3 rows named "00.tif", "01.tif" and "02.tif", each with a small picture; no row reads "No preview".
+7. Click **Images** (`FFDock::dock-tabs`).
+   Expect: the dock header reads "Frames" with the count "3" and the note "0 excluded" and the list shows 3 rows named "00.tif", "01.tif" and "02.tif", each with a small picture; no row reads "No preview".
 8. Click the second frame row (`FFImageRow::area` 1).
    Expect: the left pane label (`FFCanvas::pane-left`) reads "01.tif" and the pane shows a picture; the text "Cannot show this frame" is nowhere on screen.
 9. Click the third frame row (`FFImageRow::area` 2).
@@ -35,10 +35,10 @@ The window opens the three inputs in order: the 8-bit stack becomes a project, a
    Expect: (within 60 s) a dialog titled "Keep this fused result?" with the buttons "Discard" and "Keep" is on screen.
 12. Click **Keep** (`AppWindow::divergence-warning`).
    Expect: the dialog is gone and the bottom bar reads "fused" followed by a time.
-13. Click **STACKING** (`FFModeSwitch::stacking-half`).
-   Expect: the right pane (`FFCanvas::pane-right`) shows a filled composite and the CHECKPOINTS list holds 1 row.
+13. Click **Stacking** (`FFDock::mode-switch`).
+   Expect: the right pane (`FFCanvas::pane-right`) shows a filled composite and the Checkpoints list holds 1 row.
 14. Click **Notifications** (`FFIconBar::bell`).
-   Expect: Must not: a row titled "Setup failed" is listed; the center reads "1 notification" with one row titled "2 frames not aligned".
+   Expect: Must not: a row titled "Setup failed" is listed; the center heading shows the count 1 with one row titled "2 frames not aligned".
 15. Click **Notifications** (`FFIconBar::bell`).
    Expect: the center is gone.
 ## Close the project and reach the empty start
@@ -47,9 +47,9 @@ The window opens the three inputs in order: the 8-bit stack becomes a project, a
 17. Click **Close anyway** (`AppWindow::close-guard`).
    Expect: the dialog is gone, the tab strip shows no tab and the canvas shows the title "No project open" (`FFEmptyState::empty-title`).
 18. Click **Projects** (`FFTabStrip::projects-button`).
-   Expect: the overview shows the heading "Projects" and the count "2 · 2 did not open"; the two cards are headed "Not a project" and named "one-bigtiff" and "all-bigtiff"; no card shows a frame count.
+   Expect: the overview shows the heading "Projects" and the count "2" and the note "2 did not open"; the two cards are headed "Not a project" and named "one-bigtiff" and "all-bigtiff"; no card shows a frame count.
 19. Click the card "all-bigtiff" (`FFProjectCard::card-area` 1).
-   Expect: Must not: a tab opens or the overview closes; the count still reads "2 · 2 did not open" and the tab strip shows no tab.
+   Expect: Must not: a tab opens or the overview closes; the count still reads "2" and the note "2 did not open" and the tab strip shows no tab.
 20. Click **Projects** (`FFTabStrip::projects-button`).
    Expect: the overview is gone and the canvas shows the title "No project open" and a filled **Open…** button (`FFEmptyState::open`).
 21. Click **Fuse stack** (`FFToolbar::fuse-button`) with no project open.

@@ -34,11 +34,16 @@
 //! defaults; `sharpness::eligible`), is true at `p`. A pixel with no eligible frame is
 //! [`crate::zmap::NO_SOURCE`] with zero samples.
 //!
+//! With `featureless-smoothing = t > 0`, a pixel whose best smoothed score is at most
+//! `(1 + t)` times the eligible mean score takes the per-sample mean of the
+//! eligible frames instead. The Z-Map stays the argmax.
+//!
 //! # The composite *is* the Z-Map
 //!
-//! Unlike `weighted-average`'s blend, this algorithm's composite is a raw
-//! copy of the winning frame's own samples -- no `f32`, no rounding, no
-//! `collapse`. `composite[p*spp+c] == frames[zmap[p]][p*spp+c]` is therefore
+//! With featureless smoothing off, this algorithm's composite, unlike
+//! `weighted-average`'s blend, is a raw copy of the winning frame's own
+//! samples -- no `f32`, no rounding, no `collapse`.
+//! `composite[p*spp+c] == frames[zmap[p]][p*spp+c]` is therefore
 //! an assertable identity (`tests::the_winning_frame_is_copied_verbatim`,
 //! and `fuse_algorithms::depth_map_composite_is_its_zmap` over the fixture),
 //! and it is exactly what makes this composite (like `weighted-average`'s
@@ -59,9 +64,13 @@ use std::sync::LazyLock;
 
 use crate::algorithm::{AlgorithmError, Sharpness, StackAlgorithm, TileCtx, TileOutput};
 use crate::fuse::error::{algorithm_error, missing_key};
-use crate::fuse::laplacian::{ScoreScratch, score_plane_into, window_score_ceiling};
+use crate::fuse::laplacian::{
+    GateSums, ScoreScratch, featureless_smoothing, featureless_smoothing_bytes,
+    featureless_smoothing_param, score_plane_into, window_score_ceiling,
+};
 use crate::fuse::pyramid::{Plane, Pyramid, build_reusing};
 use crate::fuse::sharpness::{DETAIL_REACH, eligible as sharpness_eligible};
+use crate::gpu::FuseMethod;
 use crate::params::{ParamDesc, ParamKind, ParamValue, ParamValues};
 use crate::tile::plan::TileSupport;
 use crate::tile::{Sample, SampleFormat, Tile};
@@ -83,6 +92,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -96,8 +106,10 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
+        featureless_smoothing_param(),
     ]
 });
 
@@ -118,11 +130,12 @@ fn box_smooth(
 
 /// The running per-pixel maximum of one tile that [`fold_frame`] updates:
 /// the best smoothed score so far, the frame that reached it, and that
-/// frame's samples.
+/// frame's samples, plus the featureless smoothing sums while it is on.
 pub(crate) struct FoldState<'a, O> {
     pub(crate) best: &'a mut [f32],
     pub(crate) winner: &'a mut [u16],
     pub(crate) out: &'a mut [O],
+    pub(crate) gate: Option<&'a mut GateSums>,
 }
 
 /// The geometry, radii and reusable buffers of [`fold_frame`] calls on
@@ -177,6 +190,24 @@ impl FoldScratch {
     }
 }
 
+/// Which pixels of a `width x height` frame tile keep the frame eligible: its
+/// coverage mask eroded by the full reach of the smoothed score,
+/// `DETAIL_REACH + score_radius + smoothing_radius`.
+pub fn eligible_mask(
+    covered: &[bool],
+    width: u32,
+    height: u32,
+    score_radius: u32,
+    smoothing_radius: u32,
+) -> Vec<bool> {
+    sharpness_eligible(
+        covered,
+        width,
+        height,
+        DETAIL_REACH + score_radius + smoothing_radius,
+    )
+}
+
 /// Folds frame `frame`'s `samples` (one tile, the geometry of `scratch`)
 /// into `state`: a pixel takes the frame when its smoothed score is strictly
 /// greater than the best so far, so the lowest-indexed frame reaching a
@@ -185,14 +216,13 @@ impl FoldScratch {
 /// whether the frame won at least one pixel.
 pub(crate) fn fold_frame<S: Sample, O: Sample>(
     scratch: &mut FoldScratch,
-    state: FoldState<'_, O>,
+    mut state: FoldState<'_, O>,
     frame: u16,
     samples: &[S],
     covered: Option<&[bool]>,
 ) -> Result<bool, AlgorithmError> {
     let (width, height) = (scratch.width, scratch.height);
     let spp = scratch.samples_per_pixel as usize;
-    let reach = DETAIL_REACH + scratch.score_radius + scratch.smoothing_radius;
     let pyramid = build_reusing(
         samples,
         width,
@@ -217,17 +247,28 @@ pub(crate) fn fold_frame<S: Sample, O: Sample>(
         &mut scratch.score_scratch,
         &mut scratch.smoothed,
     );
-    let eligible = covered.map(|covered| sharpness_eligible(covered, width, height, reach));
+    let eligible = covered.map(|covered| {
+        eligible_mask(
+            covered,
+            width,
+            height,
+            scratch.score_radius,
+            scratch.smoothing_radius,
+        )
+    });
 
     let mut changed = false;
     for (p, &score) in scratch.smoothed.iter().enumerate() {
         if eligible.as_ref().is_some_and(|e| !e[p]) {
             continue;
         }
+        let base = p * spp;
+        if let Some(sums) = state.gate.as_deref_mut() {
+            sums.add(p, score, &samples[base..base + spp]);
+        }
         if score > state.best[p] {
             state.best[p] = score;
             state.winner[p] = frame;
-            let base = p * spp;
             for (out, sample) in state.out[base..base + spp]
                 .iter_mut()
                 .zip(&samples[base..base + spp])
@@ -299,15 +340,33 @@ impl StackAlgorithm for DepthMap {
     /// plane's one-level pyramid (9 B per sample at the peak), and per pixel
     /// the `f32` best and `u16` winner (6 B) plus the per-frame `f32` detail,
     /// raw score and smoothed planes with the eligibility mask and its
-    /// erosion scratch (14 B).
+    /// erosion scratch (14 B). Featureless smoothing adds an `f64` sum per sample and,
+    /// per pixel, the score sum and count (12 B).
     fn working_bytes_per_pixel(
         &self,
-        _cfg: &ParamValues,
+        cfg: &ParamValues,
         samples_per_pixel: u32,
         format: SampleFormat,
     ) -> u64 {
         let per_sample = if format == SampleFormat::F32 { 13 } else { 11 };
-        per_sample * u64::from(samples_per_pixel) + 20
+        per_sample * u64::from(samples_per_pixel)
+            + 20
+            + featureless_smoothing_bytes(cfg, samples_per_pixel)
+    }
+
+    /// `score-radius` and `smoothing-radius` as `fuse` reads them, a missing
+    /// key falling back to the descriptor's default.
+    fn device_method(&self, cfg: &ParamValues) -> Option<FuseMethod> {
+        Some(FuseMethod::DepthMap {
+            score_radius: Self::score_radius(cfg),
+            smoothing_radius: Self::smoothing_radius(cfg),
+        })
+    }
+
+    fn host_only(&self, cfg: &ParamValues) -> Option<String> {
+        (featureless_smoothing(cfg) > 0.0).then(|| {
+            "featureless smoothing has no GPU kernel; continuing on the CPU path".to_string()
+        })
     }
 
     /// `4 + score-radius + smoothing-radius` on the one-level decimation
@@ -358,15 +417,31 @@ impl DepthMap {
         let mut winner = vec![NO_SOURCE; pixel_count];
         let mut out = vec![O::default(); pixel_count * spp_usize];
 
+        let gate_t = featureless_smoothing(cfg);
+        let mut gate = (gate_t > 0.0).then(|| GateSums::new(pixel_count, spp_usize));
+
         let mut scratch = FoldScratch::new(width, height, spp, score_radius, smoothing_radius)?;
         ctx.for_each_frame_as::<S>(|f, samples, covered| {
             let state = FoldState {
                 best: &mut best,
                 winner: &mut winner,
                 out: &mut out,
+                gate: gate.as_mut(),
             };
             fold_frame(&mut scratch, state, f as u16, samples, covered).map(|_| ())
         })?;
+
+        // Gated pixels take the mean; the winner stays the argmax.
+        if let Some(sums) = &gate {
+            for (p, pixel) in out.chunks_exact_mut(spp_usize).enumerate() {
+                if let Some(mean) = sums.smooth(p, best[p], gate_t) {
+                    pixel
+                        .iter_mut()
+                        .zip(mean)
+                        .for_each(|(o, v)| *o = O::narrow(v));
+                }
+            }
+        }
 
         crate::zmap::validate_tile(&winner, frame_count as u32)
             .map_err(algorithm_error("depth-map"))?;
@@ -389,8 +464,44 @@ mod tests {
     use crate::fuse::laplacian::score_plane;
     use crate::fuse::sharpness::detail_plane;
     use crate::fuse::test_support::{checkerboard, declared_int_max, tile_of};
+    use crate::gpu::FuseMethod;
     use crate::tile::plan::{DEFAULT_TILE_SIZE, TilePlan, margin_for_levels};
     use crate::tile::{Rect, TileError};
+
+    #[test]
+    fn depth_map_device_method_carries_the_resolved_values() {
+        let mut cfg = ParamValues::new();
+        cfg.insert("score-radius".to_string(), ParamValue::Int(3));
+        cfg.insert("smoothing-radius".to_string(), ParamValue::Int(11));
+        assert_eq!(
+            DepthMap.device_method(&cfg),
+            Some(FuseMethod::DepthMap {
+                score_radius: 3,
+                smoothing_radius: 11
+            })
+        );
+        assert_eq!(
+            DepthMap.device_method(&ParamValues::new()),
+            Some(FuseMethod::DepthMap {
+                score_radius: SCORE_RADIUS_DEFAULT as u32,
+                smoothing_radius: SMOOTHING_RADIUS_DEFAULT as u32
+            }),
+            "a missing key reads the descriptor default"
+        );
+    }
+
+    #[test]
+    fn eligible_mask_is_the_erosion_the_fold_applies() {
+        let (w, h) = (37u32, 21u32);
+        let mut covered = vec![true; (w * h) as usize];
+        for x in 0..w {
+            covered[(h as usize - 1) * w as usize + x as usize] = false;
+        }
+        assert_eq!(
+            eligible_mask(&covered, w, h, 3, 5),
+            sharpness_eligible(&covered, w, h, DETAIL_REACH + 3 + 5)
+        );
+    }
 
     /// `box_smooth` over fresh buffers.
     fn smooth(scores: &[f32], width: u32, height: u32, radius: u32) -> Vec<f32> {
@@ -816,6 +927,19 @@ mod tests {
         assert_eq!(
             DepthMap.heat_scale(&cfg, 3),
             Some((65535u64 * 3 * 25 * 49) as f64)
+        );
+    }
+
+    #[test]
+    fn featureless_smoothing_keeps_the_fuse_on_the_host() {
+        let mut cfg = ParamValues::new();
+        assert_eq!(DepthMap.host_only(&cfg), None);
+        cfg.insert("featureless-smoothing".to_string(), ParamValue::Float(0.0));
+        assert_eq!(DepthMap.host_only(&cfg), None);
+        cfg.insert("featureless-smoothing".to_string(), ParamValue::Float(0.25));
+        assert_eq!(
+            DepthMap.host_only(&cfg).as_deref(),
+            Some("featureless smoothing has no GPU kernel; continuing on the CPU path")
         );
     }
 }

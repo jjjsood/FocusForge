@@ -12,7 +12,8 @@ mod common;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use focusforge_core::algorithm::AlgorithmError;
-use focusforge_core::gpu::TileBackend;
+use focusforge_core::align::TransformSlots;
+use focusforge_core::gpu::{FuseMethod, TileBackend};
 use focusforge_core::tile::Rect;
 use focusforge_gpu::device::shared_device_or_skip;
 use focusforge_gpu::harness::gpu_backend;
@@ -55,7 +56,18 @@ fn upload_loss_is_an_error_of_the_tile() {
         std::env::set_var("FF_FORCE_DEVICE_LOST_IN_UPLOAD", "1");
     }
 
-    let outcome = backend.warp_fuse_tile(&stack, (width, height), &transforms, rect, spp, LEVELS);
+    let outcome = backend.warp_fuse_tile(
+        &stack,
+        (width, height),
+        &TransformSlots::from(transforms.as_slice()),
+        rect,
+        rect,
+        spp,
+        FuseMethod::Laplacian {
+            levels: LEVELS,
+            range_projection: None,
+        },
+    );
 
     match outcome {
         Err(AlgorithmError::Failed { detail, .. }) => assert!(

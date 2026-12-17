@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // The editor-mode toolbar: one chip per editor function, each with its open flyout
-// below the band, then the search field, undo/redo and the checkpoint button.
+// below the band, then the search field and undo/redo.
 
 import { FFAppear } from "../components/ff_appear.slint";
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFIconButton } from "../components/ff_icon_button.slint";
-import { FFButton } from "../components/ff_button.slint";
 import { FFFunctionChip } from "../components/ff_function_chip.slint";
 import { FFSearchField } from "../components/ff_search_field.slint";
 import { FFDivider } from "../components/ff_divider.slint";
@@ -21,7 +20,7 @@ export component FFEditorToolbar inherits FFAppear {
     callback other-key-released(KeyEvent) -> EventResult;
 
     height: ShellGeometry.toolbar-height;
-    background: Theme.surface-raised;
+    background: Theme.surface-base;
 
     // Passes on the keys a control in the band ignores (a slider rejects all but the
     // arrows), so they reach the window's key handling; it never takes focus itself.
@@ -31,11 +30,11 @@ export component FFEditorToolbar inherits FFAppear {
         key-released(event) => { return root.other-key-released(event); }
 
         HorizontalLayout {
-            y: (root.height - ShellGeometry.toolbar-button-height) / 2;
+            y: (root.height - 1px - ShellGeometry.button-height) / 2;
             width: parent.width;
-            height: ShellGeometry.toolbar-button-height;
+            height: ShellGeometry.button-height;
             padding-left: ShellGeometry.editor-toolbar-inset;
-            padding-right: ShellGeometry.editor-toolbar-save-checkpoint-right-inset;
+            padding-right: ShellGeometry.editor-toolbar-right-inset;
 
             HorizontalLayout {
                 spacing: ShellGeometry.editor-toolbar-chip-spacing;
@@ -46,6 +45,7 @@ export component FFEditorToolbar inherits FFAppear {
                         icon: view.icon;
                         show-dot: view.show-dot;
                         dot-diameter: view.dot-diameter;
+                        dot-color: view.dot-color.alpha == 0 ? Theme.text-secondary : view.dot-color;
                         value-text: view.value-text;
                         active: view.active;
                         muted: view.muted;
@@ -54,12 +54,12 @@ export component FFEditorToolbar inherits FFAppear {
                         selected => { Shell.function-selected(view.id); }
                         flyout-toggled => { Shell.function-flyout-toggled(view.id); }
                     }
-                    // The flyout hangs from the band's lower edge; the inert
+                    // The flyout hangs from the row's lower edge; the inert
                     // `TouchArea` keeps a press on its padding from reaching
                     // what lies below.
                     flyout-fold := FFUnfold {
                         x: 0px;
-                        y: root.height - (root.height - ShellGeometry.toolbar-button-height) / 2;
+                        y: ShellGeometry.button-height;
                         width: ShellGeometry.function-flyout-width;
                         shown: view.open;
                         // The content is the open flyout's, so another chip's
@@ -94,6 +94,7 @@ export component FFEditorToolbar inherits FFAppear {
                 spacing: ShellGeometry.editor-toolbar-tail-gap;
                 if Shell.function-search-available: FFSearchField {
                     key-caps: Shell.function-search-key-caps;
+                    tooltip: @tr("Editor toolbar, search tooltip" => "Find a function by its name");
                     clicked => { Shell.function-search-requested(); }
                 }
                 if Shell.function-search-available: Rectangle {
@@ -107,31 +108,25 @@ export component FFEditorToolbar inherits FFAppear {
                 HorizontalLayout {
                     spacing: ShellGeometry.editor-toolbar-icon-gap;
                     undo := FFIconButton {
-                        name: "Undo";
-                        width: ShellGeometry.editor-toolbar-icon-width;
+                        name: @tr("Editor toolbar, button" => "Undo");
+                        tooltip: @tr("Editor toolbar, button tooltip" => "Undo the last edit");
+                        tooltip-detail: Shell.undo-shortcut;
+                        width: ShellGeometry.button-height;
                         icon: @image-url("../../../../assets/icons/undo-2.svg");
-                        filled: true;
+                        quiet: true;
                         enabled: Shell.can-undo;
                         triggered => { Shell.undo-requested(); }
                     }
                     redo := FFIconButton {
-                        name: "Redo";
-                        width: ShellGeometry.editor-toolbar-icon-width;
+                        name: @tr("Editor toolbar, button" => "Redo");
+                        tooltip: @tr("Editor toolbar, button tooltip" => "Redo the last undone edit");
+                        tooltip-detail: Shell.redo-shortcut;
+                        width: ShellGeometry.button-height;
                         icon: @image-url("../../../../assets/icons/redo-2.svg");
-                        filled: true;
+                        quiet: true;
                         enabled: Shell.can-redo;
                         triggered => { Shell.redo-requested(); }
                     }
-                }
-                FFButton {
-                    width: root.width < ShellGeometry.editor-toolbar-save-narrow-below
-                        ? ShellGeometry.editor-toolbar-save-checkpoint-narrow-width
-                        : ShellGeometry.editor-toolbar-save-checkpoint-width;
-                    compact: true;
-                    text: "Save checkpoint";
-                    enabled: Shell.can-save-checkpoint;
-                    dim-label-only: true;
-                    clicked => { Shell.save-checkpoint-requested(); }
                 }
             }
         }

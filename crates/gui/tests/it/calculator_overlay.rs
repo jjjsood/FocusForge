@@ -15,6 +15,7 @@ use focusforge_core::step_plan::{PLAN_PARAMS, StepPlan, plan};
 use focusforge_gui::calculator::{Calculator, CalculatorView};
 use focusforge_gui::input_map::Modifiers;
 use focusforge_gui::live_stack::RangeField;
+use focusforge_gui::texts::{Text, TextKey, english};
 use focusforge_gui::{AppController, AppWindow, ChromeKey, Shell};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::ComponentHandle;
@@ -134,7 +135,7 @@ fn core_plan(entries: &[(&str, &str)]) -> StepPlan {
 fn calculated(view: &CalculatorView) -> Vec<(&str, &str)> {
     view.calculated
         .iter()
-        .map(|(c, v)| (c.as_str(), v.as_str()))
+        .map(|(c, v)| (&*english(c).leak(), v.as_str()))
         .collect()
 }
 
@@ -205,7 +206,7 @@ fn calculator_readout_matches_the_cli_plan() {
     let mut calculator = Calculator::new();
     assert_eq!(*calculator.plan(), core_plan(&[]));
     let view = calculator.view();
-    assert_eq!(view.optics_selected, "Lens (f-stop)");
+    assert_eq!(view.optics_selected, "lens");
     assert_eq!(
         calculated(&view),
         [
@@ -216,16 +217,29 @@ fn calculator_readout_matches_the_cli_plan() {
             ("Duration", "13 s"),
         ]
     );
+    let captions = [
+        TextKey::CalculatorDepthOfField,
+        TextKey::CalculatorStep,
+        TextKey::Frames,
+        TextKey::CalculatorDuration,
+    ];
+    assert_eq!(
+        view.calculated[1..]
+            .iter()
+            .map(|(caption, _)| caption.clone())
+            .collect::<Vec<_>>(),
+        captions.map(Text::new)
+    );
 
     // Objective, depth range 0.1 mm.
-    calculator.set_optics("Objective (NA)");
+    calculator.set_optics("objective");
     calculator.edit(4, "0.1");
     assert_eq!(
         *calculator.plan(),
         core_plan(&[("optics", "objective"), ("range_mm", "0.1")])
     );
     let view = calculator.view();
-    assert_eq!(view.optics_selected, "Objective (NA)");
+    assert_eq!(view.optics_selected, "objective");
     assert_eq!(
         calculated(&view),
         [
@@ -270,7 +284,7 @@ fn calculator_readout_matches_the_cli_plan() {
 
     // A range that needs far more frames than can be drawn: the Frames
     // read-out keeps the true count, the drawing is capped.
-    calculator.set_optics("Objective (NA)");
+    calculator.set_optics("objective");
     calculator.edit(2, "0.95");
     calculator.edit(3, "90");
     calculator.edit(4, "1000");
@@ -308,7 +322,7 @@ fn calculator_fields_follow_the_plan_params() {
             default[id],
             "{id} shows its default"
         );
-        assert!(field.error.is_empty());
+        assert!(field.error.is_none());
     }
     assert_eq!(
         view.entered
@@ -326,7 +340,7 @@ fn calculator_fields_follow_the_plan_params() {
     );
     assert_eq!(view.entered[1].1, "1\u{00D7}");
 
-    calculator.set_optics("Objective (NA)");
+    calculator.set_optics("objective");
     let view = calculator.view();
     assert!(view.objective);
     let objective = [
@@ -383,7 +397,7 @@ fn calculator_fields_follow_the_plan_params() {
     {
         let mut controller = rig.controller.lock().unwrap();
         controller.toggle_calculator();
-        controller.calculator_set_optics("Objective (NA)");
+        controller.calculator_set_optics("objective");
     }
     rig.pump();
     let fields: Vec<_> = {
@@ -405,7 +419,10 @@ fn calculator_fields_follow_the_plan_params() {
 fn calculator_violation_keeps_the_last_plan() {
     let mut calculator = Calculator::new();
     let defaults = calculator.view();
-    let line = |c: &Calculator, slot: usize| c.view().fields[slot].clone().unwrap().error;
+    let line = |c: &Calculator, slot: usize| {
+        let error = c.view().fields[slot].clone().unwrap().error;
+        error.as_ref().map(english).unwrap_or_default()
+    };
 
     calculator.edit(3, "95");
     assert_eq!(
@@ -491,7 +508,7 @@ fn calculator_has_no_apply_action() {
                 controller.toggle_calculator();
             }
         }
-        for optics in ["Objective (NA)", "Lens (f-stop)"] {
+        for optics in ["objective", "lens"] {
             rig.controller.lock().unwrap().calculator_set_optics(optics);
             rig.pump();
             let labels = labels(&rig.app);
@@ -524,9 +541,9 @@ fn calculator_apply_values() {
     // Start empty, through the window's button, for a lens and an objective
     // plan.
     for (optics, range, entries) in [
-        ("Lens (f-stop)", "5", vec![("range_mm", "5")]),
+        ("lens", "5", vec![("range_mm", "5")]),
         (
-            "Objective (NA)",
+            "objective",
             "0.1",
             vec![("optics", "objective"), ("range_mm", "0.1")],
         ),
@@ -596,6 +613,120 @@ fn calculator_apply_values() {
         ("abc".to_string(), "7".to_string(), "422.4".to_string())
     );
     assert!(controller.live_settings_view().unwrap().start.invalid);
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn choice_selection_reports_the_variant_id_in_the_calculator() {
+    use focusforge_gui::ParamTexts;
+    use slint::Model as _;
+
+    let rig = rig_with(AppController::new());
+    {
+        let mut controller = rig.controller.lock().unwrap();
+        controller.take_live_stack();
+        controller.toggle_calculator();
+    }
+    focusforge_gui::window_language::apply(Some("qps"));
+    let push = || {
+        rig.pump();
+        let controller = rig.controller.lock().unwrap();
+        focusforge_gui::bridge::push_calculator(&rig.app, &controller);
+    };
+    push();
+
+    let texts = rig.app.global::<ParamTexts>();
+    let worded = |schema: &str, id: &str, english: &str| {
+        let text = texts.invoke_label(schema.into(), id.into(), english.into());
+        assert_ne!(text, english);
+        text.to_string()
+    };
+    // A caption is the label without its unit.
+    let caption = |label: &str| {
+        label
+            .split_once(" (")
+            .map_or(label, |(head, _)| head)
+            .to_string()
+    };
+    let objective = texts
+        .invoke_choice(
+            "step-plan".into(),
+            "optics".into(),
+            "objective".into(),
+            "Objective (NA)".into(),
+        )
+        .to_string();
+    assert_ne!(objective, "Objective (NA)");
+    let na = worded("step-plan", "na", "Numerical aperture");
+    let shell = rig.app.global::<Shell>();
+    let calculated = shell.get_calculator_calculated().row_data(0).unwrap();
+    assert_eq!(calculated.caption, caption(&na).as_str());
+
+    rig.click(&rig.button(&objective));
+    let view = rig.controller.lock().unwrap().calculator_view();
+    assert_eq!(view.optics_selected, "objective");
+    push();
+    assert_eq!(rig.button(&objective).accessible_checked(), Some(true));
+
+    let entered = |row: usize| {
+        let cell = shell.get_calculator_entered().row_data(row).unwrap();
+        cell.caption.to_string()
+    };
+    let field = |slot: usize| {
+        let field = shell.get_calculator_fields().row_data(slot).unwrap();
+        field.label.to_string()
+    };
+    assert_eq!(
+        entered(0),
+        caption(&worded("step-plan", "optics", "Optics"))
+    );
+    assert_eq!(entered(1), caption(&na));
+    assert_eq!(field(2), na);
+    // The Live stack tab's own sixth field.
+    let settle = worded("capture/sequencer", "settle_s", "Wait before shot (s)");
+    assert_eq!(field(5), settle);
+    let last = shell.get_calculator_entered().row_count() - 1;
+    assert_eq!(entered(last), caption(&settle));
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn optics_value_follows_the_language() {
+    use focusforge_gui::ParamTexts;
+    use focusforge_gui::texts::{Text, TextKey, render};
+    use slint::Model as _;
+
+    let rig = rig_with(AppController::new());
+    {
+        let mut controller = rig.controller.lock().unwrap();
+        controller.take_live_stack();
+        controller.toggle_calculator();
+    }
+    let shell = rig.app.global::<Shell>();
+    let value = |optics: &str| {
+        rig.controller.lock().unwrap().calculator_set_optics(optics);
+        rig.pump();
+        shell
+            .get_calculator_entered()
+            .row_data(0)
+            .unwrap()
+            .value
+            .to_string()
+    };
+    assert_eq!(value("lens"), "f-stop");
+    assert_eq!(value("objective"), "NA");
+
+    focusforge_gui::window_language::apply(Some("qps"));
+    let aperture = rig.app.global::<ParamTexts>().invoke_label(
+        "step-plan".into(),
+        "aperture".into(),
+        "f-stop".into(),
+    );
+    assert_ne!(aperture, "f-stop");
+    assert_eq!(value("lens"), aperture.as_str());
+    let na = render(&rig.app, &Text::new(TextKey::OpticsObjectiveValue));
+    assert_ne!(na, "NA");
+    assert_eq!(value("objective"), na);
 }
 
 /// A window over two stacks, the second tab active.
@@ -812,7 +943,7 @@ fn calculator_rig(size: (u32, u32), objective: bool, entries: &[(usize, &str)]) 
         let mut controller = rig.controller.lock().unwrap();
         controller.toggle_calculator();
         if objective {
-            controller.calculator_set_optics("Objective (NA)");
+            controller.calculator_set_optics("objective");
         }
         for (slot, text) in entries {
             controller.calculator_edit(*slot, text);
@@ -857,9 +988,9 @@ fn drawn(rect: Rect, scale: f32) -> Rect {
 
 #[test]
 fn calculator_drawing_is_centred_at_two_window_sizes() {
-    // (window, scale): the drawing is height-bound at 1440 x 900 (683 / 543)
+    // (window, scale): the drawing is width-bound at 1440 x 900 (1094 / 892)
     // and clamped at the maximum at 1920 x 1200.
-    for (window, expected) in [((1440, 900), 1.2578), ((1920, 1200), 1.3)] {
+    for (window, expected) in [((1440, 900), 1094.0 / 892.0), ((1920, 1200), 1.3)] {
         for objective in [false, true] {
             // The Overlap error grows the card by 20 px and the centred box with it.
             for (entries, grow) in [(vec![], 0.0), (vec![(3, "95")], 20.0)] {
@@ -869,10 +1000,10 @@ fn calculator_drawing_is_centred_at_two_window_sizes() {
                 assert!((s - expected).abs() < 0.001, "{at}: scale {s}");
 
                 // The overlay is the window minus the dock and icon bar
-                // (308 px) and the strip, toolbar and bottom bar (120 px).
+                // (346 px) and the strip, toolbar and bottom bar (125 px).
                 let overlay = rect(&rig.app, "AppWindow::calculator-overlay");
-                assert_eq!(overlay.2, window.0 as f32 - 308.0, "{at}");
-                assert_eq!(overlay.3, window.1 as f32 - 120.0, "{at}");
+                assert_eq!(overlay.2, window.0 as f32 - 346.0, "{at}");
+                assert_eq!(overlay.3, window.1 as f32 - 125.0, "{at}");
 
                 let illustration = rect(&rig.app, "FFCalculatorOverlay::illustration");
                 let inset = rect(&rig.app, "FFCalculatorOverlay::inset");
@@ -1200,4 +1331,41 @@ fn closed_calculator_pushes_no_models() {
             "{at}: an edit notifies only the rows it changes"
         );
     }
+}
+
+/// The inset's own measure reports a caption that leaves its card: none for
+/// the plan's values in English and Spanish at either window size and every
+/// overlap, some for a value wider than the card.
+// tier: synthetic; layer: GUI view
+#[test]
+fn a_calculator_caption_too_long_for_its_card_is_reported() {
+    let overflow = |rig: &Rig| -> f32 {
+        ElementQuery::from_root(&rig.app)
+            .match_descendants()
+            .match_type_name("FFCalculatorInset")
+            .find_first()
+            .expect("the inset")
+            .testable_property_value("text-overflow")
+            .expect("the inset measures its captions")
+            .parse()
+            .unwrap()
+    };
+    for size in [(1200, 760), (1440, 900)] {
+        for language in ["en", "es"] {
+            for overlap in ["0", "25", "50", "90"] {
+                let rig = calculator_rig(size, false, &[(3, overlap)]);
+                focusforge_gui::window_language::apply(Some(language));
+                rig.pump();
+                let case = format!("{size:?} {language} overlap {overlap}");
+                assert_eq!(overflow(&rig), 0.0, "{case}: the plan's own values");
+
+                let shell = rig.app.global::<Shell>();
+                shell.set_calculator_depth_of_field(
+                    "1234567890123456789012345678901234567890 \u{b5}m".into(),
+                );
+                assert!(overflow(&rig) > 0.0, "{case}: a value wider than the card");
+            }
+        }
+    }
+    focusforge_gui::window_language::apply(Some("en"));
 }

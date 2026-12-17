@@ -11,7 +11,7 @@ The frame list on the right has a chapter of its own,
 
 ## The window at a glance
 
-![The FocusForge window with two tabs open. The active tab, mantis-512-fused, shows the source frame 02.tif on the left and the fused composite on the right; the dock on the right lists the checkpoint Details, a Results group and, below it, frames 00.tif to 02.tif with 02.tif selected.](../assets/manual/window/window-tour.png)
+![The FocusForge window with two tabs open: mantis-512-fused, active, and frames with an Unsaved chip. The Frame pane shows 02.tif and the Composite pane the fused result. In the dock the Stacking half of the switch is selected, the Images tab shows the header Frames 8 with the note 0 excluded, a Results group with Details marked Base and the eight frames 00.tif to 07.tif with 02.tif outlined, and the Checkpoints list at the bottom holds Details with the buttons Save checkpoint and Export image side by side beneath it.](../assets/manual/window/window-tour.png)
 
 *Two projects open as tabs; the active one has already been fused.*
 
@@ -19,19 +19,22 @@ Going round the window clockwise from the top left:
 
 | # | Where | What it is |
 |---|---|---|
-| 1 | Top left corner | **Projects** button (four small squares): opens the projects overview, where every open project is a card. |
+| 1 | Top of the narrow icon bar on the left | **Projects** (four small squares) opens the projects overview, where every open project is a card. Below it, **Step calculator** and **Analytics**. |
 | 2 | Top edge | The **tab strip**: one tab per open project, then a **+** tab for opening another. |
 | 3 | Top right corner | **Minimize**, **Maximize** and **Close** for the whole window. |
-| 4 | Below the tabs | The **toolbar**. In stacking it holds **Fuse stack** and, during a run, **Pause** and **Cancel**; in the editor it holds the function bar: the **Brush** and **Pipette** chips, undo, redo and **Save checkpoint**. |
+| 4 | Below the tabs | The **toolbar**. In stacking it holds **Fuse stack** and, during a run, **Pause** and **Cancel**; in the editor it holds the function bar: the **Brush** and **Pipette** chips, undo and redo. |
 | 5 | Middle left | The **Frame** pane. Its label shows the file name of the frame you selected, here `02.tif`. |
 | 6 | Middle right | The **Composite** pane: the fused result, once there is one. |
-| 7 | Right edge, top | The **STACKING** / **EDITOR** switch. |
-| 8 | Right edge | The **CHECKPOINTS** list with the **Export image** button. |
+| 7 | Right edge, top | The **Stacking** / **Editor** switch. |
+| 8 | Right edge | The **Checkpoints** list, with **Save checkpoint** and **Export image** side by side beneath it. |
 | 9 | Right edge, lower half | The **Images** and **Settings** tabs of the dock, with the frame list showing. |
-| 10 | Bottom edge | The **bottom bar**: what the window is doing, the progress of a run, the **Overlay** switch and the zoom controls. |
+| 10 | Bottom edge | The **bottom bar**: the progress of a run, the overlay controls and the zoom controls. |
 | 11 | Left edge, bottom | The **Notifications** bell and the **Settings** gear, which opens the settings window. |
 
-The sections below take these areas one at a time.
+The sections below take these areas one at a time. Rest the pointer on a
+button to see what it does, with its shortcut if it has one. To show the
+window in another language, see
+[Appearance](settings-window.md#appearance).
 
 ## Tabs: one project each
 
@@ -39,11 +42,11 @@ Every stack you open becomes a [project](../glossary.md#project) in its own [tab
 project's name and, on the right, an **x** that closes it. Next to the name
 you may see:
 
-- **UNSAVED** — the project holds something that is not written to a
+- **Unsaved** — the project holds something that is not written to a
   project file. See [Checkpoints and saving](history.md).
 - A small **play** mark while that tab's stack is being fused, and a
   **…** mark while it waits in line behind another tab's run. The
-  **UNSAVED** chip comes back once the run has finished.
+  **Unsaved** chip comes back once the run has finished.
 
 The last box in the strip, **+**, is a tab of its own, as the screenshot at the
 top of this chapter shows: click it to get the empty start page with
@@ -69,8 +72,8 @@ own [checkpoints](../glossary.md#checkpoint) and its own zoom. Switching tabs ne
 
 The screenshot above shows the same stack open twice: once as a saved,
 fused project (`mantis-512-fused`) and once freshly opened (`frames`, still
-**UNSAVED**). The tab title is the project's name; when two folders have the
-same name, the header of the frame list (for example "8 frames · 0
+**Unsaved**). The tab title is the project's name; when two folders have the
+same name, the header of the frame list (for example "Frames 8" with "0
 excluded") is a quick way to tell the tabs apart.
 
 > **Tip:** Fusing runs one tab at a time. If you press **Fuse stack** on a
@@ -84,13 +87,13 @@ quitting, see [Projects, notifications and quitting](batch-runs.md).
 
 The toolbar changes with what you are doing:
 
-- **In stacking**, it holds **Fuse stack**. While a run is going, the button
-  becomes **Pause** and **Cancel**, and **Resume** once paused; a failed run
-  offers **Retry**. [Opening and fusing in detail](open-and-fuse.md) walks
+- **In stacking**, it holds **Fuse stack**. While a run is going, you get
+  **Pause** and **Cancel**, and **Resume** once paused; a failed run offers
+  **Retry**. [Opening and fusing in detail](open-and-fuse.md) walks
   through a run.
 - **In the editor**, it holds the function bar: the **Brush** and **Pipette**
-  chips, which open the brush settings and the pipette, then undo and redo
-  and **Save checkpoint**. See [Retouching](retouch.md).
+  chips, which open the brush settings and the pipette, then undo and redo.
+  See [Retouching](retouch.md).
 
 ## The two panes
 
@@ -103,50 +106,41 @@ The canvas in the middle of the window shows two images side by side:
   [earlier result](images-panel.md#look-at-an-earlier-result) here instead.
 - **The Composite pane** (right) shows the [composite](../glossary.md#composite),
   the fused result. Before the first fuse it shows "Not fused yet" and
-  "Fuse stack builds the composite here." After a fuse it shows the checkpoint
-  selected in **CHECKPOINTS**.
+  "Press Fuse stack." After a fuse it shows the checkpoint
+  selected in **Checkpoints**.
 
-While a run is live, the **Composite** pane shows what it is doing instead of
-the "Not fused yet" card: "Preparing frames" while frames are developed and
-aligned, "Alignment reused" when the cached alignment serves, the aligned
-frame as alignment proceeds, a card named "Fusing" ("The result builds here
-tile by tile.") until the first tile is fused, and then the result growing
-tile by tile with its tile grid. The finished result then crossfades in.
-Pause keeps the view, **Cancel** returns the pane to "Not fused yet", and
-**Discard** removes the run's view along with its result. Each tab keeps its
-own view, and a Composite pane in its own window shows the same card.
+During a run, the **Composite** pane shows what is happening: "Preparing
+frames", then each aligned frame ("Aligned · " and the file name), then
+"Fusing", and then the result building up piece by piece. "Already aligned"
+means an earlier alignment is used again. **Cancel** and **Discard** take the
+run's picture away again.
 
-![The window during a fuse, with the Frame pane showing 00.tif and the Composite pane showing the card "Preparing frames"; the bottom bar reads Aligning, 1 of 8, with a progress bar.](../assets/manual/first-stack/fuse-running.png)
+![The window during a fuse: the Frame pane shows 00.tif and the Composite pane the aligned frame 02.tif in grey; the toolbar offers Pause and Cancel, the frame list is dimmed, and the bottom bar reads Aligning, 2 of 8, with a progress bar.](../assets/manual/first-stack/fuse-running.png)
 
-*A run in progress; the Composite pane shows the card "Preparing frames" until
-the first frame is aligned. The growing picture passes in a few seconds on a
-small stack and is not shown here.*
+*A run in progress.*
 
 The two panes always show the same part of the picture at the same zoom: pan
 or zoom in one, and the other follows. That makes it easy to compare a
 detail in one frame with the same detail in the result.
 
-While you zoom out or pan quickly, each pane first shows a coarse version of
-the whole image and sharpens it a moment later, so you never see empty edges.
-
 ## The dock
 
-![The dock on the right side of the window: the STACKING and EDITOR switch at the top, the CHECKPOINTS list with one checkpoint named Details and the Export image button, then the Images and Settings tabs above a Results group with one row, Details, marked BASE, and the frame list below it.](../assets/manual/window/window-dock.png)
+![The dock on the right side of the window: the Stacking and Editor switch at the top, the Images and Settings tabs, the header Frames 8 with the note 0 excluded, a Results group with one row, Details, marked Base, the frame list with 00.tif selected, and at the bottom the Checkpoints list with one checkpoint named Details and the buttons Save checkpoint and Export image side by side beneath it.](../assets/manual/window/window-dock.png)
 
 *The dock of a fused project, in stacking.*
 
 The [dock](../glossary.md#dock) runs down the right side of the window. From top to bottom:
 
-1. **STACKING / EDITOR.** The two halves switch between preparing and fusing
-   a stack (**STACKING**) and retouching its result (**EDITOR**). **EDITOR**
+1. **Stacking / Editor.** The two halves switch between preparing and fusing
+   a stack (**Stacking**) and retouching its result (**Editor**). **Editor**
    stays dimmed until the tab holds a fused result. After you keep a fuse the
-   window changes to the editor by itself; click **STACKING** to get the
+   window changes to the editor by itself; click **Stacking** to get the
    frame list and the settings back. See [Retouching](retouch.md).
-2. **CHECKPOINTS.** Every fused or retouched result you kept, newest first,
+2. **Checkpoints.** Every fused or retouched result you kept, newest first,
    named after the [fusion method](../glossary.md#fusion-method) and the time.
    Before the first fuse it reads "None yet — fuse a stack". Click a row to
-   show that result in the **Composite** pane. **Export image** saves the
-   checkpoint selected in **CHECKPOINTS** as a TIFF, PNG or JPEG file, or as a
+   show that result in the **Composite** pane. **Export image**, beside **Save checkpoint** beneath the list, saves the
+   checkpoint selected in **Checkpoints** as a TIFF, PNG or JPEG file, or as a
    DNG file for a project stacked from camera RAW files. See
    [Checkpoints and saving](history.md) and [Exporting an image](export.md).
 3. **Images** and **Settings.** Two tabs that share the lower part of the
@@ -157,6 +151,8 @@ The [dock](../glossary.md#dock) runs down the right side of the window. From top
    - **Settings** holds everything the next fuse on this tab will use. See
      [Stacking settings](stacking.md).
 
+   <!-- -->
+
    In the editor, these two tabs give way to a list of results and frames for choosing what the brush
    paints from (see [In the editor](images-panel.md#in-the-editor)).
 
@@ -166,18 +162,19 @@ project open (the **+** tab), the dock reads "No project open."
 
 ## The bottom bar
 
-![The bottom bar during a run: the stage Aligning with the frames done, a progress bar, then the dimmed Overlay switch and slider at 65%, and the zoom controls with the readout 90.2 % and Fit.](../assets/manual/window/window-bottom-bar.png)
+![The bottom bar during a run: the stage Aligning with 2 of 8 frames done, a progress bar, then the dimmed Depth menu, Overlay switch and slider at 65%, and the zoom controls with the readout 87.9% and Fit.](../assets/manual/window/window-bottom-bar.png)
 
 *The bottom bar while a stack is being aligned.*
 
 From left to right:
 
-- **Status.** "No project open" on the **+** tab, "No job running" when
-  nothing is happening, the current stage while a stack is fused (for example
-  "Aligning"), and "fused" with the time once a run you kept has finished.
+- **Status.** "No project open" on the **+** tab, the current stage while a
+  stack is fused (for example "Aligning"), "Queued" or "Paused", and "fused"
+  with the time once a run you kept has finished.
 - **Progress.** During a run: frames done (such as "3 of 8") and a progress
   bar. [Opening and fusing in detail](open-and-fuse.md#what-the-bottom-bar-shows-during-a-fuse) explains the stages.
-- **Overlay.** A switch and a strength slider for the Z-Map overlay; see
+- **Overlay.** A menu (**Depth** or **Focus Peaking**), a switch and a
+  strength slider; see
   [See where each pixel came from](#see-where-each-pixel-came-from).
 - **Zoom.** **Zoom out**, the zoom readout, **Zoom in**, and **Fit**; see the
   next section.
@@ -193,13 +190,8 @@ The zoom controls sit at the right end of the bottom bar.
 | **Zoom out** | One step back, about the middle of the view. |
 | Readout | The current zoom in percent; "—" when no project is open. 100 % means one image pixel per screen pixel. |
 
-Zoom moves along fixed steps. Below the fit zoom there is exactly one step,
-half of it, which shows the picture smaller with dark space around it.
-Above the fit zoom the steps are 100 %, 150 %, 200 %, 300 %, 400 % and
-500 % (those that are larger than the fit zoom). 500 % is the top: **Zoom in**
-does nothing more there, and **Zoom out** does nothing more at half the fit
-zoom. A very small image that already fits at more than 500 % cannot be
-zoomed in at all.
+**Zoom in** stops at 500 %, and **Zoom out** at half the size that fits the
+window.
 
 ![Both panes zoomed to 300 percent on the same detail: the frame 03.tif on the left, the composite on the right.](../assets/manual/window/window-zoomed.png)
 
@@ -228,34 +220,36 @@ Click **Fit** at any time to get the whole picture back.
 
 ## See where each pixel came from
 
-After a fuse, FocusForge knows which frame each pixel of the result was
-taken from. That record is the [Z-Map](../glossary.md#z-map). The
-**Overlay** switch in the bottom bar paints it over the **Composite** pane,
-one colour per frame. The colours are the same ones the
-[Images panel](images-panel.md#the-frame-list) shows next to each frame name.
+The overlay tints the **Composite** pane to show you something about the
+finished result. The menu in the bottom bar picks what:
 
-![The two panes with the overlay switched on: the frame pane on the left is untouched, the composite on the right is tinted with patches of colour, one colour per source frame.](../assets/manual/window/window-overlay.png)
+- **Depth** (the default) paints one colour per source frame, the same colours
+  as in the [Images panel](images-panel.md#the-frame-list). This record of
+  which frame each pixel came from is the [Z-Map](../glossary.md#z-map).
+- **Focus Peaking** tints the sharp areas of the result: the stronger the
+  tint, the sharper the spot. Blurred areas stay clear.
 
-*The overlay on at 65 %: each colour marks the frame that part of the result came from.*
+![The two panes with the overlay switched on in Depth: the frame pane on the left is untouched, the composite on the right is tinted with patches of colour, one colour per source frame.](../assets/manual/window/window-overlay.png)
 
-1. Make sure the tab holds a fused result. Before the first fuse, the
-   **Overlay** switch and its slider are dimmed and do nothing.
-2. Click the **Overlay** switch. Its knob moves to the right and the
-   composite is tinted.
-3. Drag the slider beside it to change how strongly the colours cover the
-   picture. It starts at 65 %; the percentage is shown next to it.
-4. Click the switch again to turn the overlay off. The slider greys out but
-   keeps its position for next time.
+*Depth at 65 %: each colour marks the frame that part of the result came from.*
 
-Use it to check a fuse. Along the subject, each colour should cover the
-part of it that was sharp in that frame. A colour you did not expect on a
-fine edge points at a frame worth a closer look. Speckled patches in a
-smooth, blurred background are normal: no frame is sharp there, so the
-choice between them hardly matters.
-The overlay only tints the view; it is never part of a saved project's image
-or an exported file. The **Frame** pane is never tinted.
+1. Make sure the tab holds a fused result. Until then the overlay controls are
+   dimmed.
+2. Pick **Depth** or **Focus Peaking** in the menu.
+3. Click the **Overlay** switch.
+4. Drag the slider to change how strongly the colours cover the picture.
 
-> **Tip:** In the editor the same colours tell you which frame your brush
+After a click on a pane, **O** switches the overlay on and off and
+**Shift + O** moves to the other mode. Focus Peaking can take a moment to
+appear the first time. The overlay only tints the view; it is never part of a
+saved project's image or an exported file.
+
+Use **Depth** to check a fuse. Along the subject, each colour should cover the
+part that was sharp in that frame; a colour you did not expect on a fine edge
+points at a frame worth a closer look. Speckled patches in a blurred
+background are normal. Use **Focus Peaking** to find spots that stayed soft.
+
+> **Tip:** In the editor the Depth colours tell you which frame your brush
 > paints from. See [Retouching](retouch.md).
 
 ## Put a pane in its own window
@@ -263,8 +257,8 @@ or an exported file. The **Frame** pane is never tinted.
 On a second monitor it can help to see the source frame and the result at
 full size each. Either pane can move into a window of its own.
 
-1. Click the small square icon with four corner marks at the top right of a
-   pane (**Undock pane**; resting the pointer on it shows that name).
+1. Click the small icon with four corner marks at the top right of a pane
+   (**Open in own window**).
 2. A second window opens with that pane. Its title bar reads
    "FocusForge — Frame" or "FocusForge — Composite".
 3. The other pane now fills the whole canvas of the main window.
@@ -273,7 +267,7 @@ full size each. Either pane can move into a window of its own.
 
 *The main window keeps the Composite pane; its undock icon is hidden while the other pane is out.*
 
-![The second window, titled FocusForge — Frame, showing the frame 00.tif with a Dock pane icon at its top right.](../assets/manual/window/window-undocked-second.png)
+![The second window, titled FocusForge — Frame, showing the frame 00.tif with an icon at its top right that brings the pane back.](../assets/manual/window/window-undocked-second.png)
 
 *The Frame pane in its own window. The icon at the top right brings it back.*
 
@@ -282,52 +276,20 @@ their shapes differ, the spare space stays black. Drag the second window by
 its title bar, and minimize or maximize it with the buttons at its top
 right.
 
-To bring the pane back, either click the icon at the top right of its pane
-(**Dock pane**, also named when the pointer rests on it) or close the second window with its **x**. The main window shows both panes again.
+To bring the pane back, click the icon at the top right of the pane (**Back
+to main window**) or close the second window with its **x**.
 
 > **Note:** Only one pane can be in its own window at a time. While one is
 > out, the other pane's undock icon is hidden rather than dimmed.
 
-On Linux, the second window uses X11 or XWayland when `DISPLAY` is set,
-otherwise native Wayland when `WAYLAND_DISPLAY` is set.
+## Keyboard shortcuts
 
-## Keyboard and mouse bindings
-
-The canvas responds to these inputs by default:
-
-| Input | In stacking | In the editor |
-|---|---|---|
-| Scroll wheel | Zoom at the pointer | Zoom at the pointer |
-| Ctrl + scroll wheel | Previous / next result or frame | Previous / next result or frame |
-| Shift + scroll wheel | Pan sideways | Brush size |
-| Middle-button drag, or Space + left drag | Pan | Pan |
-| Alt + left click | Select the frame under the pointer | Select the frame under the pointer |
-| Left drag | — | Paint |
-| Ctrl + Z / Ctrl + Shift + Z | — | Undo / redo |
-
-The settings window's **Input map** section lists the bindings in effect
-(see [Input map](settings-window.md#input-map)); you can change them in the
-settings file, as described in
-[Keyboard and mouse bindings](settings-window.md#keyboard-and-mouse-bindings).
-
-A few keys are fixed and work anywhere in the window:
-
-| Key | Does |
-|---|---|
-| Ctrl + N | New project (asks for a folder) |
-| Ctrl + O | Open a project file |
-| Ctrl + S | Save the project |
-| Ctrl + W | Close the project in the active tab |
-| Escape | Closes the dialog in front, otherwise the projects overview, the step calculator or Analytics, and closes the settings window |
-| Up / Down | Select the previous / next row (results and frames), when the frame list has the keyboard focus (click a row first) |
-
-While the settings window is open, the main window behind it does not react
-to clicks or zoom; close the settings window first.
-
-> **Note:** The window stays responsive while it loads frames, saves or
-> blends a brush stroke. While you pan, zoom or paint, a running fuse briefly
-> slows down so the view stays smooth, and picks up speed again a quarter of
-> a second after you stop.
+The mouse gestures are described under [Zoom and pan](#zoom-and-pan). The
+settings window's **Shortcuts** section lists every key and gesture in effect
+and lets you change the keys; see
+[Shortcuts](settings-window.md#shortcuts). Up and Down move through the frame
+list once you have clicked a row, and Escape closes the dialog or overlay in
+front.
 
 ## Plan a stack with the step calculator
 
@@ -335,7 +297,7 @@ The **Step calculator** button at the top of the icon bar, on the left edge
 of the window, opens the calculator over the canvas. It works with or
 without a project. The toolbar, the dock and the bottom bar stay visible.
 
-![The Step calculator overlay: an Optics switch, five boxes around a camera and a mantis, and the SUMMARY band below.](../assets/manual/window/step-calculator.png)
+![The Step calculator overlay: an Optics switch with Lens (f-stop) and Objective (NA), five boxes around a camera and a mantis, and the Summary band below.](../assets/manual/window/step-calculator.png)
 
 *The Step calculator with its default values.*
 
@@ -347,9 +309,9 @@ The **Optics** switch at the top left chooses what the lens is described by:
 the values of your setup:
 
 - **Time per frame (s)**
-- **Magnification (x)**, hidden while **Objective (NA)** is chosen
+- **Magnification (×)**, hidden while **Objective (NA)** is chosen
 - **f-stop**, or the numerical aperture with **Objective (NA)**
-- **Overlap (fraction of the depth of field)**
+- **Overlap (%)**, how much of the depth of field neighbouring shots share
 - **Depth range (mm)**
 
 The plan updates on every keystroke. A comma works as the decimal point. To
@@ -357,10 +319,19 @@ replace a value, clear the box first, then type the new one. A box holding
 a value that is out of range or is not a number shows a line of text under
 it. The calculated values keep the last valid plan until the box is fixed.
 
-The **SUMMARY** band repeats the plan in two rows. **ENTERED** lists your
-values. **CALCULATED** lists the numerical aperture (with the lens only),
+The **Summary** band repeats the plan in two rows. **Entered** lists your
+values. **Calculated** lists the numerical aperture (with the lens only),
 the depth of field, the step between frames, the number of frames and the
 total duration of the shoot.
+
+While the [Live stack](capture.md) tab is selected, the calculator has two
+more controls:
+
+- **Wait before shot (s)**, a sixth box. It is the tab's own setting of that
+  name, so a new value takes effect there at once.
+- **Apply values**, at the bottom right. It puts the step into the tab's
+  **Step (µm)**, sets **End (mm)** to **Start (mm)** plus your depth range
+  (an empty **Start (mm)** becomes 0) and closes the calculator.
 
 To close the calculator, click the **Step calculator** button again, click
 **Close** at the top right of the overlay, or press Escape. Only one
@@ -374,15 +345,15 @@ icon bar. It opens Analytics over the canvas for the frames of the selected
 tab. With no project open, Analytics says "No stack loaded" and asks you to
 load a stack to count its sharp areas; opening a stack starts the count.
 
-![The Analytics overlay: the SHARPNESS OVERLAP bar with seven segments between the numbers 1 to 8 and a legend 0 %, 5 %, 20 %+, then eight rows from 00.tif to 07.tif, each with a coloured chip, a bar and a count.](../assets/manual/window/analytics.png)
+![The Analytics overlay: the Sharpness overlap bar with seven segments between the numbers 1 to 8 and a legend 0 %, 5 %, 20 %+, then eight rows from 00.tif to 07.tif, each with a coloured chip, a bar and a count.](../assets/manual/window/analytics.png)
 
 *Analytics for the eight frames of the mantis stack, with 03.tif selected. This small sample has few sharp areas, so most segments are pale and read 0 %.*
 
-At the top, the **SHARPNESS OVERLAP** bar shows how much neighbouring frames
+At the top, the **Sharpness overlap** bar shows how much neighbouring frames
 agree on where the sharp areas are; see
 [Check the overlap between neighbouring frames](#check-the-overlap-between-neighbouring-frames).
-Below it, the heading **SHARP AREAS PER IMAGE** is followed by the line "Image areas
-that are sharpest in this image". Each frame has one row, in the order of
+Below it, the heading **Sharp areas per image** is followed by the line "Areas sharpest
+in each image". Each frame has one row, in the order of
 the frame list (excluded frames are listed too):
 
 - the frame's colour chip,
@@ -404,7 +375,7 @@ stack's frame list changes.
 
 ### Pick a frame in Analytics
 
-Click a frame's row, or its number under the **SHARPNESS OVERLAP** bar (the
+Click a frame's row, or its number under the **Sharpness overlap** bar (the
 tick above the number and the gap between two segments work too). The frame is
 selected as if you had clicked it in the frame list, so in the editor it also
 becomes the brush source. Analytics stays open; close it to look at the frame.
@@ -414,8 +385,8 @@ clicks until the count is complete.
 
 ### Check the overlap between neighbouring frames
 
-The **SHARPNESS OVERLAP** bar sits above the rows, with the caption "Share of
-sharp areas that neighbouring images have in common". It has one segment for
+The **Sharpness overlap** bar sits above the rows, with the caption "Sharp areas
+shared by neighbouring images". It has one segment for
 each pair of neighbouring frames in the list, so eight frames give seven
 segments, with the image numbers 1 to 8 under the bar. A segment's colour goes from red through amber to green, and a legend at the right of the caption reads **0 %**,
 **5 %** and **20 %+**. The whole-percent figure on a segment is the share of sharp areas that
@@ -472,58 +443,3 @@ you open:
 ```bash
 focusforge-gui --open <folder> --analytics
 ```
-
-## Where to find the rest
-
-Earlier versions of this page also described launching, fusing, saving and
-the settings window. Those topics now have chapters of their own:
-
-### Launch options
-
-Opening folders and projects, the empty start page, dropping files and the
-`focusforge-gui` start-up flags: [Opening and fusing in detail](open-and-fuse.md).
-
-### Fusing a stack
-
-**Fuse stack**, the run's stages, **Pause**, **Cancel**, **Retry** and the
-**Keep** or **Discard** question: [Opening and fusing in detail](open-and-fuse.md).
-
-### Settings
-
-The dock's **Settings** tab (PREPARE, ALIGN, FUSE, FINISH):
-[Stacking settings](stacking.md) and [Alignment](alignment.md).
-
-### Retouching a result
-
-The editor, the brush and the pipette: [Retouching](retouch.md).
-
-### Saving a project
-
-### Checkpoints
-
-The **CHECKPOINTS** list, **Save project** and the **UNSAVED** chip:
-[Checkpoints and saving](history.md).
-
-### Exporting an image
-
-**Export image** and its dialog: [Exporting an image](export.md).
-
-### Switching between projects
-
-The projects overview, closing a tab and quitting with unsaved work:
-[Projects, notifications and quitting](batch-runs.md).
-
-### Notifications
-
-The bell, the notification center, pop-up messages and desktop banners:
-[Projects, notifications and quitting](batch-runs.md).
-
-### The settings window
-
-Performance, Appearance, Storage, Input map, Diagnostics and About:
-[The settings window](settings-window.md#open-and-close-the-window).
-
-### The settings file
-
-The `settings.toml` file behind them, and how to use another one:
-[The settings file](settings-window.md#the-settings-file).

@@ -1,0 +1,11 @@
+[[group]]
+files = ["P5140001.jpg", "P5140002.jpg", "P5140003.jpg", "P5140004.jpg", "P5140005.jpg", "P5140006.jpg", "P5140007.jpg", "P5140008.jpg", "P5140009.jpg", "P5140010.jpg", "P5140011.jpg", "P5140012.jpg", "P5140013.jpg", "P5140014.jpg", "P5140015.jpg", "P5140016.jpg", "P5140017.jpg", "P5140018.jpg", "P5140019.jpg", "P5140020.jpg"]
+reason = "directory"
+confidence = "confident"
+kind = "burst"
+
+[[group]]
+files = ["P5140021.jpg", "P5140022.jpg", "P5140023.jpg", "P5140024.jpg", "P5140025.jpg", "P5140026.jpg", "P5140027.jpg", "P5140028.jpg", "P5140029.jpg", "P5140030.jpg"]
+reason = "camera-sequence"
+confidence = "confident"
+kind = "focus-bracket"

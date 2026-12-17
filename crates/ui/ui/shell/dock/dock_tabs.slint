@@ -1,43 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The dock's images/settings tab row. Content behind each tab lives
-// elsewhere, not here.
+// The dock's tab row: Images and Settings, or the one Sources tab in the
+// editor. Content behind each tab lives elsewhere, not here.
 
 import { FFAppear } from "../../components/ff_appear.slint";
-import { Theme } from "../../theme.slint";
+import { FFUnderlineTabs } from "../../components/ff_underline_tabs.slint";
+import { ShellGeometry } from "../../geometry.slint";
 
 export component FFDockTabs inherits FFAppear {
     callback tab-selected(string);
     in property <string> active: "images";
+    // One selected Sources tab whose click changes nothing.
+    in property <bool> sources-only: false;
+    // The tab row reports labels, so each is named once and compared by name.
+    private property <string> sources-tab: @tr("Dock, tab" => "Sources");
+    private property <string> images-tab: @tr("Dock, tab" => "Images");
+    private property <string> settings-tab: @tr("Dock, tab" => "Settings");
 
-    height: 28px;
+    height: row.height;
 
-    HorizontalLayout {
-        images-tab := Rectangle {
-            width: root.width / 2;
-            background: root.active == "images" ? Theme.surface-hover : transparent;
-            border-radius: Theme.radius-sm;
-            Text {
-                text: "Images";
-                horizontal-alignment: center;
-                color: Theme.text-primary;
-            }
-            TouchArea {
-                clicked => { root.tab-selected("images"); }
-            }
-        }
-        settings-tab := Rectangle {
-            width: root.width / 2;
-            background: root.active == "settings" ? Theme.surface-hover : transparent;
-            border-radius: Theme.radius-sm;
-            Text {
-                text: "Settings";
-                horizontal-alignment: center;
-                color: Theme.text-primary;
-            }
-            TouchArea {
-                clicked => { root.tab-selected("settings"); }
-            }
-        }
+    row := FFUnderlineTabs {
+        width: 100%;
+        inset: ShellGeometry.dock-title-inset;
+        tabs: root.sources-only ? [root.sources-tab] : [root.images-tab, root.settings-tab];
+        selected: root.sources-only ? root.sources-tab : root.active == "settings" ? root.settings-tab : root.images-tab;
+        tab-selected(label) => { root.tab-selected(label == root.settings-tab ? "settings" : label == root.images-tab ? "images" : "sources"); }
     }
 }

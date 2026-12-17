@@ -16,8 +16,12 @@ use std::time::Duration;
 
 use focusforge_core::update::{CheckFailure, UpdateCheck};
 use focusforge_gui::notifications::{Kind, Source};
+use focusforge_gui::settings::WriteError;
+use focusforge_gui::texts::{english, render};
 use focusforge_gui::update_settings::{self, UpdateSettings};
-use focusforge_gui::{AppController, ReleaseFetch, ShellEvent, StorageTone};
+use focusforge_gui::{
+    AppController, AppWindow, ReleaseFetch, ShellEvent, StorageTone, window_language,
+};
 
 const PAGE: &str = "https://github.com/jjjsood/FocusForge/releases/tag/v999.0.0";
 
@@ -167,7 +171,10 @@ fn newer_version_raises_one_notice() {
     assert_eq!(records.len(), 1, "exactly one record");
     let record = &records[0];
     assert_eq!((record.kind, record.source), (Kind::Info, Source::Startup));
-    assert!(record.title.contains("999.0.0"), "{}", record.title);
+    assert_eq!(
+        focusforge_gui::texts::english(&record.title),
+        "FocusForge 999.0.0 is available"
+    );
     assert_eq!(record.url.as_deref(), Some(PAGE));
     assert_eq!(
         controller.visible_toast().map(|n| n.id),
@@ -282,7 +289,7 @@ fn notice_link_opens_download_page() {
         .id;
     assert_ne!(update, crash);
 
-    controller.activate_toast(update);
+    assert!(!controller.run_toast_action(update), "no settings modal");
     assert_eq!(*opened.lock().unwrap(), [PAGE], "its url, once");
     assert!(!controller.notification_center_open());
     assert_ne!(
@@ -291,7 +298,7 @@ fn notice_link_opens_download_page() {
         "the update toast is closed"
     );
 
-    controller.activate_toast(crash);
+    controller.open_center_at(crash);
     assert_eq!(opened.lock().unwrap().len(), 1, "no second open");
     assert!(controller.notification_center_open());
     assert_eq!(controller.notification_selection(), (Some(crash), true));
@@ -305,7 +312,10 @@ fn preview_flag_publishes_the_notice_unless_switched_off() {
     let record = controller
         .visible_toast()
         .expect("the preview raises the notice");
-    assert!(record.title.contains("999.0.0"), "{}", record.title);
+    assert_eq!(
+        focusforge_gui::texts::english(&record.title),
+        "FocusForge 999.0.0 is available"
+    );
     assert_eq!(record.url.as_deref(), Some(PAGE));
     assert_eq!(controller.notifications().len(), 1);
 
@@ -415,7 +425,7 @@ fn update_switch_persists_and_keeps_other_tables() {
             controller.set_update_check_on_start(!shown);
             let view = controller.update_controls_view();
             assert_eq!(view.check_on_start, !shown, "stored {body:?}");
-            assert_eq!(view.save_error, "");
+            assert_eq!(english(&view.save_error), "");
             let saved = update_settings::load(dir.path());
             assert_eq!(saved.check_on_start, !shown, "stored {body:?}");
             assert_eq!(saved.skipped_version, before, "stored {body:?}");
@@ -426,6 +436,18 @@ fn update_switch_persists_and_keeps_other_tables() {
 }
 
 #[test]
+fn the_source_link_opens_the_repository_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (controller, _events, opened) = window(dir.path());
+    controller.open_source_page();
+    assert_eq!(
+        *opened.lock().unwrap(),
+        [env!("CARGO_PKG_REPOSITORY")],
+        "the repository url, once"
+    );
+}
+
+#[test]
 fn check_now_shows_newer_or_up_to_date() {
     let dir = tempfile::tempdir().unwrap();
     let (mut controller, events, opened) = window(dir.path());
@@ -433,10 +455,13 @@ fn check_now_shows_newer_or_up_to_date() {
     let outcome = click_check_now(&mut controller, &events);
     assert!(matches!(outcome, UpdateCheck::Newer { .. }), "{outcome:?}");
     let view = controller.update_controls_view();
-    assert_eq!(view.result_text, "FocusForge 999.0.0 is available.");
+    assert_eq!(
+        english(&view.result_text),
+        "FocusForge 999.0.0 is available."
+    );
     assert!(view.result_visible && view.skip_enabled && !view.skipped);
     assert_eq!(
-        (view.status.as_str(), view.status_tone),
+        (english(&view.status).as_str(), view.status_tone),
         ("", StorageTone::None)
     );
     controller.open_update_page();
@@ -453,10 +478,10 @@ fn check_now_shows_newer_or_up_to_date() {
         let outcome = click_check_now(&mut controller, &events);
         assert_eq!(outcome, UpdateCheck::UpToDate, "{tag}");
         let view = controller.update_controls_view();
-        assert_eq!(view.status, "FocusForge is up to date.", "{tag}");
+        assert_eq!(english(&view.status), "FocusForge is up to date.", "{tag}");
         assert_eq!(view.status_tone, StorageTone::Success, "{tag}");
         assert!(!view.result_visible && !view.skip_enabled, "{tag}");
-        assert_eq!(view.result_text, "");
+        assert_eq!(english(&view.result_text), "");
         assert_silent(&controller);
     }
     controller.open_update_page();
@@ -504,13 +529,12 @@ fn check_now_failure_shows_reason_only_here() {
         assert!(is_variant(&outcome), "{answer:?}: unexpected {outcome:?}");
         let view = controller.update_controls_view();
         assert!(view.result_visible, "{answer:?}");
+        let failure = english(&view.failure);
         assert!(
-            view.failure.starts_with("Couldn't check for updates: ")
-                && view.failure.contains(fragment),
-            "{answer:?}: {:?}",
-            view.failure
+            failure.starts_with("Couldn't check for updates: ") && failure.contains(fragment),
+            "{answer:?}: {failure:?}"
         );
-        assert_eq!(view.status, "", "{answer:?}");
+        assert_eq!(english(&view.status), "", "{answer:?}");
         assert!(!view.skip_enabled && view.check_enabled, "{answer:?}");
         assert_silent(&controller);
         assert_eq!(settings_file(dir.path()).as_deref(), Some(stored));
@@ -525,7 +549,7 @@ fn check_now_runs_one_request_in_background() {
         controller.check_for_updates_now().is_none(),
         "no source installed"
     );
-    assert_eq!(controller.update_controls_view().status, "");
+    assert_eq!(english(&controller.update_controls_view().status), "");
     assert!(controller.update_controls_view().check_enabled);
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -542,7 +566,7 @@ fn check_now_runs_one_request_in_background() {
     assert_ne!(source_thread, std::thread::current().id());
     assert!(!handle.is_finished() && events.lock().unwrap().is_empty());
     let view = controller.update_controls_view();
-    assert_eq!(view.status, "Checking for updates…");
+    assert_eq!(english(&view.status), "Checking for updates…");
     assert!(view.checking && !view.check_enabled);
     assert!(
         controller.check_for_updates_now().is_none(),
@@ -624,7 +648,7 @@ fn check_now_with_switch_off() {
     click_check_now(&mut controller, &events);
     let view = controller.update_controls_view();
     assert_eq!(
-        view.result_text,
+        english(&view.result_text),
         "FocusForge 999.0.0 is available (skipped)."
     );
     assert!(view.skipped && !view.skip_enabled);
@@ -645,7 +669,8 @@ fn update_controls_save_error_keeps_file() {
         assert!(!controller.update_settings().check_on_start, "{fragment}");
         let view = controller.update_controls_view();
         assert!(!view.check_on_start, "{fragment}");
-        assert!(view.save_error.contains(fragment), "{:?}", view.save_error);
+        let save_error = english(&view.save_error);
+        assert!(save_error.contains(fragment), "{save_error:?}");
 
         answer_with(&mut controller, Ok(release("v999.0.0", false)));
         click_check_now(&mut controller, &events);
@@ -655,12 +680,7 @@ fn update_controls_save_error_keeps_file() {
             Some("999.0.0"),
             "{fragment}"
         );
-        assert!(
-            controller
-                .update_controls_view()
-                .save_error
-                .contains(fragment)
-        );
+        assert!(english(&controller.update_controls_view().save_error).contains(fragment));
         assert_eq!(
             fs::read(dir.join("settings.toml")).ok(),
             before,
@@ -704,13 +724,13 @@ fn startup_notice_and_check_now_stay_apart() {
                 assert_eq!(controller.notifications()[0].source, Source::Startup);
                 assert_eq!(view.checking, startup_first, "the click is still in flight");
                 assert_eq!(
-                    view.failure.is_empty(),
+                    english(&view.failure).is_empty(),
                     startup_first,
                     "the start-up result leaves the click's failure in place"
                 );
             } else {
                 assert!(matches!(event, ShellEvent::UpdateCheckedNow(_)));
-                assert!(view.failure.contains("connection refused") && !view.checking);
+                assert!(english(&view.failure).contains("connection refused") && !view.checking);
                 assert_eq!(
                     controller.notifications().len(),
                     usize::from(startup_first),
@@ -749,27 +769,35 @@ fn about_preview_reaches_every_state() {
         }
         let view = controller.update_controls_view();
         match state {
-            "idle" => assert!(!view.checking && !view.result_visible && view.status.is_empty()),
+            "idle" => {
+                assert!(!view.checking && !view.result_visible && english(&view.status).is_empty())
+            }
             "checking" => {
                 assert!(view.checking && !view.check_enabled, "{view:?}");
-                assert_eq!(view.status, "Checking for updates…");
+                assert_eq!(english(&view.status), "Checking for updates…");
                 assert!(events.lock().unwrap().is_empty(), "the slow answer parks");
             }
-            "up-to-date" => assert_eq!(view.status, "FocusForge is up to date."),
+            "up-to-date" => assert_eq!(english(&view.status), "FocusForge is up to date."),
             "newer" => {
-                assert_eq!(view.result_text, "FocusForge 999.0.0 is available.");
+                assert_eq!(
+                    english(&view.result_text),
+                    "FocusForge 999.0.0 is available."
+                );
                 assert!(view.skip_enabled);
             }
             "skipped" => {
                 assert_eq!(
-                    view.result_text,
+                    english(&view.result_text),
                     "FocusForge 999.0.0 is available (skipped)."
                 );
                 assert!(view.skipped && !view.skip_enabled);
             }
-            "failed" => assert!(view.failure.contains("connection refused"), "{view:?}"),
+            "failed" => assert!(
+                english(&view.failure).contains("connection refused"),
+                "{view:?}"
+            ),
             "save-error" => assert!(
-                view.save_error.contains(&dir.path().display().to_string()),
+                english(&view.save_error).contains(&dir.path().display().to_string()),
                 "{:?}",
                 view.save_error
             ),
@@ -778,4 +806,55 @@ fn about_preview_reaches_every_state() {
         assert_silent(&controller);
         assert_eq!(settings_file(dir.path()), None, "{state}: nothing written");
     }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn every_settings_save_error_is_shown_as_its_log_line() {
+    let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let file = Path::new("/cfg/settings.toml").to_path_buf();
+    let errors = [
+        WriteError::CreateDir {
+            path: "/cfg".into(),
+            source: denied(),
+        },
+        WriteError::CouldNotRead {
+            path: file.clone(),
+            source: denied(),
+        },
+        WriteError::Parse {
+            path: file.clone(),
+            source: "updates = [oops"
+                .parse::<toml_edit::DocumentMut>()
+                .expect_err("not TOML"),
+        },
+        WriteError::Write {
+            path: file,
+            source: denied(),
+        },
+    ];
+    for error in errors {
+        assert_eq!(english(&error.text()), error.to_string(), "{error:?}");
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn an_update_failure_reason_is_shown_literally() {
+    let reason = "bad {} {0} \u{dc}";
+    let dir = tempfile::tempdir().unwrap();
+    let (mut controller, events, _) = window(dir.path());
+    answer_with(&mut controller, Err(reason.into()));
+    click_check_now(&mut controller, &events);
+    let failure = controller.update_controls_view().failure;
+
+    let line = format!("Couldn't check for updates: {reason}");
+    assert_eq!(english(&failure), line);
+    let app = AppWindow::new().unwrap();
+    window_language::apply(Some("qps"));
+    let pseudo = render(&app, &failure);
+    assert!(
+        pseudo.contains(reason) && pseudo != line,
+        "substituted twice or untranslated: {pseudo:?}"
+    );
 }

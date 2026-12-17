@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// The keyboard focus outline. It fills its parent; `ring` is the outline
+// itself, `focus-width` wide with its inner edge `focus-offset` outside the
+// parent on every side, so drawing it never changes the parent's size.
+
+import { Theme } from "../theme.slint";
+
+export component FFFocusOutline inherits Rectangle {
+    // The corner radius of the element the outline surrounds.
+    in property <length> radius: 0px;
+
+    ring := Rectangle {
+        x: -(Theme.focus-offset + Theme.focus-width);
+        y: -(Theme.focus-offset + Theme.focus-width);
+        width: parent.width + 2 * (Theme.focus-offset + Theme.focus-width);
+        height: parent.height + 2 * (Theme.focus-offset + Theme.focus-width);
+        border-width: Theme.focus-width;
+        border-color: Theme.focus-outline;
+        border-radius: root.radius + Theme.focus-offset + Theme.focus-width;
+    }
+}

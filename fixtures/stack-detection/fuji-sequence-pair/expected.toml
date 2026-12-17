@@ -1,0 +1,11 @@
+[[group]]
+files = ["P5140001.jpg", "P5140002.jpg", "P5140003.jpg", "P5140004.jpg", "P5140005.jpg", "P5140006.jpg", "P5140007.jpg", "P5140008.jpg"]
+reason = "directory"
+confidence = "confident"
+kind = "burst"
+
+[[group]]
+files = ["P5140009.jpg", "P5140010.jpg", "P5140011.jpg", "P5140012.jpg", "P5140013.jpg", "P5140014.jpg", "P5140015.jpg", "P5140016.jpg"]
+reason = "camera-sequence"
+confidence = "confident"
+kind = "burst"

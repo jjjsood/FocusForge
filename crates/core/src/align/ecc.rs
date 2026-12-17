@@ -558,6 +558,23 @@ impl EccTemplate {
     }
 }
 
+#[cfg(test)]
+impl<const K: usize> TemplateData<K> {
+    fn bits(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = self.values.iter().map(|v| u64::from(v.to_bits())).collect();
+        out.extend(self.g_centered.iter().flatten().map(|v| v.to_bits()));
+        out.extend(self.c.iter().flatten().map(|v| v.to_bits()));
+        out.push(u64::from(self.singular));
+        if let Some(stats) = &self.full_overlap {
+            out.extend(stats.ir_zero.iter().map(|v| v.to_bits()));
+            out.extend(stats.gt.iter().chain(&stats.v).map(|v| v.to_bits()));
+            out.extend([stats.num.to_bits(), stats.ir_ss.to_bits()]);
+        }
+        out.push(u64::from(self.full_overlap.is_some()));
+        out
+    }
+}
+
 /// The centre of `region` the similarity Jacobian is measured from and its
 /// increment is conjugated about.
 fn similarity_centre(region: Rect) -> (f64, f64) {
@@ -879,6 +896,7 @@ fn prepare_data<const K: usize>(
     let mut g_centered: Vec<[f64; K]> = Vec::with_capacity(region_pixel_count);
     allocated.add(values.capacity() * std::mem::size_of::<f32>());
     allocated.add(g_centered.capacity() * std::mem::size_of::<[f64; K]>());
+    let mut col_mean = [0.0f64; K];
     for dy in 0..region.height {
         for dx in 0..region.width {
             let x = region.x + dx;
@@ -888,27 +906,22 @@ fn prepare_data<const K: usize>(
                 template.data()
                     [(y - origin.1) as usize * template.width() as usize + (x - origin.0) as usize],
             );
-            g_centered.push(jacobian_row(gx, gy, x as f64, y as f64));
-        }
-    }
-
-    let mut col_mean = [0.0f64; K];
-    for row in &g_centered {
-        for k in 0..K {
-            col_mean[k] += row[k];
+            let row = jacobian_row(gx, gy, x as f64, y as f64);
+            for k in 0..K {
+                col_mean[k] += row[k];
+            }
+            g_centered.push(row);
         }
     }
     for m in &mut col_mean {
         *m /= region_pixel_count as f64;
     }
+
+    let mut c = [[0.0f64; K]; K];
     for row in &mut g_centered {
         for k in 0..K {
             row[k] -= col_mean[k];
         }
-    }
-
-    let mut c = [[0.0f64; K]; K];
-    for row in &g_centered {
         for i in 0..K {
             for j in 0..K {
                 c[i][j] += row[i] * row[j];
@@ -1817,6 +1830,109 @@ mod tests {
     fn compute_ir_stats_takes_the_reduction_s_valid_count() {
         assert_ir_stats_match_the_recount::<2>();
         assert_ir_stats_match_the_recount::<4>();
+    }
+
+    /// The template precompute as four passes over the Jacobian rows: build,
+    /// column sums, centring, `C`.
+    fn four_pass_prepare_data<const K: usize>(
+        template: &Plane,
+        origin: (u32, u32),
+        region: Rect,
+        jacobian_row: impl Fn(f32, f32, f64, f64) -> [f64; K],
+    ) -> TemplateData<K> {
+        let count = region.width as usize * region.height as usize;
+        let mut values: Vec<f32> = Vec::with_capacity(count);
+        let mut g_centered: Vec<[f64; K]> = Vec::with_capacity(count);
+        for dy in 0..region.height {
+            for dx in 0..region.width {
+                let (x, y) = (region.x + dx, region.y + dy);
+                let (gx, gy) = central_diff_gradient(template, origin, x, y);
+                values.push(
+                    template.data()[(y - origin.1) as usize * template.width() as usize
+                        + (x - origin.0) as usize],
+                );
+                g_centered.push(jacobian_row(gx, gy, x as f64, y as f64));
+            }
+        }
+        let mut col_mean = [0.0f64; K];
+        for row in &g_centered {
+            for k in 0..K {
+                col_mean[k] += row[k];
+            }
+        }
+        for m in &mut col_mean {
+            *m /= count as f64;
+        }
+        for row in &mut g_centered {
+            for k in 0..K {
+                row[k] -= col_mean[k];
+            }
+        }
+        let mut c = [[0.0f64; K]; K];
+        for row in &g_centered {
+            for i in 0..K {
+                for j in 0..K {
+                    c[i][j] += row[i] * row[j];
+                }
+            }
+        }
+        let singular = solve_linear(c, [0.0f64; K]).is_none();
+        let full_overlap = if singular {
+            None
+        } else {
+            let mut ir_zero = vec![0.0f64; count];
+            compute_ir_stats(&values, &g_centered, None, values.len(), c, &mut ir_zero).map(
+                |(gt, v, num, ir_ss)| FullOverlapStats {
+                    ir_zero,
+                    gt,
+                    v,
+                    num,
+                    ir_ss,
+                },
+            )
+        };
+        TemplateData {
+            values,
+            g_centered,
+            c,
+            singular,
+            full_overlap,
+        }
+    }
+
+    fn textured_plane(width: u32, height: u32) -> Plane {
+        let data = (0..width as usize * height as usize)
+            .map(|n| {
+                let (x, y) = ((n % width as usize) as f32, (n / width as usize) as f32);
+                20000.0
+                    + 9000.0 * (0.37 * x + 0.11 * y).sin()
+                    + 7000.0 * (0.23 * y - 0.05 * x * y.sqrt()).cos()
+                    + ((n * 2654435761) % 997) as f32
+            })
+            .collect();
+        Plane::from_f32_vec(data, width, height, 1).unwrap()
+    }
+
+    #[test]
+    fn two_pass_prepare_data_equals_the_four_pass_construction() {
+        let origin = (2u32, 3u32);
+        let region = Rect::new(5, 7, 37, 21);
+        let textured = textured_plane(60, 40);
+        let flat = constant_template(60, 40, 1234.0);
+        let (cx, cy) = similarity_centre(region);
+        for (label, plane) in [("textured", &textured), ("flat", &flat)] {
+            let translation = |gx: f32, gy: f32, _x: f64, _y: f64| [f64::from(gx), f64::from(gy)];
+            let similarity =
+                |gx: f32, gy: f32, x: f64, y: f64| similarity_jacobian_row(gx, gy, x, y, cx, cy);
+            let got = prepare_data::<2>(plane, origin, region, translation);
+            let want = four_pass_prepare_data::<2>(plane, origin, region, translation);
+            assert_eq!(got.bits(), want.bits(), "{label} K = 2");
+            assert_eq!(got.singular, label == "flat", "{label} K = 2 singular");
+            let got = prepare_data::<4>(plane, origin, region, similarity);
+            let want = four_pass_prepare_data::<4>(plane, origin, region, similarity);
+            assert_eq!(got.bits(), want.bits(), "{label} K = 4");
+            assert_eq!(got.singular, label == "flat", "{label} K = 4 singular");
+        }
     }
 
     #[test]

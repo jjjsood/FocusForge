@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The `Images` panel: a header (count, add, sort) and the scrolling frame
-// list.
+// The `Images` panel: a heading (label, count, note, add, sort) and the
+// scrolling frame list.
 
 import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
 import { FFImageRow } from "../../components/ff_image_row.slint";
 import { GapTag } from "../../components/ff_gap_cell.slint";
-import { FFStatusText } from "../../components/ff_status_text.slint";
 import { FFSectionHeading } from "../../components/ff_section_heading.slint";
 import { FFDragLandingMarker } from "../../components/ff_drag_landing_marker.slint";
 import { FFScrollbar } from "../../components/ff_scrollbar.slint";
@@ -23,8 +22,9 @@ export component FFImagesPanel inherits Rectangle {
     // `content-height` the list scrolls over.
     in property <[ImageRowView]> rows: [];
     in property <length> content-height: 0px;
-    in property <string> header-text: "";
-    // A short note at the header's trailing edge; a read-only list only.
+    in property <string> header-label: "";
+    in property <string> header-count: "";
+    // Muted text after the count, before the add and sort buttons.
     in property <string> header-note: "";
     // A read-only list's flags, by row index.
     in property <[[GapTag]]> row-flags: [];
@@ -41,6 +41,11 @@ export component FFImagesPanel inherits Rectangle {
     function list-resized(height: length) {
         root.viewport-height-changed(height);
         root.show-end();
+        // A grown list may sit past its end, or newly on it.
+        if root.follows-end {
+            list.content-y = max(list.content-y, min(0px, height - root.content-height));
+            root.at-end = -list.content-y >= root.content-height - height - 1px;
+        }
     }
     function list-scrolled(offset: length, height: length) {
         root.at-end = offset >= root.content-height - height - 1px;
@@ -84,8 +89,11 @@ export component FFImagesPanel inherits Rectangle {
     in property <int> drag-target-row: -1;
     property <length> row-height: root.presentation == "image-list"
         ? ShellGeometry.image-list-row-height
+        : root.presentation == "live" ? ShellGeometry.live-row-height
         : root.presentation == "large" ? ShellGeometry.large-preview-row-height
         : ShellGeometry.image-row-height;
+    // True once Up, Down or Tab focus reached the list; a pointer pick clears it.
+    property <bool> keyboard-ring: false;
 
     callback add-frames-requested();
     callback sort-menu-toggled();
@@ -113,39 +121,50 @@ export component FFImagesPanel inherits Rectangle {
     forward-focus: keyboard;
 
     VerticalLayout {
-        spacing: root.legend ? 0px : root.mutable ? Theme.space-2 : Theme.space-1;
+        spacing: 0px;
 
         header-row := HorizontalLayout {
             visible: !root.legend;
-            height: root.legend ? 0px : ShellGeometry.image-header-height;
-            alignment: space-between;
-            padding-left: root.header-note != "" ? Theme.space-1 : 0px;
-            padding-right: root.header-note != "" ? Theme.space-1 : 0px;
+            height: root.legend ? 0px : ShellGeometry.group-heading-height;
+            padding-right: Theme.space-1;
 
-            FFStatusText {
-                text: root.header-text;
-                tone: root.mutable ? "secondary" : "none";
+            FFSectionHeading {
+                horizontal-stretch: 1;
+                group: true;
+                collapsible: false;
+                label: root.header-label;
+                count: root.header-count;
+                note: root.header-note;
+                inset: ShellGeometry.dock-title-inset - ShellGeometry.dock-band-inset;
+                inset-end: Theme.space-2;
             }
 
-            if !root.mutable && root.header-note != "": header-note-text := FFStatusText {
-                text: root.header-note;
-            }
+            if root.mutable && !root.job-disabled: VerticalLayout {
+                alignment: center;
 
-            if root.mutable && !root.job-disabled: HorizontalLayout {
-                spacing: Theme.space-1;
-                add-button := FFIconButton {
-                    name: "Add images";
-                    icon: @image-url("../../../../../assets/icons/folder-plus.svg");
-                    glyph-size: Theme.icon-sm;
-                    pad: Theme.space-1;
-                    triggered => { root.add-frames-requested(); }
-                }
-                sort-button := FFIconButton {
-                    name: "Sort";
-                    icon: @image-url("../../../../../assets/icons/arrow-up-down.svg");
-                    glyph-size: Theme.icon-sm;
-                    pad: Theme.space-1;
-                    triggered => { root.sort-menu-toggled(); }
+                HorizontalLayout {
+                    spacing: Theme.space-1;
+                    add-button := FFIconButton {
+                        name: @tr("Images panel, button name" => "Add images");
+                        tooltip: self.name;
+                        icon: @image-url("../../../../../assets/icons/folder-plus.svg");
+                        glyph-size: Theme.icon-md;
+                        pad: Theme.space-1;
+                        quiet: true;
+                        triggered => { root.add-frames-requested(); }
+                    }
+                    sort-button := FFIconButton {
+                        name: @tr("Images panel, button name" => "Sort");
+                        // Not over the open list.
+                        tooltip: root.sort-menu-open
+                            ? ""
+                            : @tr("Images panel, button tooltip" => "Change the image order");
+                        icon: @image-url("../../../../../assets/icons/arrow-up-down.svg");
+                        glyph-size: Theme.icon-md;
+                        pad: Theme.space-1;
+                        quiet: true;
+                        triggered => { root.sort-menu-toggled(); }
+                    }
                 }
             }
         }
@@ -169,9 +188,10 @@ export component FFImagesPanel inherits Rectangle {
                     label: row.name;
                     count: row.time-text;
                     collapsed: row.collapsed;
-                    inset: Theme.space-1;
+                    inset: ShellGeometry.dock-title-inset - ShellGeometry.dock-band-inset;
                     inset-end: Theme.space-2;
                     toggled => {
+                        root.keyboard-ring = false;
                         keyboard.focus();
                         root.frame-selected(row.index);
                     }
@@ -187,7 +207,7 @@ export component FFImagesPanel inherits Rectangle {
                     full-name: row.full-name;
                     time-text: row.time-text;
                     warning: row.warning;
-                    capture-stamp: row.capture-stamp;
+                    position-text: row.position-text;
                     presentation: root.presentation;
                     tooltip-max-width: root.tooltip-max-width;
                     preview: row.preview;
@@ -196,13 +216,14 @@ export component FFImagesPanel inherits Rectangle {
                     unresolved: row.unresolved;
                     selected: row.selected;
                     hovered: row.hovered;
-                    focused: row.focused || (keyboard.has-focus && row.selected);
+                    focused: row.focused || (root.keyboard-ring && keyboard.has-focus && row.selected);
                     job-disabled: row.job-disabled || root.job-disabled;
                     mutable: root.mutable;
                     legend: root.legend;
                     flags: root.row-flags[row.index];
                     dragging: root.mutable && !root.job-disabled && row.index == root.dragging-row;
                     clicked => {
+                        root.keyboard-ring = false;
                         keyboard.focus();
                         root.frame-selected(row.index);
                     }
@@ -221,9 +242,10 @@ export component FFImagesPanel inherits Rectangle {
         x: 0px;
         y: list.y;
         width: ShellGeometry.image-row-band-width;
-        title: "No images";
+        title: @tr("Images panel, empty title" => "No images");
         body: "";
-        action-label: root.mutable && !root.job-disabled ? "Add images" : "";
+        action-label: root.mutable && !root.job-disabled ? @tr("Images panel, empty-state button" => "Add images") : "";
+        action-tooltip: @tr("Images panel, add tooltip" => "Pick more image files for this stack");
         action-requested => { root.add-frames-requested(); }
     }
 
@@ -263,7 +285,7 @@ export component FFImagesPanel inherits Rectangle {
             chip: row.chip;
             name: row.name;
             time-text: row.time-text;
-            capture-stamp: row.capture-stamp;
+            position-text: row.position-text;
             presentation: root.presentation;
             tooltip-max-width: root.tooltip-max-width;
             preview: row.preview;
@@ -299,11 +321,16 @@ export component FFImagesPanel inherits Rectangle {
         width: 0px;
         height: list.height;
         focus-on-click: false;
+        focus-changed-event(reason) => {
+            if reason == FocusReason.tab-navigation { root.keyboard-ring = true; }
+        }
         key-pressed(event) => {
             if event.text == Key.UpArrow {
+                root.keyboard-ring = true;
                 root.frame-keyboard-moved(-1);
                 return accept;
             } else if event.text == Key.DownArrow {
+                root.keyboard-ring = true;
                 root.frame-keyboard-moved(1);
                 return accept;
             }
@@ -322,7 +349,7 @@ export component FFImagesPanel inherits Rectangle {
         shown: root.sort-menu-open;
 
         FFMenuList {
-            choices: ["Name", "Capture time"];
+            choices: [@tr("Images sort menu, choice" => "Name"), @tr("Images sort menu, choice" => "Capture time")];
             choice-ids: ["name", "capture-time"];
             show-choice-ids: false;
             selected: root.sort;

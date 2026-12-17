@@ -17,27 +17,32 @@
 //! ```text
 //! detail_f = build(frame_f.samples, w, h, spp, 1).levels()[0]
 //! score_f  = score_plane(detail_f, radius)          (crate::fuse::laplacian::score_plane)
-//! w_f(p)   = score_f(p) ^ weight-exponent            (f64 powf, see below)
+//! w_f(p)   = (score_f(p) * k) ^ weight-exponent     (f32 powf, k = weight_scale, see below)
 //! out(p)   = sum_f w_f(p) * frame_f(p)  /  sum_f w_f(p)     (den(p) > 0)
 //!          = mean_f frame_f(p)                              (den(p) == 0, see below)
 //! ```
 //!
-//! # Precision, and why it is `f64` here
+//! # Precision
 //!
-//! The score is a windowed sum of Laplacian magnitudes, so on high-contrast
-//! input it reaches the tens of thousands; raised to the declared maximum
-//! `weight-exponent` of 8.0, an `f32` weight overflows to infinity once the
-//! score passes roughly 63,000 (`f32::MAX` is ~3.4e38). Infinity then
-//! reaches the normalisation as `inf / inf`, which is `NaN`, and `NaN`
-//! rounds to 0 -- a silently black pixel at the sharpest place in the
-//! image, exactly where the algorithm should be most confident.
+//! The score is a windowed sum of Laplacian magnitudes, so it reaches
+//! `window_score_ceiling` = 65535 * spp * (2r + 1)^2, about 2.1e8 at radius 16
+//! and three channels. A plain `f32` `score^8` overflows to infinity once the
+//! score passes roughly 63,000 (`f32::MAX` is ~3.4e38); infinity reaches the
+//! normalisation as `inf / inf`, which is `NaN`, and `NaN` rounds to 0 -- a
+//! silently black pixel at the sharpest place in the image.
 //!
-//! A twin reproduces this by widening and narrowing in the same two places:
+//! The weight is therefore `(score * k)^weight-exponent` in `f32`, with `k`
+//! = [`weight_scale`], a power of two from the configuration alone (`radius`,
+//! samples per pixel, `weight-exponent`) chosen so the ceiling's weight is at
+//! most `f32::MAX / 2`. A power of two multiplies exactly, so `k` adds no ties
+//! between scores. A twin reproduces the rule with these steps:
 //!
-//! - **Widen at the weight.** `score` is read as `f64` and `powf` is taken
-//!   in `f64`. Both accumulators -- the weighted numerator and the plain
-//!   sample sum kept for the degenerate case -- and the denominator are
-//!   `f64`, as is the running best used for the tie-break.
+//! - **Weight in `f32`.** [`blend_weight`] multiplies the `f32` score by `k`
+//!   and takes `powf` in `f32`; a score of exactly zero is a zero weight.
+//! - **Widen to accumulate.** The weight is widened to `f64`, as are the
+//!   numerator, the plain sample sum, the denominator and the running best. A
+//!   weight that is not finite (a native `f32` sample can push a score past the
+//!   ceiling) is recomputed in `f64`.
 //! - **Narrow once, at the finished ratio.** `num / den` (or the plain mean)
 //!   is cast to `f32` per sample. Nothing else narrows.
 //!
@@ -45,6 +50,12 @@
 //! other accumulation in this crate: floating-point addition is not
 //! associative, and the order is part of the specification rather than an
 //! implementation detail.
+//!
+//! On the 512 px mantis stack the composite differs from an all-`f64` weight
+//! by at most one 16-bit step at exponent 4.0 and 8.0, and the Z-Map equals the
+//! raw-score argmax. On the 61-frame 44.8 MP reference stack 144 to 157 of
+//! 122.7 million 16-bit export samples differ by one step (PSNR about 155.4
+//! dB). At radius 16 and exponent 8.0 a weight underflows below a score of 0.02.
 //!
 //! ## The optimisation that must not be taken
 //!
@@ -54,8 +65,8 @@
 //! on which tile it was computed in -- destroying the property this
 //! algorithm has and `laplacian` does not: its composite is bit-identical
 //! between a tiled and an untiled run, asserted with no tolerance in
-//! `tests/fuse_algorithms.rs`. Widening the accumulator is per-pixel and
-//! tile-independent; normalising by a tile statistic is not. The final `f32` blend
+//! `tests/fuse_algorithms.rs`. `k` depends on the configuration only;
+//! normalising by a tile statistic would not. The final `f32` blend
 //! becomes the output sample with `Sample::narrow` (`floor(clamp(v, 0, 65535) +
 //! 0.5)` for `u16`, unchanged for `f32`) -- one rounding rule in the project,
 //! never an open-coded cast.
@@ -115,6 +126,7 @@ use crate::fuse::error::{algorithm_error, missing_key};
 use crate::fuse::laplacian::{ScoreScratch, score_plane_into, window_score_ceiling};
 use crate::fuse::pyramid::{Pyramid, build_reusing};
 use crate::fuse::sharpness::{DETAIL_REACH, eligible as sharpness_eligible};
+use crate::gpu::FuseMethod;
 use crate::params::{ParamDesc, ParamKind, ParamValue, ParamValues};
 use crate::tile::plan::TileSupport;
 use crate::tile::{Sample, SampleFormat, Tile};
@@ -149,6 +161,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -168,6 +181,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
     ]
@@ -242,6 +256,18 @@ impl StackAlgorithm for WeightedAverage {
         }
     }
 
+    /// `radius` and `weight-exponent` as `fuse` reads them, a missing key
+    /// falling back to the descriptor's default.
+    fn device_method(&self, cfg: &ParamValues) -> Option<FuseMethod> {
+        Some(FuseMethod::WeightedAverage {
+            radius: Self::radius(cfg),
+            exponent: cfg
+                .get("weight-exponent")
+                .and_then(ParamValue::as_f64)
+                .unwrap_or(WEIGHT_EXPONENT_DEFAULT) as f32,
+        })
+    }
+
     /// The score sums `|L|` (at most 65535) over a `(2r + 1)`-square window of
     /// every channel.
     fn heat_scale(&self, cfg: &ParamValues, samples_per_pixel: u32) -> Option<f64> {
@@ -252,13 +278,42 @@ impl StackAlgorithm for WeightedAverage {
     }
 }
 
-/// `score^exponent`. A score of exactly zero is a zero weight for every
-/// exponent of at least one, so `powf` is skipped there.
-fn blend_weight(score: f32, exponent: f64) -> f64 {
+/// The power-of-two factor `2^m` the score is multiplied by before it is
+/// raised to `exponent`, from the configuration alone. It keeps the weight of
+/// the largest 16-bit window score (`window_score_ceiling`) at most
+/// `f32::MAX / 2`; a native `f32` sample can score past that, and `fuse_as`
+/// recomputes such a weight in `f64`. A power of two scales exactly, so it
+/// adds no ties.
+pub fn weight_scale(samples_per_pixel: u32, radius: u32, exponent: f32) -> f32 {
+    let ceiling = window_score_ceiling(samples_per_pixel, &[radius]);
+    let m = (f64::from(f32::MAX).log2() / f64::from(exponent) - ceiling.log2()).floor() - 1.0;
+    2.0f32.powi(m as i32)
+}
+
+/// The largest score a 16-bit stack can produce at `radius` and
+/// `samples_per_pixel`, the bound [`weight_scale`] is sized for. A device
+/// that cannot widen a weight to `f64` treats a score above it as a tile to
+/// finish on the host.
+pub fn weight_score_ceiling(samples_per_pixel: u32, radius: u32) -> f32 {
+    window_score_ceiling(samples_per_pixel, &[radius]) as f32
+}
+
+/// Which pixels of a `width x height` frame tile keep the frame eligible at
+/// `radius`: its coverage mask eroded by the full reach of its weight,
+/// `DETAIL_REACH + radius`.
+pub fn eligible_mask(covered: &[bool], width: u32, height: u32, radius: u32) -> Vec<bool> {
+    sharpness_eligible(covered, width, height, DETAIL_REACH + radius)
+}
+
+/// `(score * scale)^exponent` in `f32`, `scale` from [`weight_scale`]. A score
+/// of exactly zero is a zero weight for every exponent of at least one, so
+/// `powf` is skipped there. `powf` is faithfully rounded, so two adjacent
+/// scores can share a weight.
+pub fn blend_weight(score: f32, exponent: f32, scale: f32) -> f32 {
     if score == 0.0 {
         0.0
     } else {
-        f64::from(score).powf(exponent)
+        (score * scale).powf(exponent)
     }
 }
 
@@ -286,6 +341,7 @@ impl WeightedAverage {
         let spp = ctx.samples_per_pixel()?;
         let spp_usize = spp as usize;
         let pixel_count = width as usize * height as usize;
+        let scale = weight_scale(spp, radius, weight_exponent);
 
         // Streaming: only the per-pixel accumulators below survive across
         // frames. Each frame's detail plane and score plane are built into
@@ -313,15 +369,19 @@ impl WeightedAverage {
                 &mut score_scratch,
                 &mut scores,
             );
-            let eligible = covered
-                .map(|covered| sharpness_eligible(covered, width, height, DETAIL_REACH + radius));
+            let eligible = covered.map(|covered| eligible_mask(covered, width, height, radius));
 
             for p in 0..pixel_count {
                 if eligible.as_ref().is_some_and(|e| !e[p]) {
                     continue;
                 }
                 eligible_frames[p] += 1;
-                let w = blend_weight(scores[p], f64::from(weight_exponent));
+                let mut w = f64::from(blend_weight(scores[p], weight_exponent, scale));
+                if !w.is_finite() {
+                    // A native `f32` stack can score past the ceiling the
+                    // scale is sized for; `f64` holds that weight.
+                    w = (f64::from(scores[p]) * f64::from(scale)).powf(f64::from(weight_exponent));
+                }
                 let base = p * spp_usize;
                 for c in 0..spp_usize {
                     let sample = f64::from(samples[base + c].widen());
@@ -382,6 +442,7 @@ impl WeightedAverage {
             sharpness: Some(Sharpness::Weight {
                 weights: best,
                 exponent: f64::from(weight_exponent),
+                scale: f64::from(scale),
             }),
         })
     }
@@ -416,19 +477,48 @@ mod tests {
 
     #[test]
     fn zero_score_weight_skips_pow() {
-        for exponent in [1.0f64, 4.0, 8.0] {
-            assert_eq!(blend_weight(0.0, exponent).to_bits(), 0.0f64.to_bits());
+        for exponent in [1.0f32, 4.0, 8.0] {
+            for scale in [0.5f32, 1.0, 8.0] {
+                assert_eq!(
+                    blend_weight(0.0, exponent, scale).to_bits(),
+                    0.0f32.to_bits()
+                );
+            }
         }
         let mut score = 1.0e-6f32;
         while score < 1.0e9 {
-            for exponent in [1.0f64, 1.5, 4.0, 8.0] {
-                assert_eq!(
-                    blend_weight(score, exponent).to_bits(),
-                    f64::from(score).powf(exponent).to_bits(),
-                    "score {score} exponent {exponent}"
-                );
+            for exponent in [1.0f32, 1.5, 4.0, 8.0] {
+                for scale in [2.0f32.powi(-13), 1.0, 2.0f32.powi(3), 2.0f32.powi(40)] {
+                    assert_eq!(
+                        blend_weight(score, exponent, scale).to_bits(),
+                        (score * scale).powf(exponent).to_bits(),
+                        "score {score} exponent {exponent} scale {scale}"
+                    );
+                }
             }
             score *= 1.37;
+        }
+    }
+
+    #[test]
+    fn weight_stays_finite_at_the_score_ceiling_over_the_declared_range() {
+        for spp in [1u32, 3] {
+            for radius in 0..=declared_int_max(&PARAMS, "radius") as u32 {
+                let ceiling = window_score_ceiling(spp, &[radius]) as f32;
+                for step in 0..=70 {
+                    let exponent = 1.0 + step as f32 * 0.1;
+                    let scale = weight_scale(spp, radius, exponent);
+                    assert!(
+                        scale.is_normal() && scale.to_bits() & 0x007f_ffff == 0,
+                        "scale {scale} is not a power of two at spp {spp} radius {radius} exponent {exponent}"
+                    );
+                    let weight = blend_weight(ceiling, exponent, scale);
+                    assert!(
+                        weight.is_finite() && weight <= f32::MAX / 2.0,
+                        "weight {weight} at spp {spp} radius {radius} exponent {exponent}"
+                    );
+                }
+            }
         }
     }
 
@@ -573,6 +663,72 @@ mod tests {
             ParamValue::Float(weight_exponent),
         );
         cfg
+    }
+
+    #[test]
+    fn device_method_carries_the_resolved_values() {
+        use crate::fuse::laplacian::Laplacian;
+        use crate::gpu::FuseMethod;
+
+        assert_eq!(
+            WeightedAverage.device_method(&cfg(5, 2.5)),
+            Some(FuseMethod::WeightedAverage {
+                radius: 5,
+                exponent: 2.5
+            })
+        );
+        assert_eq!(
+            WeightedAverage.device_method(&ParamValues::new()),
+            Some(FuseMethod::WeightedAverage {
+                radius: RADIUS_DEFAULT as u32,
+                exponent: WEIGHT_EXPONENT_DEFAULT as f32
+            }),
+            "a missing key reads the descriptor default"
+        );
+        let mut levels = ParamValues::new();
+        levels.insert("levels".to_string(), ParamValue::Int(3));
+        assert_eq!(
+            Laplacian.device_method(&levels),
+            Some(FuseMethod::Laplacian {
+                levels: 3,
+                range_projection: None
+            })
+        );
+    }
+
+    #[test]
+    fn eligible_mask_is_the_erosion_the_blend_applies() {
+        let (w, h) = (37u32, 21u32);
+        let mut covered = vec![true; (w * h) as usize];
+        for x in 0..w {
+            covered[(18 * w + x) as usize] = false;
+        }
+        covered[(3 * w + 30) as usize] = false;
+        for radius in [0u32, 5, 16] {
+            let mask = eligible_mask(&covered, w, h, radius);
+            assert_eq!(
+                mask,
+                sharpness_eligible(&covered, w, h, DETAIL_REACH + radius)
+            );
+            // The uncovered row at y = 18 clears everything within the reach.
+            let reach = (DETAIL_REACH + radius) as i64;
+            for y in 0..h as i64 {
+                assert_eq!(
+                    mask[(y as u32 * w + 10) as usize],
+                    (y - 18).abs() > reach,
+                    "radius {radius} row {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn score_ceiling_is_the_largest_16_bit_window_score() {
+        for (spp, radius) in [(1u32, 0u32), (3, 5), (3, 16)] {
+            let side = f64::from(2 * radius + 1);
+            let exact = 65535.0 * f64::from(spp) * side * side;
+            assert_eq!(weight_score_ceiling(spp, radius), exact as f32);
+        }
     }
 
     #[test]
@@ -767,9 +923,9 @@ mod tests {
     /// A radius-16 window over a full 0..65535 checkerboard gives a score
     /// of several million. At `weight-exponent = 8.0` -- the declared maximum --
     /// `1e6^8` is about `1e48`, which is infinity in `f32` (max ~3.4e38).
-    /// Before the weight was widened to `f64` this produced `inf / inf` in
-    /// the normalisation, i.e. `NaN`, which rounds to 0: a black pixel at
-    /// the sharpest point in the image, with no error raised anywhere.
+    /// An unscaled `f32` weight would produce `inf / inf` in the
+    /// normalisation, i.e. `NaN`, which rounds to 0: a black pixel at the
+    /// sharpest point in the image, with no error raised anywhere.
     ///
     /// The declared range is part of the contract, so the whole of it has
     /// to work. This is the criterion that was missing when the range was
@@ -801,6 +957,37 @@ mod tests {
             out_is_bright, sharp_is_bright,
             "every pixel bright in the dominating frame must stay bright in the blend"
         );
+    }
+
+    /// A native `f32` stack is not clipped to 65535, so a window score can
+    /// pass `window_score_ceiling`; the weight must not turn into `NaN` there.
+    #[test]
+    fn f32_samples_past_the_16_bit_range_blend_without_overflow() {
+        use crate::test_algorithms::MemStack;
+
+        let (w, h) = (32u32, 32u32);
+        let frame = |low: f32, high: f32| -> Vec<f32> {
+            (0..w * h)
+                .map(|i| if (i % w + i / w) % 2 == 0 { low } else { high })
+                .collect()
+        };
+        let stack = MemStack::new(
+            w,
+            h,
+            1,
+            vec![frame(-1_000_000.0, 1_000_000.0), frame(40_000.0, 50_000.0)],
+        );
+        let ctx = TileCtx::on_demand(Rect::new(0, 0, w, h), 2, 1, &stack);
+        let out = WeightedAverage
+            .fuse_f32(&ctx, &cfg(16, 8.0))
+            .expect("the declared maximum exponent must fuse");
+        assert!(
+            out.tile.samples.iter().all(|s| s.is_finite()),
+            "a NaN or infinite sample means the weight overflowed"
+        );
+        let p = (16 * w + 16) as usize;
+        assert_eq!(out.tile.samples[p], stack.frames[0][p]);
+        assert!(out.zmap.iter().all(|&z| z == 0));
     }
 
     #[test]

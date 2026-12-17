@@ -22,6 +22,7 @@ use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
 use focusforge_gui::bridge::Canvas;
 use focusforge_gui::canvas::CanvasFeed;
 use focusforge_gui::input_map::PointerKind;
+use focusforge_gui::texts::{Text, TextKey, english, english_phrases};
 use focusforge_gui::{
     AppController, AppWindow, OpenOutcome, ShellEvent, ShellMode, checkpoints, job,
 };
@@ -58,8 +59,8 @@ fn a_fresh_window_press_on_the_drawn_thumb_does_not_jump() {
     let app = AppWindow::new().unwrap();
     app.window().set_size(slint::PhysicalSize::new(1440, 900));
 
-    // Ten same-day rows: 400 px of content in the 160 px list, so the drawn
-    // thumb spans [0, 64).
+    // Ten same-day rows: 500 px of content in the 200 px list, so the drawn
+    // thumb spans [0, 80).
     let project_path = common::tree("checkpoint_panel_fresh_thumb").join("history.ffp");
     write_history(&project_path, 10, 60);
     let controller = Arc::new(Mutex::new(AppController::new()));
@@ -71,8 +72,10 @@ fn a_fresh_window_press_on_the_drawn_thumb_does_not_jump() {
         std::rc::Rc::new(std::cell::RefCell::new(None)),
     );
 
+    focusforge_gui::bridge::push_projects(&app, &controller);
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
     let mut c = controller.lock().unwrap();
-    assert_eq!(c.checkpoints_panel().content_height, 400.0);
+    assert_eq!(c.checkpoints_panel().content_height, 500.0);
     c.checkpoints_scrollbar_pointer(PointerKind::Down, 40.0);
     assert_eq!(
         c.checkpoints_scroll_y(),
@@ -83,7 +86,7 @@ fn a_fresh_window_press_on_the_drawn_thumb_does_not_jump() {
 
     // The wheel stops with the last row at the list's bottom edge.
     c.scroll_checkpoints_panel(10_000.0);
-    assert_eq!(c.checkpoints_scroll_y(), 240.0);
+    assert_eq!(c.checkpoints_scroll_y(), 300.0);
 }
 
 /// The `Checkpoints` list's scrollbar grabs the thumb without jumping,
@@ -97,7 +100,7 @@ fn checkpoints_list_scrollbar_press_jump_drag_and_clamp() {
     write_history(&project_path, 10, 60);
     let mut controller = AppController::new();
     common::open_and_settle(&mut controller, &[project_path]);
-    controller.set_checkpoints_viewport_height(160.0);
+    controller.set_checkpoints_viewport_height(200.0);
     let content = controller.checkpoints_panel().content_height;
     common::assert_scrollbar_pane(
         &mut controller,
@@ -107,31 +110,31 @@ fn checkpoints_list_scrollbar_press_jump_drag_and_clamp() {
             offset: AppController::checkpoints_scroll_y,
             resize: AppController::set_checkpoints_viewport_height,
             content,
-            viewport: 160.0,
+            viewport: 200.0,
         },
         "Checkpoints list",
     );
 
-    // A 400 px list in a 100 px viewport, scrolled to its midpoint: the thumb
-    // is 25 px tall and spans [37.5, 62.5).
+    // A 500 px list in a 100 px viewport, scrolled to its midpoint: the thumb
+    // is 20 px tall and spans [40, 60).
     controller.set_checkpoints_viewport_height(100.0);
-    controller.scroll_checkpoints_panel(150.0 - controller.checkpoints_scroll_y());
-    assert_eq!(controller.checkpoints_scroll_y(), 150.0);
+    controller.scroll_checkpoints_panel(200.0 - controller.checkpoints_scroll_y());
+    assert_eq!(controller.checkpoints_scroll_y(), 200.0);
     controller.checkpoints_scrollbar_pointer(PointerKind::Down, 50.0);
     assert_eq!(
         controller.checkpoints_scroll_y(),
-        150.0,
+        200.0,
         "a press on the thumb itself must not move the list"
     );
     controller.checkpoints_scrollbar_dragged(70.0);
-    assert_eq!(controller.checkpoints_scroll_y(), 230.0);
+    assert_eq!(controller.checkpoints_scroll_y(), 300.0);
     controller.checkpoints_scrollbar_pointer(PointerKind::Up, 70.0);
 
-    controller.scroll_checkpoints_panel(150.0 - controller.checkpoints_scroll_y());
+    controller.scroll_checkpoints_panel(200.0 - controller.checkpoints_scroll_y());
     controller.checkpoints_scrollbar_pointer(PointerKind::Down, 90.0);
     assert_eq!(
         controller.checkpoints_scroll_y(),
-        300.0,
+        400.0,
         "a bare-track press jumps, clamped to the list's end"
     );
 }
@@ -502,11 +505,16 @@ fn selecting_a_row_materializes_and_marks_it() {
     assert_eq!(
         lines,
         vec![
-            "Cannot show this checkpoint — these frames are missing or changed:".to_string(),
-            "changed: frame-01.tif".to_string(),
+            Text::new(TextKey::PaneCheckpointSourcesUnavailable),
+            Text::plain("changed: frame-01.tif"),
         ]
     );
-    assert!(lines.iter().all(|line| !line.contains(&project.edited)));
+    assert!(
+        lines
+            .iter()
+            .flat_map(|line| &line.values)
+            .all(|value| !value.contains(&project.edited))
+    );
     assert_eq!(selected_rows(&controller), vec![edited_row]);
 
     // A fused row renders with every source gone.
@@ -779,18 +787,21 @@ fn restore_asks_only_when_live_is_modified() {
         .into_iter()
         .find(|entry| entry.id.as_deref() == Some(project.edited.as_str()))
         .unwrap();
-    assert_eq!(copy.title, "Save this state first?");
+    assert_eq!(english(&copy.title), "Save this state first?");
     assert_eq!(
-        copy.context,
-        format!("Restoring {} · {}", target.algorithm, target.time_text)
+        english(&copy.worded_context(english)),
+        format!(
+            "Restoring {} · {}",
+            english(&target.algorithm),
+            target.time_text
+        )
     );
     assert_eq!(
-        copy.body,
+        english_phrases(&copy.body),
         "1 brush stroke since the last checkpoint is not saved."
     );
-    assert_eq!(copy.info, "");
-    assert_eq!(copy.secondary_label, "Save first, then restore");
-    assert_eq!(copy.confirm_label, "Discard and restore");
+    assert_eq!(english(&copy.secondary_label), "Save first, then restore");
+    assert_eq!(english(&copy.confirm_label), "Discard and restore");
     assert_eq!(
         current_row(&controller).as_deref(),
         Some(project.root.as_str())
@@ -821,7 +832,7 @@ fn restore_asks_only_when_live_is_modified() {
     click(&mut controller, &project.edited);
     let copy = controller.pending_restore_copy().unwrap();
     assert_eq!(
-        copy.body,
+        english_phrases(&copy.body),
         "3 brush strokes since the last checkpoint are not saved."
     );
 
@@ -866,7 +877,7 @@ fn a_row_click_in_stacking_mode_asks_with_unsaved_ops() {
     let copy = controller
         .pending_restore_copy()
         .expect("asks in Stacking mode too");
-    assert!(copy.body.starts_with("2 brush strokes since"));
+    assert!(english_phrases(&copy.body).starts_with("2 brush strokes since"));
     assert_eq!(
         current_row(&controller).as_deref(),
         Some(project.edited.as_str())
@@ -1103,8 +1114,12 @@ fn clicking_the_current_row_with_ops_asks_to_restore_it() {
         .find(|entry| entry.id.as_deref() == Some(project.root.as_str()))
         .unwrap();
     assert_eq!(
-        copy.context,
-        format!("Restoring {} · {}", target.algorithm, target.time_text)
+        english(&copy.worded_context(english)),
+        format!(
+            "Restoring {} · {}",
+            english(&target.algorithm),
+            target.time_text
+        )
     );
     controller.close_guard_confirmed();
     common::settle_session(&mut controller);
@@ -1221,7 +1236,7 @@ fn a_refused_render_under_a_pending_editor_entry_drops_to_stacking() {
 /// panics, shows the generic line.
 #[test]
 fn other_render_failures_show_the_generic_line() {
-    let generic = vec!["Cannot show this checkpoint.".to_string()];
+    let generic = vec![Text::new(TextKey::PaneCheckpointUnavailable)];
     let err = job::PlaneCacheError::Project(ProjectError::Container {
         path: PathBuf::from("p.ffp"),
         message: "abc".to_string(),
@@ -1241,8 +1256,8 @@ fn a_failed_frame_is_named_and_not_reopened_per_repaint() {
     let path = dir.join("00.tif");
     let mut canvas = Canvas::default();
     let missing = vec![
-        "Cannot show this frame:".to_string(),
-        "missing: 00.tif".to_string(),
+        Text::new(TextKey::PaneFrameUnavailable),
+        Text::plain("missing: 00.tif"),
     ];
     canvas.set_frame(Some(&path), None);
     assert_eq!(canvas.frame_refusal(), missing.as_slice());
@@ -1264,8 +1279,8 @@ fn a_failed_frame_is_named_and_not_reopened_per_repaint() {
     assert_eq!(
         canvas.frame_refusal(),
         [
-            "Cannot show this frame:".to_string(),
-            "changed: 01.tif".to_string()
+            Text::new(TextKey::PaneFrameUnavailable),
+            Text::plain("changed: 01.tif")
         ]
         .as_slice()
     );
@@ -1293,7 +1308,7 @@ fn separator_labels(controller: &AppController) -> Vec<String> {
         .checkpoints_panel()
         .entries
         .iter()
-        .filter_map(|entry| entry.separator_label.clone())
+        .filter_map(|entry| entry.separator_label.as_ref().map(english))
         .collect()
 }
 
@@ -1314,7 +1329,7 @@ fn day_separator_appears_only_across_days() {
     let mut controller = AppController::new();
     common::open_and_settle(&mut controller, &[three_days]);
     const MONTHS: [&str; 12] = [
-        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let absolute = format!(
         "{:02} {} {}",
@@ -1324,7 +1339,31 @@ fn day_separator_appears_only_across_days() {
     );
     assert_eq!(
         separator_labels(&controller),
-        vec!["TODAY".to_string(), "YESTERDAY".to_string(), absolute]
+        vec!["Today".to_string(), "Yesterday".to_string(), absolute]
+    );
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn a_retouch_row_name_is_worded_in_the_window_language() {
+    let (project, mut controller) = editor_on_head("checkpoint_panel_retouch_language");
+    click(&mut controller, &project.root);
+    paint(&mut controller, stroke(1, 1, 0));
+    click(&mut controller, &project.edited);
+    assert!(controller.pending_restore_copy().is_some());
+    let target = row_index(&controller, &project.edited);
+    let (app, controller, _installed) = installed_window(controller);
+    focusforge_gui::window_language::apply(Some("qps"));
+    focusforge_gui::bridge::push_projects(&app, &controller);
+
+    let shell = app.global::<Shell>();
+    let row = shell.get_checkpoint_rows().row_data(target).unwrap();
+    let context = shell.get_close_guard_context();
+    assert!(!row.algorithm.contains("Retouch on"), "{}", row.algorithm);
+    assert!(
+        context.contains(row.algorithm.as_str()),
+        "{context:?} names {:?}",
+        row.algorithm
     );
 }
 
@@ -1347,9 +1386,9 @@ fn installed_window(
         std::rc::Rc::new(std::cell::RefCell::new(None)),
     );
     focusforge_gui::bridge::push_projects(&app, &controller);
-    // The dock's tab row shows only once a project is loaded, which the
-    // canvas repaint reports.
     app.global::<Shell>().set_project_loaded(true);
+    // The list reports its viewport height once its layout has run.
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
     (app, controller, installed)
 }
 
@@ -1391,10 +1430,6 @@ fn single_checkpoint_and_empty_states() {
         OpenOutcome::Opened(_)
     ));
     assert!(controller.checkpoints_panel().entries.is_empty());
-    assert_eq!(
-        controller.checkpoint_panel_line(),
-        "None yet — fuse a stack"
-    );
     assert!(!controller.export_enabled());
     assert!(!controller.editor_enabled());
     let (app, _controller, _installed) = installed_window(controller);
@@ -1410,7 +1445,7 @@ fn dock_tabs_y(app: &AppWindow) -> f32 {
         .y
 }
 
-/// Forty-seven checkpoints over twelve days scroll inside a 160 px list,
+/// Forty-seven checkpoints over twelve days scroll inside a 200 px list,
 /// clamped at both ends, with exactly one sticky day header at any offset,
 /// and the dock tabs sit where they sit for a one-row project.
 #[test]
@@ -1429,17 +1464,17 @@ fn long_history_scrolls_in_a_four_row_list() {
     let mut controller = AppController::new();
     common::open_and_settle(&mut controller, &[long]);
     let (app, controller, _installed) = installed_window(controller);
-    assert_eq!(app.get_checkpoint_viewport_height(), 160.0);
+    assert_eq!(app.get_checkpoint_viewport_height(), 200.0);
     assert_eq!(dock_tabs_y(&app), one_row_tabs_y);
 
     let mut c = controller.lock().unwrap();
     let panel = c.checkpoints_panel();
     assert_eq!(panel.row_count, 47);
-    assert!(panel.content_height > 160.0);
+    assert!(panel.content_height > 200.0);
     c.scroll_checkpoints_panel(-10_000.0);
     assert_eq!(c.checkpoints_scroll_y(), 0.0);
     c.scroll_checkpoints_panel(100_000.0);
-    let bottom = panel.content_height - 160.0;
+    let bottom = panel.content_height - 200.0;
     assert_eq!(c.checkpoints_scroll_y(), bottom);
 
     // The sticky header: at every offset exactly one day's separator is
@@ -1614,9 +1649,12 @@ fn deleting_asks_one_quiet_question() {
             .into_iter()
             .find(|entry| entry.id.as_deref() == Some(id))
             .unwrap();
-        assert_eq!(context, format!("{} · {}", row.algorithm, row.time_text));
-        assert_eq!(body, "");
-        for text in [&context, &body] {
+        assert_eq!(
+            context,
+            [row.algorithm.clone(), Text::plain(row.time_text.clone())]
+        );
+        assert_eq!(body, None);
+        for text in context.iter().map(english) {
             assert!(words.iter().all(|word| !text.to_lowercase().contains(word)));
         }
         controller.cancel_checkpoint_delete();
@@ -1639,8 +1677,8 @@ fn deleting_asks_one_quiet_question() {
         "divider: false",
         "panel-width: 560px",
         "panel-height: 316px",
-        "title: \"Delete this checkpoint?\"",
-        "confirm-label: \"Delete\"",
+        "title: @tr(\"Checkpoint delete dialog, title\" => \"Delete this checkpoint?\")",
+        "confirm-label: @tr(\"Checkpoint delete dialog, confirm button\" => \"Delete\")",
         "confirm-kind: \"danger\"",
     ] {
         assert!(dialog.contains(needle), "{needle}");
@@ -1680,7 +1718,7 @@ fn body_of(controller: &mut AppController, id: &str) -> String {
         .pending_checkpoint_delete_copy()
         .expect("the question is open");
     controller.cancel_checkpoint_delete();
-    body
+    body.as_ref().map(english).unwrap_or_default()
 }
 
 /// The question's body for a checkpoint `strokes` strokes use.
@@ -2710,6 +2748,7 @@ fn sticky_separator_is_one_heading_at_every_scroll() {
                 (next - scroll_y - checkpoints::SEPARATOR_HEIGHT).min(0.0)
             });
 
+            let stuck_label = stuck.separator_label.as_ref().map(english);
             let wrap = ElementQuery::from_root(&app)
                 .match_id("FFCheckpointPanel::list-wrap")
                 .find_first()
@@ -2722,22 +2761,169 @@ fn sticky_separator_is_one_heading_at_every_scroll() {
                 .match_id("FFCheckpointPanel::sticky-heading")
                 .find_all();
             assert_eq!(sticky.len(), 1, "{at}: one sticky heading");
-            // Separator rows sit inside the scrolled content; only a header
-            // over the list itself sits at the list's own left edge.
-            let over_the_list = headings
+            // The row separator the sticky heading covers reads the same day;
+            // no other day's heading is drawn under it.
+            let heading_text = |heading: &i_slint_backend_testing::ElementHandle| {
+                heading
+                    .query_descendants()
+                    .match_accessible_role(AccessibleRole::Text)
+                    .find_first()
+                    .and_then(|text| text.accessible_label())
+                    .map(|label| label.to_string())
+            };
+            let under_the_sticky: Vec<_> = headings
                 .iter()
-                .filter(|heading| heading.absolute_position().x == wrap.absolute_position().x)
-                .count();
-            assert_eq!(over_the_list, 1, "{at}: one heading over the list");
+                .filter(|heading| heading.absolute_position() == sticky[0].absolute_position())
+                .map(heading_text)
+                .collect();
+            assert!(
+                under_the_sticky.iter().all(|label| *label == stuck_label),
+                "{at}: headings under the sticky one read {under_the_sticky:?}"
+            );
             let label = sticky[0]
                 .query_descendants()
                 .match_accessible_role(AccessibleRole::Text)
                 .find_first()
                 .and_then(|text| text.accessible_label())
                 .map(|label| label.to_string());
-            assert_eq!(label, stuck.separator_label, "{at}: label");
+            assert_eq!(label, stuck_label, "{at}: label");
             let y = sticky[0].absolute_position().y - wrap.absolute_position().y;
             assert_eq!(y, expected_y, "{at}: y");
         }
     }
+}
+
+/// The header count is the number of checkpoint rows, not entries: 0 with the
+/// empty-state line, and 3 over rows that span several days.
+// tier: synthetic; layer: GUI view
+#[test]
+fn checkpoint_header_counts_rows_not_days() {
+    let (app, _controller, _installed) = installed_window(AppController::new());
+    assert_eq!(app.global::<Shell>().get_checkpoint_count(), 0);
+    assert!(has_element(&app, "FFCheckpointPanel::empty-note"));
+
+    let project_path = common::tree("checkpoint_header_count").join("history.ffp");
+    write_history(&project_path, 3, 86_400);
+    let mut controller = AppController::new();
+    common::open_and_settle(&mut controller, &[project_path]);
+    let (app, _controller, _installed) = installed_window(controller);
+    let shell = app.global::<Shell>();
+    let separators = shell
+        .get_checkpoint_rows()
+        .iter()
+        .filter(|row| row.kind == "separator")
+        .count();
+    assert!(separators >= 2, "the rows span at least two days");
+    assert_eq!(shell.get_checkpoint_rows().row_count(), 3 + separators);
+    assert_eq!(shell.get_checkpoint_count(), 3);
+}
+
+fn handle_rect(handle: &i_slint_backend_testing::ElementHandle) -> (f32, f32, f32, f32) {
+    let (p, s) = (handle.absolute_position(), handle.size());
+    (p.x, p.y, s.width, s.height)
+}
+
+/// Save checkpoint and Export image sit side by side beneath the list, each
+/// enabled by its own flag and firing its own callback; Save follows the
+/// active tab. A language whose two labels do not fit side by side puts them
+/// in two rows, both inside the dock.
+// tier: synthetic; layer: GUI view
+#[test]
+fn checkpoint_actions_beneath_the_list() {
+    use i_slint_backend_testing::AccessibleRole;
+    use slint::platform::PointerEventButton::Left;
+    common::init_window_backend();
+    for (code, rows, (width, height)) in [
+        ("en", 1, (1440u32, 900u32)),
+        ("en", 1, (1200, 760)),
+        ("es", 2, (1440, 900)),
+        ("es", 2, (1200, 760)),
+    ] {
+        focusforge_gui::window_language::apply(Some(code));
+        let app = AppWindow::new().unwrap();
+        app.window()
+            .set_size(slint::PhysicalSize::new(width, height));
+        app.global::<Shell>().set_project_loaded(true);
+        let find = |id: &str| {
+            ElementQuery::from_root(&app)
+                .match_id(id)
+                .find_first()
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+        };
+        let save = find("FFCheckpointPanel::save-checkpoint");
+        let export = find("FFCheckpointPanel::checkpoint-export");
+        let (save_rect, export_rect) = (handle_rect(&save), handle_rect(&export));
+        let switch = handle_rect(&find("FFDock::mode-switch"));
+        let case = format!("{code} {width}x{height}");
+        assert_eq!((save_rect.3, export_rect.3), (28.0, 28.0), "{case}");
+        assert_eq!(save_rect.0, switch.0, "{case}");
+        if rows == 1 {
+            assert_eq!(save_rect.1, height as f32 - 84.0, "{case}");
+            assert_eq!(export_rect.0 - (save_rect.0 + save_rect.2), 8.0, "{case}");
+            assert_eq!(export_rect.0 + export_rect.2, switch.0 + switch.2, "{case}");
+        } else {
+            assert_eq!(export_rect.1, height as f32 - 84.0, "{case}");
+            assert_eq!(export_rect.1 - (save_rect.1 + save_rect.3), 8.0, "{case}");
+            assert_eq!(export_rect.0, switch.0, "{case}");
+            for rect in [save_rect, export_rect] {
+                assert_eq!(rect.0 + rect.2, switch.0 + switch.2, "{case}");
+            }
+        }
+        assert_eq!(save.accessible_role(), Some(AccessibleRole::Button));
+        assert_eq!(export.accessible_role(), Some(AccessibleRole::Button));
+
+        let saved = std::rc::Rc::new(std::cell::Cell::new(0));
+        let exported = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (s, e) = (saved.clone(), exported.clone());
+        app.global::<Shell>()
+            .on_save_checkpoint_requested(move || s.set(s.get() + 1));
+        app.global::<Shell>()
+            .on_checkpoint_export_requested(move || e.set(e.get() + 1));
+        for (can_save, can_export) in [(false, false), (true, false), (false, true), (true, true)] {
+            app.global::<Shell>().set_can_save_checkpoint(can_save);
+            app.global::<Shell>()
+                .set_checkpoint_export_enabled(can_export);
+            assert_eq!(save.accessible_enabled(), Some(can_save), "{case}");
+            assert_eq!(export.accessible_enabled(), Some(can_export), "{case}");
+            let before = (saved.get(), exported.get());
+            save.mock_single_click(Left);
+            export.mock_single_click(Left);
+            assert_eq!(
+                (saved.get() - before.0, exported.get() - before.1),
+                (i32::from(can_save), i32::from(can_export)),
+                "{case}: a click fires only an enabled pill's callback"
+            );
+        }
+    }
+    focusforge_gui::window_language::apply(Some("en"));
+
+    // Save follows the active tab: tab 0 holds an unsaved stroke, tab 1 none.
+    let (_project, mut controller) = editor_on_head("checkpoint_actions_tabs");
+    paint(&mut controller, stroke(1, 1, 0));
+    let other = common::tree("checkpoint_actions_second_tab").join("other.ffp");
+    write_history(&other, 1, 60);
+    common::open_and_settle(&mut controller, &[other]);
+    let (app, controller, _installed) = installed_window(controller);
+    let save_enabled = |app: &AppWindow| {
+        ElementQuery::from_root(app)
+            .match_id("FFCheckpointPanel::save-checkpoint")
+            .find_first()
+            .unwrap()
+            .accessible_enabled()
+    };
+    assert_eq!(
+        save_enabled(&app),
+        Some(false),
+        "the second tab has no unsaved edit"
+    );
+    controller.lock().unwrap().select_project(0);
+    focusforge_gui::bridge::push_projects(&app, &controller);
+    assert_eq!(save_enabled(&app), Some(true), "back on the edited tab");
+    controller.lock().unwrap().select_project(1);
+    focusforge_gui::bridge::push_projects(&app, &controller);
+    assert_eq!(
+        save_enabled(&app),
+        Some(false),
+        "a tab switch never leaves a stale Save"
+    );
 }

@@ -34,6 +34,7 @@ use focusforge_gui::job::{self, RunState};
 use focusforge_gui::live_stack::{CaptureView, CardRow, FrameList, GapMarks, RangeField, RunCard};
 use focusforge_gui::notifications::Kind;
 use focusforge_gui::rig::RigStatus;
+use focusforge_gui::texts::{Text, TextKey, english};
 use focusforge_gui::viewport::PaneRect;
 use focusforge_gui::{AppController, FramePane, bridge};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery, mock_elapsed_time};
@@ -210,10 +211,16 @@ fn set_up_capture(c: &mut AppController, folder: PathBuf, from: i64, to: i64) {
     c.live_set_output_folder(folder);
 }
 
-/// `n` of the view's `shot n of N`; 0 without one.
+/// `n` of the view's `Shot n of N`; 0 without one.
 fn shot(view: &CaptureView) -> usize {
-    let n = view.shot.split(' ').nth(1);
-    n.and_then(|n| n.parse().ok()).unwrap_or(0)
+    let values = view.shot.iter().flat_map(|shot| shot.values.iter().rev());
+    let mut values = values.skip(1);
+    values.next().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// `text` in English; empty without one.
+fn words(text: &Option<Text>) -> String {
+    text.as_ref().map(english).unwrap_or_default()
 }
 
 /// The `live-stack-…` folders of `parent`, oldest first.
@@ -302,7 +309,7 @@ fn capture_run_view_start_runs_to_completion() {
                 return true;
             }
             // The coverage check counts its frames, not shots.
-            if view.stage_word == "Checking" {
+            if view.stage_word.key == TextKey::LiveChecking {
                 return false;
             }
             let done = shot(&view);
@@ -327,8 +334,8 @@ fn capture_run_view_start_runs_to_completion() {
         for (done, view, position) in &seen {
             assert_eq!(view.badge, format!("{done} / {n}"));
             assert!(view.badge_live);
-            assert_eq!(view.shot, format!("shot {done} of {n}"));
-            assert_eq!(view.stage_word, "Capturing");
+            assert_eq!(words(&view.shot), format!("Shot {done} of {n}"));
+            assert_eq!(english(&view.stage_word), "Capturing");
             assert_eq!(view.fraction, *done as f32 / n as f32);
             if *done > 0 {
                 assert_eq!(*position, Some(expected[done - 1]), "shot {done}");
@@ -361,7 +368,8 @@ fn capture_run_view_start_shows_the_count_in_the_window() {
     run.wait_shot(2);
     let view = run.view();
     assert_eq!(run.badge(), (view.badge.clone(), true));
-    assert!(run.w.shows("Capturing") && run.w.shows(&view.shot));
+    let count = words(&view.shot);
+    assert!(run.w.shows("Capturing") && run.w.shows(&count));
     // The count stands in the bottom bar alone, not in the toolbar.
     let in_toolbar = ElementQuery::from_root(&run.w.app)
         .match_descendants()
@@ -369,7 +377,7 @@ fn capture_run_view_start_shows_the_count_in_the_window() {
         .find_first()
         .expect("the toolbar is on screen")
         .query_descendants()
-        .match_accessible_label(view.shot.as_str())
+        .match_accessible_label(count.as_str())
         .find_first();
     assert!(in_toolbar.is_none());
     run.press("Stop");
@@ -432,7 +440,7 @@ fn capture_run_view_panic_stop_and_resume() {
     assert!(!run.badge().1, "a stopped badge is not live");
     let done = run.log().len();
     assert!((2..6).contains(&done), "{done}");
-    assert_eq!(run.view().shot, format!("shot {done} of 6"));
+    assert_eq!(words(&run.view().shot), format!("Shot {done} of 6"));
 
     run.press("Resume");
     assert_eq!(run.toolbar(), "running");
@@ -501,9 +509,16 @@ fn capture_run_view_backend_error_stops_run() {
             assert_eq!(records.len(), 1, "{fault}");
             let record = &records[0];
             assert_eq!(record.kind, Kind::Failure, "{fault}");
-            assert_eq!(record.title, "Capture failed", "{fault}");
-            assert_eq!(record.project_title.as_deref(), Some("Live stack"));
-            let named = &record.message;
+            assert_eq!(
+                focusforge_gui::texts::english(&record.title),
+                "Capture failed",
+                "{fault}"
+            );
+            assert_eq!(
+                record.project_title,
+                Some(Text::new(TextKey::LiveStackTitle))
+            );
+            let named = focusforge_gui::texts::english(&record.message);
             assert!(named.to_lowercase().contains(error), "{fault}: {named}");
             assert!(c.visible_toast().is_some(), "{fault}");
         }
@@ -514,7 +529,7 @@ fn capture_run_view_backend_error_stops_run() {
             "{fault}"
         );
         assert_eq!(run.toolbar(), "resumable", "{fault}");
-        assert_eq!(run.view().shot, "shot 0 of 3", "{fault}");
+        assert_eq!(words(&run.view().shot), "Shot 0 of 3", "{fault}");
 
         if fault == "device-not-responding" {
             let lost = status(&run.w);
@@ -618,7 +633,7 @@ fn capture_run_view_stop_key_asks_first() {
     assert!(!run.series_asked());
     assert_eq!(
         run.w.controller.lock().unwrap().jog_bar_view().motion,
-        "Stopping\u{2026}"
+        Some(Text::new(TextKey::JogStopping))
     );
     settle(&run.w);
 }
@@ -665,7 +680,7 @@ fn capture_run_view_start_refusals() {
     run.ended();
     run.start();
     run.ended();
-    assert_eq!(run.view().error, "");
+    assert_eq!(run.view().error, None);
     assert_eq!(run.in_toolbar("Start capture"), Some(true));
     assert_eq!(run.in_toolbar("Resume"), None);
     assert!(run.w.controller.lock().unwrap().notifications().is_empty());
@@ -755,13 +770,16 @@ fn capture_run_view_resume_waits_for_fuse() {
     run.ended();
     fuse_beside(&run, "capture_run_resume_fuse");
     assert_eq!(run.in_toolbar("Resume"), Some(false));
-    assert_eq!(run.view().resume_reason, FUSE_REASON);
+    assert_eq!(
+        run.view().resume_reason.as_ref().map(english),
+        Some(FUSE_REASON.to_string())
+    );
     assert!(run.w.shows(FUSE_REASON));
     act_open(&run.w, AppController::resume_capture);
     assert_eq!(run.toolbar(), "resumable");
     settle_fuse(&run);
     assert_eq!(run.in_toolbar("Resume"), Some(true));
-    assert_eq!(run.view().resume_reason, "");
+    assert_eq!(run.view().resume_reason, None);
     assert!(!run.w.shows(FUSE_REASON));
 }
 
@@ -906,7 +924,7 @@ fn capture_run_view_rig_actions_gated() {
         assert!(saved("sim") && !saved("fresh"), "{state}");
         let c = run.w.controller.lock().unwrap();
         assert_eq!(c.rig().status(), RigStatus::Connected, "{state}");
-        assert_eq!(c.rig().view().name, "sim", "{state}");
+        assert_eq!(c.rig().view().name, Text::plain("sim"), "{state}");
         assert_eq!(c.capture_view().toolbar, state);
     }
     run.press("Stop");
@@ -1013,8 +1031,16 @@ fn capture_run_view_finished_notifies_in_background() {
         let banners = c.take_native_notifications();
         assert_eq!(banners.len(), usize::from(!focused), "focused {focused}");
         for banner in banners {
-            assert_eq!(banner.title, "Capture finished");
-            let body = &banner.body;
+            assert_eq!(
+                focusforge_gui::texts::english(&banner.title),
+                "Capture finished"
+            );
+            let body = banner
+                .context
+                .iter()
+                .map(focusforge_gui::texts::english)
+                .collect::<Vec<_>>()
+                .join(" \u{b7} ");
             assert!(body.starts_with("Live stack \u{b7} "), "{body}");
         }
     }
@@ -1024,7 +1050,10 @@ fn capture_run_view_finished_notifies_in_background() {
     assert!(c.visible_toast().is_none());
     let banners = c.take_native_notifications();
     assert_eq!(banners.len(), 1);
-    assert_eq!(banners[0].title, "Capture failed");
+    assert_eq!(
+        focusforge_gui::texts::english(&banners[0].title),
+        "Capture failed"
+    );
 }
 
 const NO_FRAMES: &str = "No preview: this rig does not send frames.";
@@ -1332,7 +1361,7 @@ fn capture_run_view_preview_follows_frame_source() {
         let c = run.w.controller.lock().unwrap();
         assert_eq!(c.live_planes(), None);
         assert_eq!(c.live_frame(), None);
-        assert_eq!(c.live_preview_reason(), Some(NO_FRAMES));
+        assert_eq!(c.live_preview_reason(), Some(Text::new(TextKey::NoPreview)));
         assert!(!c.live_preview_busy());
     }
     assert!(!run.config.path().join("scratch/live").exists());
@@ -1629,8 +1658,6 @@ fn capture_run_view_preview_after_reopen_missing_frame() {
     assert_eq!(run.log().len(), 5);
 }
 
-const RESHOT_NOTHING: &str = "Re-shoot was off.";
-
 /// A connected window on `mantis-512`, shooting `from` to `to` nanometres in
 /// 1 mm steps with `passes` re-shoot passes.
 fn gap_run(extra: &str, from: i64, to: i64, passes: i64) -> Run {
@@ -1781,7 +1808,7 @@ fn assert_cells_shown<T: slint::ComponentHandle>(root: &T, marks: &GapMarks) {
 /// The card's gap rows as `(number, range)`.
 fn gap_rows(card: &RunCard) -> Vec<(usize, String)> {
     let rows = card.rows.iter().filter_map(|row| match row {
-        CardRow::Gap { flag, range } => Some((flag.number, range.clone())),
+        CardRow::Gap { flag, range } => Some((flag.number, english(range))),
         _ => None,
     });
     rows.collect()
@@ -1812,7 +1839,7 @@ fn capture_run_view_gap_flags_overlay() {
             let labels: Vec<usize> = marks.labels.iter().map(|label| label.number).collect();
             assert_eq!(labels, (1..=gaps.len()).collect::<Vec<_>>());
             for (label, (_, range)) in marks.labels.iter().zip(&gaps) {
-                assert_eq!(label.words, range.replace('\u{2013}', "to"));
+                assert_eq!(english(&label.words), range.replace('\u{2013}', "to"));
             }
             assert_cells_shown(&run.w.app, &marks);
             counts.push(marks.cells.len());
@@ -1852,12 +1879,15 @@ fn capture_run_view_reshoot_closes_gap() {
     let run = closing_gaps(SLOW);
     run.start();
     wait_for(&run.w, "the re-shoot pass", |c| {
-        c.capture_view().shot.starts_with("re-shoot pass 1: shot ")
+        c.capture_view()
+            .shot
+            .is_some_and(|shot| shot.key == TextKey::LiveReshootShot && shot.values[0] == "1")
     });
     let card = run.card();
-    assert_eq!(card.heading, "RE-SHOOT");
-    assert!(card.title.starts_with("re-shoot pass 1: "), "{card:?}");
-    assert!(run.w.shows("RE-SHOOT"));
+    assert_eq!(card.heading, Some(Text::new(TextKey::Reshoot)));
+    let title = words(&card.title);
+    assert!(title.starts_with("Re-shoot pass 1: "), "{card:?}");
+    assert!(run.w.shows("Re-shoot"));
     run.size_panes();
     wait_for(&run.w, "the cells", |c| {
         !c.live_gap_marks().cells.is_empty()
@@ -1870,8 +1900,12 @@ fn capture_run_view_reshoot_closes_gap() {
     assert!(run.flagged().is_empty());
     let card = run.card();
     assert_eq!(
-        (card.heading, card.icon, card.title.as_str()),
-        ("LAST RUN", "check", "focus gaps closed")
+        (
+            words(&card.heading).as_str(),
+            card.icon,
+            words(&card.title).as_str()
+        ),
+        ("Last run", "check", "Focus gaps closed")
     );
     assert!(card.rows.is_empty() && run.log().iter().any(|shot| shot.pass == 1));
 
@@ -1883,13 +1917,16 @@ fn capture_run_view_reshoot_closes_gap() {
     run.size_panes();
     let card = run.card();
     assert_eq!(card.icon, "flag");
-    assert_eq!(card.title, "focus gaps remain after 1 re-shoot pass");
+    assert_eq!(
+        words(&card.title),
+        "Focus gaps remain after 1 re-shoot pass"
+    );
     let gaps = gap_rows(&card);
     assert!(!gaps.is_empty() && !run.marks().cells.is_empty() && !run.flagged().is_empty());
     for (_, range) in &gaps {
         assert!(range.ends_with(" mm"), "{range}");
     }
-    assert!(run.w.shows("focus gaps remain after 1 re-shoot pass"));
+    assert!(run.w.shows("Focus gaps remain after 1 re-shoot pass"));
 
     // With no pass allowed, the gaps are only reported.
     let run = open_gaps("", false, 0);
@@ -1897,8 +1934,8 @@ fn capture_run_view_reshoot_closes_gap() {
     run.ended();
     run.preview_settled();
     let card = run.card();
-    assert_eq!(card.title, "Focus gaps found");
-    assert_eq!(card.lines, [RESHOT_NOTHING]);
+    assert_eq!(words(&card.title), "Focus gaps found");
+    assert_eq!(card.lines, [Text::new(TextKey::LiveNothingReshot)]);
     assert!(!gap_rows(&card).is_empty() && !run.flagged().is_empty());
     assert!(run.log().iter().all(|shot| shot.pass == 0));
     assert_eq!(run.log().len(), 8);
@@ -1928,22 +1965,23 @@ fn capture_run_view_second_axis_follows_capability() {
         assert_eq!(c.live_gap_marks(), GapMarks::default());
         assert!(
             c.live_run_card()
-                .is_none_or(|card| card.heading != "RE-SHOOT")
+                .is_none_or(|card| card.heading != Some(Text::new(TextKey::Reshoot)))
         );
         let rows = c.live_frame_list().rows;
         assert!(rows.iter().all(|row| row.flags.is_empty()));
         c.capture_view().toolbar == "idle"
     });
     let card = run.card();
-    assert_eq!((card.icon, card.title.as_str()), ("", ""));
+    assert_eq!((card.icon, &card.title), ("", &None));
     assert!(card.positions.is_empty() && card.rows.is_empty() && card.lines.is_empty());
     assert_eq!(card.closing.len(), 1);
-    assert!(card.closing[0].starts_with("8 shots done"), "{card:?}");
-    assert_eq!(run.frames().rows[0].name, "shot 1");
-    assert_eq!(run.frames().header, "8 frames");
+    let closing = english(&card.closing[0]);
+    assert!(closing.starts_with("8 shots done"), "{card:?}");
+    assert_eq!(english(&run.frames().rows[0].name), "shot 1");
+    assert_eq!(english(&run.frames().count), "8");
     assert!(run.w.shows("No live preview"));
     assert_eq!(run.toolbar(), "idle");
-    assert!(!run.view().shot.contains("position"));
+    assert!(!words(&run.view().shot).contains("Position"));
 
     // With a second axis each position counts and restarts the list.
     let turn = format!("{SLOW}\nframes_span_mm = [0, 2]\nturntable_degrees = [0, 360]");
@@ -1954,14 +1992,22 @@ fn capture_run_view_second_axis_follows_capability() {
     });
     run.start();
     for (position, value, kept) in [(1, 0, 0), (2, 90, 3)] {
-        let at = format!("position {position} of 2 \u{b7} shot 2 of 3");
+        let at = Text::new(TextKey::LivePositionShot)
+            .value(position.to_string())
+            .value("2")
+            .value("2")
+            .value("3");
+        assert_eq!(
+            english(&at),
+            format!("Position {position} of 2 \u{b7} shot 2 of 3")
+        );
         wait_for(&run.w, "two shots of the position", |c| {
-            c.capture_view().shot == at
+            c.capture_view().shot.as_ref() == Some(&at)
         });
         let card = run.card();
-        assert_eq!(card.heading, "TURNTABLE");
+        assert_eq!(words(&card.heading), "Turntable");
         assert_eq!(
-            card.title,
+            words(&card.title),
             format!("Stack {position} of 2: {value} degrees")
         );
         assert!(card.lines.is_empty(), "{card:?}");
@@ -1969,8 +2015,9 @@ fn capture_run_view_second_axis_follows_capability() {
         assert_eq!(run.frames().rows.len(), 2, "the list restarts");
     }
     run.ended();
+    let positions: Vec<String> = run.card().positions.iter().map(english).collect();
     assert_eq!(
-        run.card().positions,
+        positions,
         ["Stack 1 of 2: no focus gaps", "Stack 2 of 2: no focus gaps"]
     );
     assert!(run.w.shows("Stack 2 of 2: no focus gaps"));
@@ -1980,7 +2027,7 @@ fn capture_run_view_second_axis_follows_capability() {
     run.start();
     run.wait_shot(1);
     assert_eq!(run.w.controller.lock().unwrap().live_run_card(), None);
-    assert!(!run.view().shot.contains("position") && !run.w.shows("TURNTABLE"));
+    assert!(!words(&run.view().shot).contains("Position") && !run.w.shows("Turntable"));
     run.ended();
     assert!(run.card().positions.is_empty());
 }
@@ -1993,24 +2040,31 @@ fn capture_run_view_images_and_last_run() {
     let log = run.log();
     let kept = log.len();
     let list = run.frames();
-    let names: Vec<_> = list.rows.iter().map(|row| row.name.clone()).collect();
+    let names: Vec<_> = list.rows.iter().map(|row| english(&row.name)).collect();
     let logged: Vec<_> = log.iter().filter_map(|shot| shot.frame.clone()).collect();
     assert_eq!(names, logged, "the rows are in shot order");
     {
         use slint::Model as _;
-        let grey = slint::Color::from_rgb_u8(0x7a, 0x7a, 0x7a);
         let rows = run.w.app.global::<Shell>().get_live_frames();
         assert_eq!(rows.row_count(), kept);
-        assert!(rows.iter().all(|row| row.chip == grey), "one grey chip");
+        for (index, row) in rows.iter().enumerate() {
+            let [red, green, blue] = job::source_color(index as u16, 5);
+            assert_eq!(
+                row.chip,
+                slint::Color::from_rgb_u8(red, green, blue),
+                "row {index} takes its place in the five planned frames"
+            );
+        }
     }
     assert_eq!(list.rows[1].rail, "1.000 mm");
-    assert_eq!(list.header, format!("{kept} of 5 frames"));
-    assert_eq!(list.note, "pass 0");
+    assert_eq!(english(&list.count), format!("{kept} of 5"));
+    assert_eq!(words(&list.note), "Pass 0");
     let card = run.card();
-    assert_eq!(card.title, format!("{kept} of 5 frames kept"));
-    assert!(card.lines[0].starts_with("Resume shoots only"), "{card:?}");
-    assert!(!run.next_run_shown() && !run.w.shows("NEXT RUN"));
-    assert!(run.w.shows(&card.title) && run.w.shows(&names[0]));
+    let title = words(&card.title);
+    assert_eq!(title, format!("{kept} of 5 frames kept"));
+    assert_eq!(card.lines, [Text::new(TextKey::LiveResumeNote)]);
+    assert!(!run.next_run_shown() && !run.w.shows("Next run"));
+    assert!(run.w.shows(&title) && run.w.shows(&names[0]));
 
     // The reopened tab's output folder holds no unfinished run, so the toolbar
     // offers no Resume and the card names none.
@@ -2021,7 +2075,7 @@ fn capture_run_view_images_and_last_run() {
     };
     // A row's warning comes from the preview's fold, which timing decides.
     let unmarked = |mut list: FrameList| {
-        list.rows.iter_mut().for_each(|row| row.warning.clear());
+        list.rows.iter_mut().for_each(|row| row.warning = None);
         list
     };
     assert_eq!(
@@ -2039,10 +2093,11 @@ fn capture_run_view_images_and_last_run() {
     act_open(&run.w, |c| c.live_edit_timing("settle_s", "0"));
     run.ended();
     assert!(!run.next_run_shown());
-    assert_eq!(run.frames().header, "5 frames");
+    assert_eq!(english(&run.frames().count), "5");
     let card = run.card();
-    assert!(card.closing[0].starts_with("5 shots done"), "{card:?}");
-    assert_eq!(card.title, "no focus gaps");
+    let closing = english(&card.closing[0]);
+    assert!(closing.starts_with("5 shots done"), "{card:?}");
+    assert_eq!(words(&card.title), "No focus gaps");
 
     // Each setting, and an applied step plan, brings the next run's summary
     // back; a start hides it.
@@ -2074,7 +2129,7 @@ fn capture_run_view_images_and_last_run() {
         run.ended();
         assert!(!run.next_run_shown(), "{index}");
         change(&run);
-        assert!(run.next_run_shown() && run.w.shows("NEXT RUN"), "{index}");
+        assert!(run.next_run_shown() && run.w.shows("Next run"), "{index}");
         assert_eq!(run.w.controller.lock().unwrap().live_run_card(), None);
         assert_eq!(run.frames().rows.len(), 2, "{index}: the list stays");
     }
@@ -2099,8 +2154,9 @@ fn capture_run_view_images_and_last_run() {
     run.press("Start capture");
     run.ended();
     let card = run.card();
-    assert!(card.title.ends_with(" of 5 frames kept"), "{card:?}");
-    assert!(card.lines[0].starts_with("Resume shoots only"), "{card:?}");
+    let title = words(&card.title);
+    assert!(title.ends_with(" of 5 frames kept"), "{card:?}");
+    assert_eq!(card.lines, [Text::new(TextKey::LiveResumeNote)]);
 }
 
 #[test]
@@ -2203,11 +2259,8 @@ fn capture_resume_list_opens_for_several() {
     assert_eq!(rows[1].1, older.to_string_lossy());
     for (row, folder) in rows.iter().zip([&newer, &older]) {
         let name = folder.file_name().unwrap().to_string_lossy();
-        assert!(
-            row.2.ends_with(&format!("of 5 shots · {name}")),
-            "{}",
-            row.2
-        );
+        let note = english(&row.2);
+        assert!(note.ends_with(&format!("of 5 shots · {name}")), "{note}");
     }
     assert_eq!(run.toolbar(), "resumable", "nothing starts before the pick");
 
@@ -2239,7 +2292,7 @@ fn capture_resume_after_restart_uses_the_logs_range() {
         run.press("Resume");
         run.ended();
         assert_eq!(logged_targets(&read_log(&folder)), targets(0, 4));
-        assert_eq!(run.frames().header, "5 frames", "the logged shots too");
+        assert_eq!(english(&run.frames().count), "5", "the logged shots too");
         assert_eq!(run_folders(&run.parent()), [folder], "no second folder");
     }
 }
@@ -2435,7 +2488,8 @@ fn window_test_stores_the_drop_folder_clock_offset_and_uses_the_offset_the_test_
         let mut c = run.w.controller.lock().unwrap();
         let test = c.rig().test().expect("the test modal stays open");
         assert_eq!(test.outcome.map(|o| o.id()), Some("ok"));
-        let frame = format!("{:?}", test.steps);
+        let details: Vec<String> = test.rows().iter().map(|row| english(&row.detail)).collect();
+        let frame = details.join("\n");
         assert!(
             frame.contains("Frame arrived") && !frame.contains("clock"),
             "the window shows the frame, not the clock: {frame}"

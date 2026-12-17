@@ -16,6 +16,7 @@ use focusforge_gui::function_registry::FunctionId;
 use focusforge_gui::input_config::{self, Provenance};
 use focusforge_gui::input_map::InputTable;
 use focusforge_gui::recent::{self, RecentEntry};
+use focusforge_gui::window_language::Language;
 
 #[test]
 fn appearance_presentation_loads_defaults_and_round_trips_saved_choice() {
@@ -62,6 +63,7 @@ fn appearance_presentation_loads_defaults_and_round_trips_saved_choice() {
             presentation: SourcePresentation::Large,
             ..AppearanceSettings::default()
         },
+        Language::System,
     )
     .unwrap();
     let saved = fs::read_to_string(path).unwrap();
@@ -290,6 +292,7 @@ fn unparseable_file_is_never_overwritten() {
                     presentation: SourcePresentation::Large,
                     ..AppearanceSettings::default()
                 },
+                Language::System,
             )
             .is_err()
         );
@@ -336,6 +339,7 @@ fn non_utf8_file_is_never_overwritten() {
                 presentation: SourcePresentation::Large,
                 ..AppearanceSettings::default()
             },
+            Language::System,
         )
         .is_err()
     );

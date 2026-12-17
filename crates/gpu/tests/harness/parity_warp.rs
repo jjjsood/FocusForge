@@ -11,18 +11,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use focusforge_core::algorithm::{
     AlgorithmError, ReadBuf, ReadReq, StackAlgorithm, TileCtx, TileReader,
 };
-use focusforge_core::align::warp::warp_from_tile;
-use focusforge_core::align::{AlignError, Transform, WarpingReader};
+use focusforge_core::align::warp::{warp_from_tile, warp_tile_samples};
+use focusforge_core::align::{
+    AlignError, SourceFootprint, Transform, TransformSlots, WarpingReader,
+};
 use focusforge_core::fuse::laplacian::Laplacian;
-use focusforge_core::gpu::TileBackend;
+use focusforge_core::gpu::{FuseMethod, TileBackend};
 use focusforge_core::io::TiffStack;
 use focusforge_core::params::{ParamValue, ParamValues};
-use focusforge_core::tile::{Rect, Tile};
+use focusforge_core::pipeline::plan_tile_size;
+use focusforge_core::test_algorithms::MemStack;
+use focusforge_core::tile::{HostBudget, Rect, SampleFormat, Tile, TileSchedulerOptions};
 use focusforge_gpu::device::shared_device_or_skip;
 use focusforge_gpu::harness::gpu_backend;
-use focusforge_gpu::warp::{WarpPipelines, warp_from_tile_gpu};
+use focusforge_gpu::warp::{WarpPipelines, warp_from_tile_gpu, warp_tile_f32_gpu};
 
-use crate::common::{assert_matches_cpu_outside_near_ties, open_stack, worst_delta};
+use crate::common::{
+    assert_matches_cpu_outside_near_ties, device_warped_frames, open_stack, repeating_mantis,
+    worst_delta,
+};
 
 /// A [`TileReader`] that counts calls, for asserting "no read attempted" --
 /// the same shape `crates/core/tests/it/warp.rs`'s own `CountingReader` uses.
@@ -351,6 +358,143 @@ fn far_origin_coordinate_matches_cpu() {
     );
 }
 
+/// Full-range noise at frame position `(x, y)`: neighbours differ by up to the
+/// whole 16-bit range, so a coordinate error shows in the sample.
+fn noise(x: u32, y: u32) -> u16 {
+    ((x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)).wrapping_mul(2_246_822_519) >> 16)
+        as u16
+}
+
+/// A single-channel noise frame served as `f32`. The column it names holds 1e38,
+/// so a tap that reads it shows even at a weight of 1e-19.
+struct NoiseF32(Option<u32>);
+
+impl TileReader for NoiseF32 {
+    fn read_plain(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
+        unreachable!("the f32 paths read f32")
+    }
+
+    fn sample_format(&self) -> SampleFormat {
+        SampleFormat::F32
+    }
+
+    fn read_plain_f32(&self, _: usize, rect: Rect, out: &mut [f32]) -> Result<(), AlgorithmError> {
+        for (i, s) in out.iter_mut().enumerate() {
+            let i = i as u32;
+            let (x, y) = (rect.x + i % rect.width, rect.y + i / rect.width);
+            *s = if self.0 == Some(x) {
+                1e38
+            } else {
+                f32::from(noise(x, y))
+            };
+        }
+        Ok(())
+    }
+}
+
+/// Warps `dst` out of the noise tile covering exactly its source footprint, on
+/// both twins, and asserts equal coverage and at most 1 LSB.
+fn assert_noise_warp_matches_cpu(frame: (u32, u32), dst: Rect, t: &Transform) -> Rect {
+    let shared = shared_device_or_skip().expect("gpu device");
+    let read = match t.source_footprint(dst, frame).expect("footprint") {
+        SourceFootprint::Covers { read, .. } => read,
+        other => panic!("expected a covering footprint, got {other:?}"),
+    };
+    let src = Tile {
+        rect: read,
+        samples_per_pixel: 1,
+        samples: (0..read.height)
+            .flat_map(|y| (0..read.width).map(move |x| noise(read.x + x, read.y + y)))
+            .collect(),
+    };
+    let cpu = warp_from_tile(&src, frame, dst, t).expect("cpu warp");
+    let gpu =
+        warp_from_tile_gpu(shared, &WarpPipelines::new(), &src, frame, dst, t).expect("gpu warp");
+
+    assert_eq!(gpu.covered, cpu.covered, "{dst:?}: coverage");
+    assert!(cpu.covered.iter().all(|&c| c), "{dst:?}: all covered");
+    let (worst, at) = worst_delta(&gpu.tile.samples, &cpu.tile.samples);
+    println!("noise warp {dst:?}: worst |delta|={worst} at sample index {at}");
+    assert!(worst <= 1, "{dst:?}: worst={worst} at index {at}");
+    read
+}
+
+/// [`assert_noise_warp_matches_cpu`] through the `f32` entry points: equal
+/// coverage and at most 1.0 apart.
+fn assert_noise_f32_warp_matches_cpu(
+    reader: &NoiseF32,
+    frame: (u32, u32),
+    dst: Rect,
+    t: &Transform,
+) {
+    let shared = shared_device_or_skip().expect("gpu device");
+    let (cpu, cpu_covered) =
+        warp_tile_samples::<f32>(reader, 0, frame, 1, dst, t).expect("cpu f32 warp");
+    let (gpu, gpu_covered) =
+        warp_tile_f32_gpu(shared, &WarpPipelines::new(), reader, 0, frame, 1, dst, t)
+            .expect("gpu f32 warp");
+    assert_eq!(gpu_covered, cpu_covered, "{dst:?}: f32 coverage");
+    let worst = gpu
+        .iter()
+        .zip(&cpu)
+        .map(|(g, c)| (g - c).abs())
+        .max_by(f32::total_cmp)
+        .expect("a non-empty destination");
+    println!("noise f32 warp {dst:?}: worst |delta|={worst}");
+    assert!(worst <= 1.0, "{dst:?}: f32 worst={worst}");
+}
+
+#[test]
+fn similarity_at_a_50000_px_origin_matches_cpu() {
+    if shared_device_or_skip().is_none() {
+        return;
+    }
+    let frame = (50_000, 64);
+    let dst = Rect::new(47_936, 8, 2048, 16);
+    let t = Transform::similarity(0.97, 0.01, 1450.0, -470.0);
+    assert_noise_warp_matches_cpu(frame, dst, &t);
+    assert_noise_f32_warp_matches_cpu(&NoiseF32(None), frame, dst, &t);
+}
+
+/// The kernel runs one invocation per packed word, so 2944 x 2943 at one
+/// sample per pixel is 4.33 M invocations: two rows of the folded dispatch,
+/// where one row holds 4.19 M. The similarity uploads one record per row, the
+/// projective transform one per pixel (104 MB).
+#[test]
+fn warp_spanning_several_dispatch_rows_matches_cpu() {
+    if shared_device_or_skip().is_none() {
+        return;
+    }
+    let frame = (3200, 3200);
+    let dst = Rect::new(128, 128, 2944, 2943);
+    let similarity = Transform::similarity(1.0, 0.004, 5.0, -3.0);
+    let projective = Transform::projective([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.00001, 0.0, 1.0]]);
+    for t in [similarity, projective] {
+        assert_noise_warp_matches_cpu(frame, dst, &t);
+    }
+}
+
+/// A column step of `1 - 2^-49` is 1 in the kernel's 47 fraction bits, so the
+/// kernel lands just past each integer the CPU twin stays just below, and the
+/// last column's outermost tap falls past a source rect that is exactly the
+/// footprint. No tap inside that rect reads its first column.
+#[test]
+fn near_integer_translation_reads_inside_a_minimal_source_rect() {
+    if shared_device_or_skip().is_none() {
+        return;
+    }
+    let frame = (100, 100);
+    let dst = Rect::new(20, 20, 32, 8);
+    let t = Transform::similarity(1.0 - 2f64.powi(-49), 0.0, 3.0 + 2f64.powi(-45), 0.5);
+    let read = assert_noise_warp_matches_cpu(frame, dst, &t);
+    assert_eq!(
+        (read.x, read.x + read.width - 1),
+        (20, 55),
+        "the footprint's columns"
+    );
+    assert_noise_f32_warp_matches_cpu(&NoiseF32(Some(read.x)), frame, dst, &t);
+}
+
 const TILE_LEVELS: u32 = 3;
 
 /// Frame 0 identity, every other frame a distinct whole-pixel translation,
@@ -367,27 +511,43 @@ fn integer_translations(frame_count: usize, outside: Option<usize>) -> Vec<Trans
         .collect()
 }
 
-/// Fuses `rect` through the GPU's warp-and-fuse tile and through the CPU twin
-/// over the same warped frames, and asserts the parity contract.
-fn assert_warped_tile_matches_cpu(
-    label: &str,
-    stack: &TiffStack,
-    transforms: &[Transform],
-    rect: Rect,
-) {
-    let (width, height) = stack.dimensions();
-    let spp = stack.header(0).samples_per_pixel;
-    let warping = WarpingReader::new(stack, (width, height), spp, transforms.to_vec());
-    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping);
+fn laplacian_cfg() -> ParamValues {
     let mut cfg = ParamValues::new();
     cfg.insert(
         "levels".to_string(),
         ParamValue::Int(i64::from(TILE_LEVELS)),
     );
-    let cpu = Laplacian.fuse(&ctx, &cfg).expect("cpu fuse");
+    cfg
+}
+
+/// Fuses `rect` of `reader`'s `frame`-sized frames through the GPU's
+/// warp-and-fuse tile and through the CPU twin over the same warped frames,
+/// and asserts the parity contract.
+fn assert_warped_tile_matches_cpu(
+    label: &str,
+    reader: &dyn TileReader,
+    frame: (u32, u32),
+    spp: u32,
+    transforms: &[Transform],
+    rect: Rect,
+) {
+    let warping = WarpingReader::new(reader, frame, spp, transforms.to_vec());
+    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping);
+    let cpu = Laplacian.fuse(&ctx, &laplacian_cfg()).expect("cpu fuse");
     let gpu = gpu_backend()
         .expect("gpu backend")
-        .warp_fuse_tile(stack, (width, height), transforms, rect, spp, TILE_LEVELS)
+        .warp_fuse_tile(
+            reader,
+            frame,
+            &TransformSlots::from(transforms),
+            rect,
+            rect,
+            spp,
+            FuseMethod::Laplacian {
+                levels: TILE_LEVELS,
+                range_projection: None,
+            },
+        )
         .expect("gpu fuse");
 
     let frames: Vec<Vec<u16>> = (0..transforms.len())
@@ -403,6 +563,107 @@ fn assert_warped_tile_matches_cpu(
     assert_matches_cpu_outside_near_ties(label, &cpu, &gpu, &frames, rect, spp, TILE_LEVELS);
 }
 
+/// A canvas wider than the fixture's 512 px repetition, three distinct
+/// frames, and the tile side this adapter plans for an aligned Laplacian
+/// over it.
+fn planned_canvas() -> (MemStack<u16>, u32) {
+    const CANVAS: u32 = 6144;
+    let canvas = repeating_mantis(&[0, 2, 5], CANVAS, CANVAS);
+    let backend = gpu_backend().expect("gpu backend");
+    let mut options = TileSchedulerOptions::new(
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("warped_planned_side"),
+    );
+    options.budget = HostBudget::explicit(20 << 30);
+    options.apply_support(Laplacian.tile_support(&laplacian_cfg()));
+    let planned = plan_tile_size(
+        &options,
+        None,
+        &canvas,
+        (CANVAS, CANVAS),
+        canvas.spp,
+        true,
+        Some((
+            backend,
+            FuseMethod::Laplacian {
+                levels: TILE_LEVELS,
+                range_projection: None,
+            },
+        )),
+    );
+    println!("planned warped Laplacian tile side: {} px", planned.size);
+    assert!(
+        planned.size > 512,
+        "the planned side must exceed the fixture's 512 px repetition, got {}",
+        planned.size
+    );
+    (canvas, planned.size)
+}
+
+/// A warped tile at the side the planner picks on this adapter, over a canvas
+/// whose content repeats every 512 px, matches the CPU twin.
+#[test]
+fn warped_tile_at_the_planned_device_size_matches_cpu() {
+    let Some(_shared) = shared_device_or_skip() else {
+        return;
+    };
+    let (canvas, side) = planned_canvas();
+    let rect = Rect::new(128, 128, side, side);
+    assert_warped_tile_matches_cpu(
+        "planned side",
+        &canvas,
+        (canvas.width, canvas.height),
+        canvas.spp,
+        &integer_translations(canvas.frames.len(), None),
+        rect,
+    );
+}
+
+/// The same side with the rect ending at the canvas's right and bottom edge
+/// and two frames translated partly outside it: the device coverage equals
+/// the CPU's frame for frame, and the fused tile matches.
+#[test]
+fn warped_tile_ending_at_the_frame_edge_matches_cpu() {
+    let Some(_shared) = shared_device_or_skip() else {
+        return;
+    };
+    let (canvas, side) = planned_canvas();
+    let frame = (canvas.width, canvas.height);
+    let rect = Rect::new(frame.0 - side, frame.1 - side, side, side);
+    let transforms = vec![
+        Transform::identity(),
+        Transform::translation(1.0, 1.0),
+        Transform::translation(40.0, 25.0),
+    ];
+
+    let backend = gpu_backend().expect("gpu backend");
+    let (_, device_coverage) =
+        device_warped_frames(backend, &canvas, frame, &transforms, canvas.spp, rect);
+    let warping = WarpingReader::new(&canvas, frame, canvas.spp, transforms.clone());
+    let mut uncovered = 0;
+    for (index, device) in device_coverage.iter().enumerate() {
+        let mut samples =
+            vec![0u16; rect.width as usize * rect.height as usize * canvas.spp as usize];
+        let cpu = warping
+            .read(
+                ReadReq::plain(index, rect).covered(),
+                ReadBuf::U16(&mut samples),
+            )
+            .expect("read the warped frame")
+            .filter(|covered| covered.contains(&false));
+        assert_eq!(
+            device, &cpu,
+            "frame {index}: the device coverage must equal the CPU twin's"
+        );
+        uncovered += usize::from(cpu.is_some());
+    }
+    assert_eq!(
+        uncovered, 2,
+        "both translated frames leave pixels uncovered"
+    );
+
+    assert_warped_tile_matches_cpu("frame edge", &canvas, frame, canvas.spp, &transforms, rect);
+}
+
 /// A frame whose footprint lies outside the frame, between covered frames of
 /// one tile, contributes nothing: the tile equals the CPU twin's, so the
 /// buffers the covered frames left behind never reach the result.
@@ -414,7 +675,16 @@ fn outside_frame_after_a_covered_frame_matches_cpu() {
     let stack = open_stack();
     let rect = Rect::new(128, 128, 200, 200);
     let transforms = integer_translations(4, Some(2));
-    assert_warped_tile_matches_cpu("outside after covered", &stack, &transforms, rect);
+    let frame = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    assert_warped_tile_matches_cpu(
+        "outside after covered",
+        &stack,
+        frame,
+        spp,
+        &transforms,
+        rect,
+    );
 }
 
 /// Fails the read of one frame, serves every other from `inner`.
@@ -459,10 +729,14 @@ fn a_frame_failing_mid_tile_leaves_the_next_tile_correct() {
         .warp_fuse_tile(
             &failing,
             (width, height),
-            &transforms,
+            &TransformSlots::from(transforms.as_slice()),
+            rect,
             rect,
             spp,
-            TILE_LEVELS,
+            FuseMethod::Laplacian {
+                levels: TILE_LEVELS,
+                range_projection: None,
+            },
         )
         .expect_err("a reader failing at frame 2 must fail the tile");
     assert!(
@@ -470,5 +744,12 @@ fn a_frame_failing_mid_tile_leaves_the_next_tile_correct() {
         "the tile must return the reader's error, got: {err}"
     );
 
-    assert_warped_tile_matches_cpu("after a failed tile", &stack, &transforms, rect);
+    assert_warped_tile_matches_cpu(
+        "after a failed tile",
+        &stack,
+        (width, height),
+        spp,
+        &transforms,
+        rect,
+    );
 }

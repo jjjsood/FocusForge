@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Draws nothing: its preferred width is that of the widest of `texts` in the
+// value size, so a control can size itself to its longest choice.
+
+import { Theme } from "../theme.slint";
+
+export component FFWidestText inherits VerticalLayout {
+    in property <[string]> texts: [];
+    // The weight the texts are measured in.
+    in property <int> weight: Theme.text-value.weight;
+
+    // The explicit position keeps this layout out of the size of the component
+    // that holds it.
+    x: 0px;
+    for name in root.texts: Text {
+        visible: false;
+        text: name;
+        font-size: Theme.text-value.size;
+        font-weight: root.weight;
+    }
+}

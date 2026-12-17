@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// One analytics row: a colour chip, the name, an optional rail position, a
-// bar filled to `fraction`, and the right-aligned count. A value that is not
-// final shows a spinner in the count column instead of the number. The whole
-// row takes a click.
+// One analytics row, a band: a colour chip, the name, an optional rail
+// position, a bar filled to `fraction`, and the right-aligned count. A value
+// that is not final shows a spinner in the count column instead of the
+// number. The whole row takes a click.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
@@ -13,8 +13,8 @@ import { FFSpinner } from "ff_spinner.slint";
 export component FFAnalyticsRow inherits Rectangle {
     in property <color> chip;
     in property <string> name: "";
-    // The rail position; its column is reserved in every row, so the bar
-    // starts at the same x whether or not a row has one.
+    // The rail position; its column exists only while the text is set, so
+    // the rows of one list, all with or all without, share one bar start.
     in property <string> mm-text: "";
     in property <float> fraction: 0.0;
     in property <int> count: 0;
@@ -32,45 +32,42 @@ export component FFAnalyticsRow inherits Rectangle {
     // Drawn hovered or pressed whatever the pointer does.
     in property <bool> hovered: false;
     in property <bool> pressed: false;
-    // The selected frame's row: the chip colour at 30 % alpha across the row,
-    // and a chip bar at the left edge drawn over every fill.
+    // The selected frame's row: tinted in its chip colour.
     in property <bool> selected: false;
-    // Marked as part of a set: the subtle accent fill across the row.
+    // Marked as part of a set: the base fill across the row.
     in property <bool> tinted: false;
 
     callback clicked();
 
-    property <length> name-x: ShellGeometry.analytics-row-inset + ShellGeometry.image-chip-size + Theme.space-2;
-    property <length> bar-x: root.name-x + ShellGeometry.analytics-name-width + ShellGeometry.analytics-mm-width;
+    property <length> name-x: ShellGeometry.analytics-row-inset + ShellGeometry.analytics-chip-width + Theme.space-3;
+    property <length> bar-x: root.name-x + ShellGeometry.analytics-name-width
+        + (root.mm-text != "" ? ShellGeometry.analytics-mm-width : 0px);
 
     height: ShellGeometry.analytics-row-height;
+    border-radius: Theme.radius-row;
     background: root.pressed || area.pressed ? Theme.border-default
         : root.hovered || area.has-hover ? Theme.surface-hover
-        : root.selected ? root.chip.with-alpha(0.3)
-        : root.tinted ? Theme.accent-subtle
+        : root.tinted ? Theme.surface-base
         : transparent;
 
     area := TouchArea {
         clicked => { root.clicked(); }
     }
-    if root.selected: Rectangle {
-        x: 0px;
-        y: 0px;
-        width: ShellGeometry.image-row-marker-width;
-        height: 100%;
-        background: root.chip;
+    if root.selected: tint := Rectangle {
+        border-radius: Theme.radius-row;
+        background: root.chip.with-alpha(Theme.row-tint-opacity);
     }
     Rectangle {
         x: ShellGeometry.analytics-row-inset;
         y: (parent.height - self.height) / 2;
-        width: ShellGeometry.image-chip-size;
-        height: ShellGeometry.image-chip-size;
-        border-radius: Theme.radius-sm;
+        width: ShellGeometry.analytics-chip-width;
+        height: ShellGeometry.analytics-chip-height;
+        border-radius: Theme.radius-pill;
         background: root.chip;
     }
     Text {
         x: root.name-x;
-        width: ShellGeometry.analytics-name-width - Theme.space-2;
+        width: ShellGeometry.analytics-name-width - Theme.space-3;
         height: 100%;
         text: root.name;
         color: Theme.text-primary;
@@ -81,10 +78,10 @@ export component FFAnalyticsRow inherits Rectangle {
     }
     if root.mm-text != "": Text {
         x: root.name-x + ShellGeometry.analytics-name-width;
-        width: ShellGeometry.analytics-mm-width - ShellGeometry.analytics-row-inset;
+        width: ShellGeometry.analytics-mm-width - Theme.space-3;
         height: 100%;
         text: root.mm-text;
-        color: Theme.text-muted;
+        color: root.selected ? Theme.text-secondary : Theme.text-muted;
         font-size: Theme.text-body.size;
         font-weight: Theme.text-body.weight;
         horizontal-alignment: right;
@@ -93,9 +90,10 @@ export component FFAnalyticsRow inherits Rectangle {
     FFProgressBar {
         x: root.bar-x;
         y: (parent.height - self.height) / 2;
-        width: root.width - root.bar-x - ShellGeometry.analytics-row-inset - ShellGeometry.analytics-count-width;
+        width: root.width - root.bar-x - Theme.space-3 - ShellGeometry.analytics-count-width;
         thickness: ShellGeometry.analytics-bar-height;
-        corner-radius: Theme.radius-xs;
+        // The default track is too dim on a selected or hovered band.
+        track: root.selected || root.hovered || area.has-hover ? Theme.surface-thumb : Theme.surface-overlay;
         fraction: root.entered ? root.fraction : 0.0;
         fill-delay: root.entered ? root.fill-delay : 0ms;
         fill-duration: root.entered ? root.fill-duration : 0ms;
@@ -105,11 +103,11 @@ export component FFAnalyticsRow inherits Rectangle {
         sweep-lag: root.sweep-lag;
     }
     if root.value-state != "final": FFSpinner {
-        x: root.width - ShellGeometry.analytics-row-inset - self.width;
+        x: root.width - Theme.space-3 - self.width;
         y: (parent.height - self.height) / 2;
     }
     if root.value-state == "final": Text {
-        x: root.width - ShellGeometry.analytics-row-inset - ShellGeometry.analytics-count-width;
+        x: root.width - Theme.space-3 - ShellGeometry.analytics-count-width;
         width: ShellGeometry.analytics-count-width;
         height: 100%;
         text: root.count;

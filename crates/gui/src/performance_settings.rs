@@ -15,6 +15,7 @@ pub use focusforge_core::host::limit_allocator_retention;
 use serde::Serialize;
 
 use crate::settings::{self, WriteError};
+use crate::texts::{Text, TextKey};
 
 /// A budget ceiling: the text as typed and the byte count it parses to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,8 +169,9 @@ pub fn save(config_dir: &Path, settings: &PerformanceSettings) -> Result<(), Wri
 pub enum DeviceState {
     /// No run has tried the GPU yet.
     NotProbed,
-    /// The probed device budget before any cap, in bytes.
-    Ready(u64),
+    /// The most a VRAM cap can name, in bytes; `None` on an integrated adapter,
+    /// whose budget is fixed and a cap can only lower.
+    Ready(Option<u64>),
     /// A run tried the GPU and found no usable adapter.
     NoAdapter,
 }
@@ -178,7 +180,7 @@ impl DeviceState {
     /// The most a VRAM cap can name; unknown before a probe.
     pub fn maximum(self) -> Option<u64> {
         match self {
-            DeviceState::Ready(bytes) => Some(bytes),
+            DeviceState::Ready(bytes) => bytes,
             DeviceState::NotProbed | DeviceState::NoAdapter => None,
         }
     }
@@ -220,7 +222,7 @@ pub struct CapNotes {
     /// it was; the row shows this text in the failure tone.
     pub rejected: Option<String>,
     /// The line under the row naming the maximum a confirmed number exceeded.
-    pub limit: Option<String>,
+    pub limit: Option<Text>,
     /// The unit picked while the row had no number to keep it in.
     pub unit: Option<CapUnit>,
 }
@@ -231,18 +233,18 @@ pub struct CapField {
     /// The number shown; empty while the placeholder shows.
     pub text: String,
     /// Shown while `text` is empty.
-    pub placeholder: &'static str,
+    pub placeholder: Text,
     pub unit: CapUnit,
     /// The number does not make a cap.
     pub invalid: bool,
     /// False when the row is unavailable: one disabled box.
     pub enabled: bool,
     /// The error line under the row; empty when there is none.
-    pub limit: String,
+    pub limit: Text,
     pub unit_open: bool,
 }
 
-/// Everything the Performance tab shows, as plain strings and flags.
+/// Everything the Performance tab shows, as texts and flags.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PerformanceView {
     pub gpu: bool,
@@ -251,22 +253,16 @@ pub struct PerformanceView {
     pub gpu_enabled: bool,
     /// The last run's backend account without its `fusion backend: ` prefix;
     /// empty before any run.
-    pub backend: String,
+    pub backend: Text,
     pub host_cap: CapField,
     pub vram_cap: CapField,
     /// The VRAM cap changed after this session's budget settled; empty
     /// otherwise.
-    pub note: &'static str,
+    pub note: Text,
 }
 
 /// The start of every `job::resolve_backend` line.
 const BACKEND_PREFIX: &str = "fusion backend: ";
-/// Shown in the VRAM number before any run has tried the GPU.
-pub const NOT_PROBED: &str = "Not known yet";
-/// The VRAM row without an adapter.
-pub const UNAVAILABLE: &str = "Unavailable";
-/// Shown while an edited VRAM cap waits for the next launch.
-pub const VRAM_PENDING_NOTE: &str = "Applies after restart.";
 
 /// Builds the tab's view. `host_budget` is the uncapped derived host budget in
 /// bytes, the default the host row shows and the most it takes;
@@ -280,82 +276,93 @@ pub fn view(
     backend_line: Option<&str>,
     vram_pending: bool,
 ) -> PerformanceView {
-    let field = |stored: &Option<Cap>,
-                 notes: &CapNotes,
-                 default: Option<u64>,
-                 placeholder: &'static str| {
-        let (text, unit) = if let Some(rejected) = &notes.rejected {
-            split_labelled(rejected).unwrap_or_else(|| (rejected.clone(), CapUnit::Gib))
-        } else if let Some(cap) = stored {
-            split_cap(cap)
-        } else if let Some(bytes) = default {
-            let (number, unit) = floor_to_unit(bytes);
-            (number.to_string(), unit)
-        } else {
-            (String::new(), notes.unit.unwrap_or(CapUnit::Gib))
+    let field =
+        |stored: &Option<Cap>, notes: &CapNotes, default: Option<u64>, placeholder: Text| {
+            let (text, unit) = if let Some(rejected) = &notes.rejected {
+                split_labelled(rejected).unwrap_or_else(|| (rejected.clone(), CapUnit::Gib))
+            } else if let Some(cap) = stored {
+                split_cap(cap)
+            } else if let Some(bytes) = default {
+                let (number, unit) = floor_to_unit(bytes);
+                (number.to_string(), unit)
+            } else {
+                (String::new(), notes.unit.unwrap_or(CapUnit::Gib))
+            };
+            CapField {
+                text,
+                placeholder,
+                unit,
+                invalid: notes.rejected.is_some(),
+                enabled: true,
+                limit: notes.limit.clone().unwrap_or_else(|| Text::plain("")),
+                unit_open: false,
+            }
         };
-        CapField {
-            text,
-            placeholder,
-            unit,
-            invalid: notes.rejected.is_some(),
-            enabled: true,
-            limit: notes.limit.clone().unwrap_or_default(),
-            unit_open: false,
-        }
-    };
     let vram_cap = match device {
         DeviceState::NoAdapter => CapField {
             text: String::new(),
-            placeholder: UNAVAILABLE,
+            placeholder: Text::new(TextKey::VramUnavailable),
             unit: CapUnit::Gib,
             invalid: false,
             enabled: false,
-            limit: String::new(),
+            limit: Text::plain(""),
             unit_open: false,
         },
-        DeviceState::NotProbed => field(&settings.max_vram, vram_notes, None, NOT_PROBED),
-        DeviceState::Ready(bytes) => field(&settings.max_vram, vram_notes, Some(bytes), ""),
+        DeviceState::NotProbed => field(
+            &settings.max_vram,
+            vram_notes,
+            None,
+            Text::new(TextKey::VramNotProbed),
+        ),
+        DeviceState::Ready(bytes) => field(&settings.max_vram, vram_notes, bytes, Text::plain("")),
     };
     PerformanceView {
         gpu: settings.gpu,
         gpu_enabled: device != DeviceState::NoAdapter,
-        backend: backend_line.map(backend_text).unwrap_or_default(),
-        host_cap: field(&settings.max_host_memory, host_notes, Some(host_budget), ""),
+        backend: backend_line.map_or_else(|| Text::plain(""), backend_text),
+        host_cap: field(
+            &settings.max_host_memory,
+            host_notes,
+            Some(host_budget),
+            Text::plain(""),
+        ),
         vram_cap,
-        note: if vram_pending { VRAM_PENDING_NOTE } else { "" },
+        note: if vram_pending {
+            Text::new(TextKey::VramAfterRestart)
+        } else {
+            Text::plain("")
+        },
     }
 }
 
 /// The Backend row's words for a `job::resolve_backend` line: which
 /// processor the last run used and, for the CPU, why.
-fn backend_text(line: &str) -> String {
+fn backend_text(line: &str) -> Text {
     let account = line.strip_prefix(BACKEND_PREFIX).unwrap_or(line);
     if let Some(gpu) = account.strip_prefix("gpu") {
         return match gpu.split_once("adapter selected: ") {
             Some((_, adapter)) => {
                 let name = adapter.split(" (backend=").next().unwrap_or(adapter);
-                format!("Graphics card ({name})")
+                Text::new(TextKey::BackendGpuAdapter).value(name)
             }
-            None => "Graphics card".to_string(),
+            None => Text::new(TextKey::BackendGpu),
         };
     }
     let Some(reason) = account.strip_prefix("cpu — ") else {
-        return account.to_string();
+        return Text::plain(account);
     };
     if reason == "GPU processing is off" {
-        "Processor (graphics card off)".to_string()
+        Text::new(TextKey::BackendCpuOff)
     } else if reason.starts_with("the GPU device was lost") {
-        "Processor (graphics card stopped responding)".to_string()
+        Text::new(TextKey::BackendCpuLost)
     } else if let Some(id) = reason.strip_suffix(" has no GPU implementation") {
-        format!(
-            "Processor ({} runs on it only)",
-            crate::checkpoints::algorithm_label(id)
-        )
+        Text::new(TextKey::BackendCpuAlgorithm).method(id, crate::checkpoints::algorithm_label(id))
+    } else if reason.contains("measured CPU") {
+        Text::new(TextKey::BackendCpuFaster)
     } else if reason.starts_with("only a software adapter") || reason.starts_with("no usable GPU") {
-        "Processor (no graphics card found)".to_string()
+        Text::new(TextKey::BackendCpuNoGpu)
     } else {
-        "Processor".to_string()
+        Text::new(TextKey::BackendCpu)
     }
 }
 
@@ -365,7 +372,7 @@ pub struct FittedCap {
     /// `None`: no cap, the row returns to its default.
     pub cap: Option<Cap>,
     /// Names the maximum when the number was above it.
-    pub limit: Option<String>,
+    pub limit: Option<Text>,
 }
 
 /// Turns a confirmed `number` in `unit` into the cap to store. An empty
@@ -385,7 +392,8 @@ pub fn fit_cap(number: &str, unit: CapUnit, max: Option<u64>) -> Result<FittedCa
     match max {
         Some(max) if cap.bytes.get() >= max => Ok(FittedCap {
             cap: None,
-            limit: (cap.bytes.get() > max).then(|| format!("Max {} possible.", format_bytes(max))),
+            limit: (cap.bytes.get() > max)
+                .then(|| Text::new(TextKey::MemoryMaxPossible).value(format_bytes(max))),
         }),
         _ => Ok(FittedCap {
             cap: Some(cap),
@@ -447,6 +455,7 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
     use crate::settings;
+    use crate::texts::{Text, TextKey, english, render};
     use std::fs;
 
     const CAPS: [&str; 4] = ["", "1", "2GiB", "18446744073709551615"];
@@ -660,6 +669,15 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
 
+    /// An empty line.
+    fn none() -> Text {
+        Text::plain("")
+    }
+
+    fn max_line(size: &str) -> Text {
+        Text::new(TextKey::MemoryMaxPossible).value(size)
+    }
+
     fn view_of(
         settings: &PerformanceSettings,
         notes: &CapNotes,
@@ -715,7 +733,8 @@ mod tests {
         ] {
             let field = host_row(Some(stored), 48 * GIB);
             assert_eq!(shown(&field), expected, "{stored:?}");
-            assert!(!field.invalid && field.limit.is_empty(), "{stored:?}");
+            assert!(!field.invalid, "{stored:?}");
+            assert_eq!(field.limit, none(), "{stored:?}");
         }
     }
 
@@ -723,7 +742,7 @@ mod tests {
     fn cap_row_keeps_a_stored_cap_above_the_current_budget() {
         let field = host_row(Some("8GiB"), 4 * GIB);
         assert_eq!(shown(&field), ("8", CapUnit::Gib));
-        assert!(field.limit.is_empty(), "the line follows a commit only");
+        assert_eq!(field.limit, none(), "the line follows a commit only");
     }
 
     #[test]
@@ -737,10 +756,12 @@ mod tests {
         ] {
             let host = host_row(None, budget);
             assert_eq!(shown(&host), expected, "host {budget}");
-            assert!(host.enabled && !host.invalid && host.limit.is_empty());
-            let vram = default_view(DeviceState::Ready(budget)).vram_cap;
+            assert!(host.enabled && !host.invalid);
+            assert_eq!(host.limit, none());
+            let vram = default_view(DeviceState::Ready(Some(budget))).vram_cap;
             assert_eq!(shown(&vram), expected, "vram {budget}");
-            assert!(vram.enabled && !vram.invalid && vram.limit.is_empty());
+            assert!(vram.enabled && !vram.invalid);
+            assert_eq!(vram.limit, none());
         }
     }
 
@@ -748,7 +769,8 @@ mod tests {
     fn cap_row_without_a_known_budget_shows_the_placeholder_and_the_picked_unit() {
         let field = default_view(DeviceState::NotProbed).vram_cap;
         assert_eq!(shown(&field), ("", CapUnit::Gib));
-        assert_eq!(field.placeholder, NOT_PROBED);
+        assert_eq!(field.placeholder, Text::new(TextKey::VramNotProbed));
+        assert_eq!(english(&field.placeholder), "Not known yet");
         assert!(field.enabled);
 
         let notes = CapNotes {
@@ -789,11 +811,11 @@ mod tests {
         }
 
         let notes = CapNotes {
-            limit: Some("Max 48.0 GiB possible.".to_string()),
+            limit: Some(max_line("48.0 GiB")),
             ..CapNotes::default()
         };
         let field = view_of(&settings, &notes, 48 * GIB, DeviceState::NotProbed).host_cap;
-        assert_eq!(field.limit, "Max 48.0 GiB possible.");
+        assert_eq!(field.limit, max_line("48.0 GiB"));
         assert!(!field.invalid);
     }
 
@@ -805,23 +827,24 @@ mod tests {
             cap: cap(text),
             limit: None,
         };
-        let no_cap_with = |line: &str| FittedCap {
+        let no_cap_with = |size: &str| FittedCap {
             cap: None,
-            limit: Some(line.to_string()),
+            limit: Some(max_line(size)),
         };
         let ten = Some(10 * GIB);
 
         assert_eq!(fit("9", Gib, ten), stores("9GiB"));
         assert_eq!(fit("10239", Mib, ten), stores("10239MiB"));
-        assert_eq!(fit("12", Gib, ten), no_cap_with("Max 10.0 GiB possible."));
-        assert_eq!(
-            fit("10241", Mib, ten),
-            no_cap_with("Max 10.0 GiB possible.")
-        );
-        assert_eq!(
-            fit("800", Mib, Some(700 * MIB)),
-            no_cap_with("Max 700.0 MiB possible.")
-        );
+        assert_eq!(fit("12", Gib, ten), no_cap_with("10.0 GiB"));
+        assert_eq!(fit("10241", Mib, ten), no_cap_with("10.0 GiB"));
+        assert_eq!(fit("800", Mib, Some(700 * MIB)), no_cap_with("700.0 MiB"));
+        for (number, unit, max, line) in [
+            ("12", Gib, ten, "Max 10.0 GiB possible."),
+            ("800", Mib, Some(700 * MIB), "Max 700.0 MiB possible."),
+        ] {
+            let limit = fit(number, unit, max).limit.unwrap();
+            assert_eq!(english(&limit), line);
+        }
         assert_eq!(
             fit("10", Gib, ten),
             FittedCap {
@@ -859,15 +882,16 @@ mod tests {
     fn performance_settings_view_before_any_run() {
         let v = default_view(DeviceState::NotProbed);
         assert!(v.gpu && v.gpu_enabled);
-        assert_eq!(v.backend, "");
+        assert_eq!(v.backend, none());
+        assert_eq!(english(&v.backend), "");
         assert_eq!(shown(&v.host_cap), ("48", CapUnit::Gib));
         assert_eq!(shown(&v.vram_cap), ("", CapUnit::Gib));
-        assert_eq!(v.vram_cap.placeholder, NOT_PROBED);
+        assert_eq!(v.vram_cap.placeholder, Text::new(TextKey::VramNotProbed));
         for field in [&v.host_cap, &v.vram_cap] {
             assert!(field.enabled && !field.invalid && !field.unit_open);
-            assert_eq!(field.limit, "");
+            assert_eq!(field.limit, none());
         }
-        assert_eq!(v.note, "");
+        assert_eq!(v.note, none());
     }
 
     #[test]
@@ -889,16 +913,62 @@ mod tests {
             v.vram_cap,
             CapField {
                 text: String::new(),
-                placeholder: UNAVAILABLE,
+                placeholder: Text::new(TextKey::VramUnavailable),
                 unit: CapUnit::Gib,
                 invalid: false,
                 enabled: false,
-                limit: String::new(),
+                limit: none(),
                 unit_open: false,
             },
             "one disabled box, the stored cap not shown"
         );
+        assert_eq!(english(&v.vram_cap.placeholder), "Unavailable");
         assert!(v.host_cap.enabled, "the host cap row is unchanged");
+    }
+
+    #[test]
+    fn the_backend_row_words_the_line_the_observer_keeps_after_a_verdict() {
+        use focusforge_core::pipeline::StageObserver;
+        use focusforge_gpu::device_choice::{MARGIN, choose, verdict};
+
+        let resolved = "fusion backend: gpu — adapter selected: Radeon RX 7600 \
+                        (backend=Vulkan, driver=radv, driver_info=Mesa); using the GPU path";
+        let row = |integrated: bool, cpu: f64, gpu: f64| {
+            let observer = crate::job::GuiObserver::new();
+            observer.set_backend_line(resolved.to_string());
+            let chosen = if integrated {
+                verdict(cpu, gpu, MARGIN)
+            } else {
+                choose(
+                    false,
+                    "key",
+                    None,
+                    || Err("never sampled".into()),
+                    |_| Err("never measured".into()),
+                )
+            };
+            observer.device_choice(chosen.device, &chosen.reason);
+            let line = observer.backend_line().expect("the observer keeps a line");
+            (english(&backend_text(&line)), line)
+        };
+        let (discrete, line) = row(false, 0.0, 0.0);
+        assert_eq!(discrete, "Graphics card (Radeon RX 7600)", "{line}");
+        let (gpu, line) = row(true, 10.0, 25.0);
+        assert_eq!(gpu, "Graphics card (Radeon RX 7600)", "{line}");
+        assert!(line.contains("CPU 10.00 Mpx/s, GPU 25.00"), "{line}");
+        let (cpu, line) = row(true, 25.0, 10.0);
+        assert_eq!(
+            cpu, "Processor (faster than the graphics card here)",
+            "{line}"
+        );
+        assert!(line.contains("CPU 25.00 Mpx/s, GPU 10.00"), "{line}");
+        let measured_again = line.replacen(
+            "measured CPU",
+            "the CPU path's real rate fell to 80.00 from 100.00 Mpx·frames/s over 3 runs; measured CPU",
+            1,
+        );
+        assert_ne!(measured_again, line);
+        assert_eq!(english(&backend_text(&measured_again)), cpu);
     }
 
     #[test]
@@ -912,57 +982,118 @@ mod tests {
             &settings,
             &CapNotes::default(),
             48 * GIB,
-            DeviceState::Ready(8 * GIB),
+            DeviceState::Ready(Some(8 * GIB)),
         );
         assert_eq!(shown(&v.host_cap), ("2", CapUnit::Gib));
         assert_eq!(shown(&v.vram_cap), ("512", CapUnit::Mib));
     }
 
+    fn backend(line: Option<&str>) -> Text {
+        view(
+            &PerformanceSettings::default(),
+            &CapNotes::default(),
+            &CapNotes::default(),
+            GIB,
+            DeviceState::NotProbed,
+            line,
+            false,
+        )
+        .backend
+    }
+
     #[test]
     fn performance_settings_view_words_the_backend_line() {
-        let show = |line| {
-            view(
-                &PerformanceSettings::default(),
-                &CapNotes::default(),
-                &CapNotes::default(),
-                GIB,
-                DeviceState::NotProbed,
-                line,
-                false,
-            )
-            .backend
-        };
-        for (line, text) in [
+        let key = Text::new;
+        for (line, text, words) in [
             (
                 "fusion backend: cpu — GPU processing is off",
+                key(TextKey::BackendCpuOff),
                 "Processor (graphics card off)",
             ),
             (
                 "fusion backend: cpu — the GPU device was lost earlier in this session",
+                key(TextKey::BackendCpuLost),
                 "Processor (graphics card stopped responding)",
             ),
             (
                 "fusion backend: gpu — adapter selected: Radeon RX 7600 (backend=Vulkan, \
                  driver=radv, driver_info=Mesa); using the GPU path",
+                key(TextKey::BackendGpuAdapter).value("Radeon RX 7600"),
                 "Graphics card (Radeon RX 7600)",
+            ),
+            (
+                "fusion backend: gpu — ready",
+                key(TextKey::BackendGpu),
+                "Graphics card",
             ),
             (
                 "fusion backend: cpu — only a software adapter (llvmpipe) is available; \
                  continuing on the CPU path",
+                key(TextKey::BackendCpuNoGpu),
+                "Processor (no graphics card found)",
+            ),
+            (
+                "fusion backend: cpu — no usable GPU adapter; continuing on the CPU path",
+                key(TextKey::BackendCpuNoGpu),
                 "Processor (no graphics card found)",
             ),
             (
                 "fusion backend: cpu — depth-map has no GPU implementation",
+                key(TextKey::BackendCpuAlgorithm).method("depth-map", "Focus map"),
                 "Processor (Focus map runs on it only)",
             ),
             (
                 "fusion backend: cpu — readback failed; continuing on the CPU path",
+                key(TextKey::BackendCpu),
                 "Processor",
             ),
+            (
+                "fusion backend: something else",
+                Text::plain("something else"),
+                "something else",
+            ),
         ] {
-            assert_eq!(show(Some(line)), text, "{line}");
+            let shown = backend(Some(line));
+            assert_eq!(shown, text, "{line}");
+            assert_eq!(english(&shown), words, "{line}");
         }
-        assert_eq!(show(None), "");
+        assert_eq!(backend(None), none());
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn the_cpu_fallback_line_names_the_method_in_the_window_language() {
+        crate::window_language::init_test_window();
+        let app = crate::AppWindow::new().expect("the testing backend creates a window");
+        let line = backend(Some(
+            "fusion backend: cpu — weighted-average has no GPU implementation",
+        ));
+        assert_eq!(
+            render(&app, &line),
+            "Processor (Soft transitions runs on it only)"
+        );
+
+        crate::window_language::apply(Some("qps"));
+        let shown = render(&app, &line);
+        assert!(!shown.contains("Soft transitions"), "{shown:?}");
+        assert!(!shown.contains("Processor"), "{shown:?}");
+    }
+
+    #[test]
+    fn an_adapter_name_holding_placeholder_syntax_is_shown_literally() {
+        let name = "{0} \u{dc}";
+        let shown = backend(Some(&format!(
+            "fusion backend: gpu — adapter selected: {name} (backend=Vulkan)"
+        )));
+        crate::window_language::init_test_window();
+        let app = crate::AppWindow::new().expect("the testing backend creates a window");
+        let plain = render(&app, &shown);
+        assert_eq!(plain, format!("Graphics card ({name})"));
+        crate::window_language::apply(Some("qps"));
+        let pseudo = render(&app, &shown);
+        assert_ne!(pseudo, plain);
+        assert_eq!(pseudo.matches(name).count(), 1, "{pseudo:?}");
+        assert_eq!(pseudo.matches("{0}").count(), 1, "{pseudo:?}");
     }
 
     #[test]
@@ -972,16 +1103,42 @@ mod tests {
             &CapNotes::default(),
             &CapNotes::default(),
             GIB,
-            DeviceState::Ready(GIB),
+            DeviceState::Ready(Some(GIB)),
             None,
             true,
         );
-        assert_eq!(v.note, VRAM_PENDING_NOTE);
+        assert_eq!(v.note, Text::new(TextKey::VramAfterRestart));
+        assert_eq!(english(&v.note), "Applies after restart.");
+    }
+
+    #[test]
+    fn a_ready_device_without_a_maximum_names_none_in_the_cap_row() {
+        let vram = default_view(DeviceState::Ready(None)).vram_cap;
+        assert_eq!(shown(&vram), ("", CapUnit::Gib));
+        assert!(vram.enabled && !vram.invalid);
+
+        let settings = PerformanceSettings {
+            max_vram: cap("6GiB"),
+            ..PerformanceSettings::default()
+        };
+        let stored = view_of(
+            &settings,
+            &CapNotes::default(),
+            48 * GIB,
+            DeviceState::Ready(None),
+        )
+        .vram_cap;
+        assert_eq!(
+            shown(&stored),
+            ("6", CapUnit::Gib),
+            "a cap is shown as stored"
+        );
     }
 
     #[test]
     fn device_state_maximum_is_known_only_after_a_probe() {
-        assert_eq!(DeviceState::Ready(GIB).maximum(), Some(GIB));
+        assert_eq!(DeviceState::Ready(Some(GIB)).maximum(), Some(GIB));
+        assert_eq!(DeviceState::Ready(None).maximum(), None);
         assert_eq!(DeviceState::NotProbed.maximum(), None);
         assert_eq!(DeviceState::NoAdapter.maximum(), None);
     }

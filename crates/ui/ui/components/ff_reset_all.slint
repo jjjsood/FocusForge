@@ -6,19 +6,22 @@
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFPressRipple } from "ff_press_ripple.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFResetAll inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
     in property <bool> enabled: false;
     callback clicked();
 
     height: ShellGeometry.reset-all-height;
     background: Theme.surface-overlay;
-    border-radius: Theme.radius-md;
+    border-radius: Theme.radius-field;
 
     area := TouchArea {
         enabled: root.enabled;
         accessible-role: button;
-        accessible-label: "Reset all";
+        accessible-label: @tr("Reset all, button" => "Reset all");
         accessible-enabled: root.enabled;
         width: 100%;
         height: 100%;
@@ -33,7 +36,7 @@ export component FFResetAll inherits Rectangle {
         pressed-x: area.pressed-x;
         pressed-y: area.pressed-y;
         enabled: root.enabled;
-        radius: Theme.radius-md;
+        radius: Theme.radius-field;
     }
 
     HorizontalLayout {
@@ -44,16 +47,18 @@ export component FFResetAll inherits Rectangle {
         Text {
             text: "\u{27F2}"; // ⟲
             color: root.enabled ? Theme.accent-default : Theme.text-disabled;
-            font-size: Theme.text-section.size;
+            font-size: Theme.text-pill.size;
             vertical-alignment: center;
         }
         Text {
-            text: "Reset all";
+            text: @tr("Reset all, button" => "Reset all");
             color: root.enabled ? Theme.accent-default : Theme.text-disabled;
-            font-size: Theme.text-section.size;
-            font-weight: Theme.text-section.weight;
-            letter-spacing: Theme.text-section.letter-spacing;
+            font-size: Theme.text-pill.size;
+            font-weight: Theme.text-pill.weight;
             vertical-alignment: center;
         }
+    }
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

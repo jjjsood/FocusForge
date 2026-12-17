@@ -17,6 +17,7 @@ use clap::Parser;
 use focusforge_gui::ThemeSheet;
 use focusforge_gui::bridge::Canvas;
 use focusforge_gui::live_stack::RangeField;
+use focusforge_gui::settings_panel::{self, LaunchSettings};
 use focusforge_gui::{AppController, AppWindow, Shell, Theme, bridge, job, picker, screenshot};
 use slint::ComponentHandle;
 use slint::wgpu_30::wgpu;
@@ -77,6 +78,19 @@ struct Args {
     /// order, one `open_paths` call per path.
     #[arg(long, action = clap::ArgAction::Append)]
     open: Vec<PathBuf>,
+    /// Opens FOLDER as one unsaved project and fuses it at once, as pressing
+    /// `Fuse stack` would. Saves no project file unless you save it. A folder
+    /// holding several stacks asks first and fuses only when opened as one
+    /// project.
+    #[arg(long, value_name = "FOLDER", conflicts_with_all = ["paths", "open", "fuse_tabs"])]
+    fuse: Option<PathBuf>,
+    /// The fusion algorithm of the `--fuse` run.
+    #[arg(long, value_name = "ID", requires = "fuse")]
+    algorithm: Option<String>,
+    /// Sets a parameter of the `--fuse` run, repeatable. A repeated key is
+    /// last-wins.
+    #[arg(long, value_name = "KEY=VALUE", requires = "fuse")]
+    set: Vec<String>,
     /// Read and write `<DIR>/focusforge/settings.toml` -- recent projects,
     /// appearance, input map, export choice and performance -- instead of
     /// the one in the platform config directory.
@@ -95,6 +109,10 @@ struct Args {
         value_parser = ["idle", "checking", "up-to-date", "newer", "skipped", "failed", "save-error"]
     )]
     about_preview: Option<String>,
+    /// Shows the window in this language instead of the system language:
+    /// `en`, `de`, `fr`, `es`, `it` or the pseudo-language `qps`.
+    #[arg(long, hide = true, value_name = "CODE")]
+    language: Option<String>,
     /// Opens the settings modal on the named section at startup:
     /// `performance`, `appearance`, `storage`, `input-map`, `diagnostics` or `about`.
     #[arg(long)]
@@ -242,8 +260,8 @@ struct Args {
     #[arg(long)]
     frame_remove_warning: Option<usize>,
     /// Presses `Export image` on the active tab's current row once the opened
-    /// frames or project (positional paths or `--open`) have settled and every
-    /// `--fuse-tabs` run has settled, confirming with the proposed destination
+    /// frames or project (`--fuse`, positional paths or `--open`) have settled
+    /// and every `--fuse` or `--fuse-tabs` run has settled, confirming with the proposed destination
     /// -- a real export through `AppController`/`job::export_position`, not
     /// `--export-dialog-preview`'s literal text, for inspecting an actual
     /// refusal (or a real success) with no click sequence. `--save-active-project`
@@ -308,6 +326,7 @@ const TOOLBAR_STATES: [&str; 5] = ["idle", "running", "paused", "cancelling", "f
 /// worker behind it, for inspecting the writing/refused states no click
 /// sequence quickly reaches.
 fn apply_export_dialog_preview(app: &AppWindow, spec: &str) {
+    use focusforge_gui::entry::ProjectError;
     use focusforge_gui::job::ExportFormat;
     // `ready`, `ready-png`, `ready-jpeg`, `ready-dng`, `ready-menu` (TIFF
     // compression list open), `writing`, `refused` or `refused-format` (a
@@ -330,19 +349,27 @@ fn apply_export_dialog_preview(app: &AppWindow, spec: &str) {
     app.global::<Shell>().set_export_stage(stage.into());
     app.global::<Shell>()
         .set_export_can_locate(!(stage == "refused" && variant == "format"));
-    let lines: Vec<slint::SharedString> = if stage == "refused" && variant == "format" {
-        vec![
-            "JPEG can't be bigger than 65,535 pixels on a side. This image is 70,000 × 40,000."
-                .into(),
-        ]
-    } else if stage == "refused" {
-        vec![
-            "mantis_014.tif — missing".into(),
-            "mantis_037.tif — changed since this checkpoint was fused".into(),
-        ]
-    } else {
-        Vec::new()
-    };
+    let refusal = (stage == "refused").then(|| {
+        job::ExportError::Project(if variant == "format" {
+            ProjectError::ExportTooLarge {
+                path: PathBuf::from("mantis_stacked.jpg"),
+                format: "jpeg".into(),
+                width: 70_000,
+                height: 40_000,
+                limit: 65_535,
+            }
+        } else {
+            ProjectError::ExportSourcesUnavailable {
+                path: PathBuf::from("mantis_stacked.tif"),
+                detail: "missing: mantis_014.tif\nchanged: mantis_037.tif".into(),
+            }
+        })
+    });
+    let lines: Vec<slint::SharedString> = refusal
+        .iter()
+        .flat_map(job::export_refusal_lines)
+        .map(|line| focusforge_gui::texts::render(app, &line).into())
+        .collect();
     app.global::<Shell>()
         .set_export_refusal_lines(slint::ModelRc::new(slint::VecModel::from(lines)));
 }
@@ -468,6 +495,70 @@ fn start_fuse_tabs_timer(
     *slot.borrow_mut() = Some(timer);
 }
 
+/// What `--fuse` starts, `None` without the flag. The error is the message
+/// that refuses the launch.
+fn fuse_launch(args: &Args) -> Result<Option<LaunchSettings>, String> {
+    let Some(folder) = &args.fuse else {
+        return Ok(None);
+    };
+    if !folder.is_dir() {
+        return Err(format!("--fuse expects a folder, got {}", folder.display()));
+    }
+    settings_panel::launch_settings(args.algorithm.as_deref(), &args.set).map(Some)
+}
+
+/// Presses `Fuse stack` for `--fuse` once its folder, and the answer to any
+/// grouping question, have loaded (`open_timer` is the load timer). The press
+/// is made only when exactly one tab was added: a refused open adds none and
+/// an `N projects` answer adds several.
+fn start_fuse_folder_timer(
+    app_weak: slint::Weak<AppWindow>,
+    controller: Arc<Mutex<AppController>>,
+    slot: &Rc<RefCell<Option<slint::Timer>>>,
+    launch: LaunchSettings,
+    open_timer: &Rc<RefCell<Option<slint::Timer>>>,
+    export_gate: &ExportGate,
+) {
+    let timer_slot = slot.clone();
+    let open_timer = open_timer.clone();
+    let presses_left = export_gate.fuse_presses_left.clone();
+    presses_left.set(true);
+    let tabs_before = controller.lock().unwrap().project_tabs().len();
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, job::POLL, move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let press = {
+            let mut controller = controller.lock().unwrap();
+            if controller.load_in_flight()
+                || controller.pending_question().is_some()
+                || open_timer
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(slint::Timer::running)
+            {
+                return;
+            }
+            let one_new_tab = controller.project_tabs().len() == tabs_before + 1;
+            if one_new_tab {
+                controller.choose_launch_settings(&launch.algorithm, &launch.settings);
+            }
+            // A disabled button takes no press.
+            one_new_tab && controller.fuse_enabled()
+        };
+        if press {
+            // The button's own callback, so the run is armed as a click arms it.
+            app.global::<Shell>().invoke_fuse_requested();
+        }
+        presses_left.set(false);
+        if let Some(t) = timer_slot.borrow().as_ref() {
+            t.stop();
+        }
+    });
+    *slot.borrow_mut() = Some(timer);
+}
+
 /// Presses the remove control of frame `index` once every `--open` load has
 /// settled (`open_timer` is the load timer starting them), so the press acts
 /// on the last-opened project and raises its frame-set warning. With nothing
@@ -547,8 +638,12 @@ fn start_jog_press_timer(
 }
 
 /// The first load a launch starts and the `--open` paths queued behind it:
-/// the positional paths together, else the first `--open` path alone.
+/// the `--fuse` folder, else the positional paths together, else the first
+/// `--open` path alone.
 fn startup_loads(args: &Args) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    if let Some(folder) = &args.fuse {
+        return Some((vec![folder.clone()], Vec::new()));
+    }
     if !args.paths.is_empty() {
         return Some((args.paths.clone(), args.open.clone()));
     }
@@ -556,8 +651,8 @@ fn startup_loads(args: &Args) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
     Some((vec![first.clone()], rest.to_vec()))
 }
 
-/// Whether `--export-active-row` has a load to wait for: positional paths or
-/// `--open`.
+/// Whether `--export-active-row` has a load to wait for: `--fuse`, positional
+/// paths or `--open`.
 fn export_active_row_runs(args: &Args) -> bool {
     args.export_active_row && startup_loads(args).is_some()
 }
@@ -1330,14 +1425,18 @@ fn run_window<T: ComponentHandle + 'static>(
     exit_code.get()
 }
 
-/// `<DIR>/focusforge` when `--config-dir` was given (mirroring what
-/// `directories::ProjectDirs` itself would resolve for the application),
-/// else `input_config::default_config_dir()`.
-fn resolve_config_dir(args: &Args) -> Option<PathBuf> {
-    args.config_dir
-        .clone()
-        .map(|dir| dir.join("focusforge"))
-        .or_else(focusforge_gui::input_config::default_config_dir)
+/// The folders a start uses. `--config-dir` names the settings folder as
+/// `<DIR>/focusforge`; without it the default location's pointer is followed.
+fn resolve_start(args: &Args) -> focusforge_gui::storage_start::StartFolders {
+    let explicit = args.config_dir.as_ref().map(|dir| dir.join("focusforge"));
+    let default = focusforge_gui::input_config::default_config_dir();
+    focusforge_gui::storage_start::start_folders(&focusforge_gui::storage_start::StartInputs {
+        explicit_config: explicit.as_deref(),
+        default_config: default.as_deref(),
+        data_dir: focusforge_diagnostics::data_dir_from_env().as_deref(),
+        data_dir_pinned: std::env::var_os("FOCUSFORGE_DATA_DIR").is_some(),
+        read_back: focusforge_gui::storage_start::read_file,
+    })
 }
 
 /// Loads the input table, prints every refusal once on stderr, writes the
@@ -1348,10 +1447,11 @@ fn install_input_table(
     controller: &std::sync::Arc<std::sync::Mutex<focusforge_gui::AppController>>,
     app: &AppWindow,
     args: &Args,
+    config_dir: Option<PathBuf>,
 ) {
     use focusforge_gui::input_config;
 
-    let Some(config_dir) = resolve_config_dir(args) else {
+    let Some(config_dir) = config_dir else {
         tracing::warn!(
             "could not resolve a config directory -- starting on the input map defaults"
         );
@@ -1386,29 +1486,41 @@ fn install_input_table(
     }
 }
 
-fn apply_appearance_preview(app: &AppWindow, preview: Option<AppearancePreview>) {
-    let (presentation, menu_open, menu_focused, menu_disabled, save_error) = match preview {
-        Some(AppearancePreview::Focus) => ("list", false, true, false, ""),
-        Some(AppearancePreview::Open) => ("image-list", true, false, false, ""),
-        Some(AppearancePreview::Disabled) => ("image-list", false, false, true, ""),
-        Some(AppearancePreview::SaveError) => (
-            "image-list",
-            false,
-            false,
-            false,
-            "Couldn't save settings.toml: Permission denied (os error 13)",
-        ),
-        Some(AppearancePreview::Default) | None => ("image-list", false, false, false, ""),
+fn apply_appearance_preview(
+    app: &AppWindow,
+    controller: &mut AppController,
+    preview: Option<AppearancePreview>,
+) {
+    let (presentation, menu_open, menu_focused, menu_disabled) = match preview {
+        Some(AppearancePreview::Focus) => ("list", false, true, false),
+        Some(AppearancePreview::Open) => ("image-list", true, false, false),
+        Some(AppearancePreview::Disabled) => ("image-list", false, false, true),
+        Some(AppearancePreview::SaveError | AppearancePreview::Default) | None => {
+            ("image-list", false, false, false)
+        }
     };
+    let save_error = matches!(preview, Some(AppearancePreview::SaveError)).then(|| {
+        let error = focusforge_gui::settings::WriteError::Write {
+            path: focusforge_gui::settings::FILE_NAME.into(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Permission denied (os error 13)",
+            ),
+        };
+        focusforge_gui::texts::render(app, &error.text())
+    });
     app.global::<Shell>()
         .set_appearance_presentation(presentation.into());
+    if menu_open {
+        controller.toggle_appearance_menu();
+    }
     app.global::<Shell>().set_appearance_menu_open(menu_open);
     app.global::<Shell>()
         .set_appearance_menu_focused(menu_focused);
     app.global::<Shell>()
         .set_appearance_menu_disabled(menu_disabled);
     app.global::<Shell>()
-        .set_appearance_save_error(save_error.into());
+        .set_appearance_save_error(save_error.unwrap_or_default().into());
 }
 
 #[cfg(feature = "theme-sheet")]
@@ -1535,11 +1647,13 @@ fn fill_stage_sheet(sheet: &ThemeSheet) {
 fn install_diagnostics(
     controller: &std::sync::Arc<std::sync::Mutex<focusforge_gui::AppController>>,
     app: &AppWindow,
+    start: &focusforge_gui::storage_start::StartFolders,
 ) {
-    controller
-        .lock()
-        .unwrap()
-        .set_diagnostics_dirs(focusforge_diagnostics::data_dir_from_env());
+    controller.lock().unwrap().set_diagnostics_folders(
+        focusforge_diagnostics::data_dir_from_env(),
+        start.diagnostics.log_dir.clone(),
+        start.diagnostics.crash_dir.clone(),
+    );
     let _ = controller.lock().unwrap().start_manifest_scan();
     focusforge_gui::bridge::push_diagnostics_view(app, controller);
 }
@@ -1553,9 +1667,9 @@ fn install_diagnostics(
 fn install_recent(
     controller: &std::sync::Arc<std::sync::Mutex<focusforge_gui::AppController>>,
     app: &AppWindow,
-    args: &Args,
+    config_dir: Option<PathBuf>,
 ) {
-    let Some(config_dir) = resolve_config_dir(args) else {
+    let Some(config_dir) = config_dir else {
         let mut controller = controller.lock().unwrap();
         controller.install_performance(
             focusforge_gui::performance_settings::PerformanceSettings::default(),
@@ -1868,20 +1982,22 @@ fn main() -> ExitCode {
     if let Some(code) = focusforge_diagnostics::run_monitor() {
         return ExitCode::from(code as u8);
     }
+    let args = Args::try_parse().unwrap_or_else(|error| {
+        attach_parent_console();
+        error.exit()
+    });
+    let start = resolve_start(&args);
     // Held across `run`, so what it buffers is flushed as it drops here.
     let _diagnostics = focusforge_diagnostics::init(&focusforge_diagnostics::Options {
-        data_dir: focusforge_diagnostics::data_dir_from_env(),
+        log_dir: start.diagnostics.log_dir.clone(),
+        crash_dir: start.diagnostics.crash_dir.clone(),
         verbosity: 0,
     });
     // The earliest point a forced crash is observable: `init` is what
     // installs the hook that reports it.
     focusforge_diagnostics::force_crash("startup");
 
-    let args = Args::try_parse().unwrap_or_else(|error| {
-        attach_parent_console();
-        error.exit()
-    });
-    let result = run(&args, launch_tokens);
+    let result = run(&args, launch_tokens, &start);
     focusforge_gui::bridge::finish_input_trace();
     result
 }
@@ -1892,7 +2008,11 @@ fn main() -> ExitCode {
 /// for what it buffers to reach disk. Exit codes: 0 for a window closed
 /// normally, 1 for a failure while opening one, 2 for a refused argument, 3
 /// for a session ended because the graphics device was lost.
-fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
+fn run(
+    args: &Args,
+    launch_tokens: LaunchTokens,
+    start: &focusforge_gui::storage_start::StartFolders,
+) -> ExitCode {
     #[cfg(not(feature = "theme-sheet"))]
     if args.theme_sheet {
         tracing::error!(
@@ -1934,15 +2054,27 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
         tracing::error!("{refusal}");
         return ExitCode::from(2);
     }
+    let fuse_launch = match fuse_launch(args) {
+        Ok(launch) => launch,
+        Err(refusal) => {
+            tracing::error!("{refusal}");
+            return ExitCode::from(2);
+        }
+    };
 
     // Built before `select_backend`: the drop route (`bridge::DropHandler`)
     // installs on the `BackendSelector` chain before any window exists, and
     // needs the same renderer cell every other open path feeds.
-    let mut controller_state = AppController::with_capture_config_dir(
-        args.capture_config_dir
-            .clone()
-            .or_else(focusforge_diagnostics::config_dir_from_env),
-    );
+    let mut controller_state =
+        AppController::with_capture_config_dir(focusforge_gui::storage_start::rig_folder(
+            args.capture_config_dir.as_deref(),
+            focusforge_diagnostics::config_dir_from_variable().as_deref(),
+            start.settings_dir.as_deref(),
+        ));
+    controller_state.set_default_settings_folder(start.default_dir.clone());
+    controller_state.install_working_folder(start.settings_dir.as_deref());
+    controller_state.publish_start_outcomes(&start.outcomes);
+    controller_state.run_pending_clear();
     let removed = controller_state.remove_orphaned_stores();
     if removed > 0 {
         tracing::info!(
@@ -1979,7 +2111,14 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
     let code = if args.theme_sheet {
         run_sheet(args, &inspection)
     } else {
+        let saved_language = start
+            .settings_dir
+            .as_deref()
+            .map(focusforge_gui::appearance_settings::load_language)
+            .unwrap_or_default();
         let app = AppWindow::new().expect("failed to instantiate AppWindow");
+        let running_language =
+            focusforge_gui::window_language::start(args.language.as_deref(), saved_language);
         *app_handle.borrow_mut() = Some(app.as_weak());
         app.global::<Shell>().set_drop_unavailable(drop_unavailable);
         let focusforge_gui::bridge::Installed {
@@ -1992,10 +2131,20 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
         let _ = &toast_timer;
         let _ = &preview_timer;
 
-        install_input_table(&controller, &app, args);
-        apply_appearance_preview(&app, args.appearance_preview);
-        install_recent(&controller, &app, args);
-        install_diagnostics(&controller, &app);
+        {
+            let mut controller = controller.lock().unwrap();
+            controller.install_language(saved_language);
+            controller.install_window_language(running_language, sys_locale::get_locale());
+            bridge::push_language_row(&app, &controller);
+        }
+        install_input_table(&controller, &app, args, start.settings_dir.clone());
+        apply_appearance_preview(
+            &app,
+            &mut controller.lock().unwrap(),
+            args.appearance_preview,
+        );
+        install_recent(&controller, &app, start.settings_dir.clone());
+        install_diagnostics(&controller, &app, start);
         bridge::install_crash_notice(&controller, &app, &toast_timer);
         match &args.about_preview {
             // The check reports through the sink and needs no join.
@@ -2172,7 +2321,7 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
             }
             if let Some(name) = &args.rig_profile {
                 if let Err(err) = controller.select_rig_profile(name) {
-                    tracing::warn!("--rig-profile {name}: {err}");
+                    tracing::warn!("--rig-profile {name}: {err:?}");
                 } else {
                     if args.rig_connect {
                         controller.connect_rig();
@@ -2269,6 +2418,17 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
                 &export_gate,
             );
         }
+        let fuse_folder_timer: Rc<RefCell<Option<slint::Timer>>> = Rc::default();
+        if let Some(launch) = fuse_launch {
+            start_fuse_folder_timer(
+                app.as_weak(),
+                controller.clone(),
+                &fuse_folder_timer,
+                launch,
+                &open_wait_timer,
+                &export_gate,
+            );
+        }
 
         run_window(
             app,
@@ -2286,6 +2446,7 @@ fn run(args: &Args, launch_tokens: LaunchTokens) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use focusforge_core::registry;
 
     /// `count` of the mantis-64 frames copied into `<parent>/<name>`.
     fn mantis_folder(parent: &Path, name: &str, count: usize) -> PathBuf {
@@ -2384,6 +2545,17 @@ mod tests {
         assert!(!help.contains("about-preview"), "{help}");
     }
 
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn language_flag_parses_and_stays_out_of_the_help() {
+        use clap::CommandFactory;
+
+        let args = Args::try_parse_from(["focusforge-gui", "--language", "fr"]).unwrap();
+        assert_eq!(args.language.as_deref(), Some("fr"));
+        let help = Args::command().render_long_help().to_string();
+        assert!(!help.contains("--language"), "{help}");
+    }
+
     #[test]
     fn newer_setup_keeps_a_queued_older_teardown_stale() {
         let generation = std::cell::Cell::new(0);
@@ -2400,7 +2572,7 @@ mod tests {
     /// that tab instead of landing on the first one, which ignores it.
     #[test]
     fn fuse_tabs_press_for_a_later_open_waits_for_that_tab() {
-        i_slint_backend_testing::init_no_event_loop();
+        focusforge_gui::window_language::init_test_window();
         // Declared before the window, whose callbacks keep the controller and
         // its mapped frames alive: a mapped file cannot be removed on Windows.
         let dir = tempfile::tempdir().unwrap();
@@ -2473,7 +2645,7 @@ mod tests {
     /// last one has loaded and then act on that tab, not on the first.
     #[test]
     fn frame_remove_press_waits_for_every_queued_open() {
-        i_slint_backend_testing::init_no_event_loop();
+        focusforge_gui::window_language::init_test_window();
         let app = AppWindow::new().unwrap();
         app.window().set_size(slint::PhysicalSize::new(1440, 900));
         let dir = tempfile::tempdir().unwrap();
@@ -2528,6 +2700,272 @@ mod tests {
             "the last-opened tab lost frame 1"
         );
         assert_eq!(frames(&mut controller, 0), 3, "the first tab is untouched");
+    }
+
+    type TimerSlot = Rc<RefCell<Option<slint::Timer>>>;
+
+    /// A window opening `folder` with the `--fuse` timer waiting on it, as
+    /// `run` starts them; scratch files go under `root`. The caller keeps
+    /// the last value alive for as long as the window.
+    fn launch_fuse(
+        root: &Path,
+        folder: PathBuf,
+        algorithm: &str,
+        settings: &[(&str, &str)],
+    ) -> (
+        AppWindow,
+        Arc<Mutex<AppController>>,
+        TimerSlot,
+        ExportGate,
+        impl Sized + use<>,
+    ) {
+        let app = AppWindow::new().unwrap();
+        app.window().set_size(slint::PhysicalSize::new(1440, 900));
+        let mut state = AppController::new();
+        state.set_scratch_root_for_test(root.join("scratch"));
+        let controller = Arc::new(Mutex::new(state));
+        let canvas: Rc<RefCell<Canvas>> = Rc::new(RefCell::new(Canvas::default()));
+        let installed = bridge::install(
+            &app,
+            controller.clone(),
+            canvas.clone(),
+            Rc::new(RefCell::new(None)),
+        );
+        controller.lock().unwrap().open_paths(&[folder]);
+        let open_slot = TimerSlot::default();
+        bridge::start_load_timer(
+            app.as_weak(),
+            controller.clone(),
+            canvas,
+            &open_slot,
+            Vec::new(),
+        );
+        let slot = TimerSlot::default();
+        let gate = ExportGate::default();
+        start_fuse_folder_timer(
+            app.as_weak(),
+            controller.clone(),
+            &slot,
+            LaunchSettings {
+                algorithm: algorithm.to_string(),
+                settings: settings
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+            },
+            &open_slot,
+            &gate,
+        );
+        (app, controller, slot, gate, (installed, open_slot))
+    }
+
+    fn default_algorithm() -> &'static str {
+        registry::default_stack().unwrap().id()
+    }
+
+    fn project_files(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(project_files(&path));
+            } else if path.extension().is_some_and(|ext| ext == "ffp") {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn fuse_flag_fuses_a_one_stack_folder_without_writing_a_project() {
+        focusforge_gui::window_language::init_test_window();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = mantis_folder(dir.path(), "stack", 3);
+        let (app, controller, slot, gate, _alive) =
+            launch_fuse(dir.path(), folder, default_algorithm(), &[]);
+        assert!(
+            gate.fuse_presses_left.get(),
+            "an export waits for the press"
+        );
+
+        pump_until_settled(&app, &controller, &[&slot]);
+
+        assert!(!gate.fuse_presses_left.get());
+        let controller = controller.lock().unwrap();
+        let tabs = controller.project_tabs();
+        assert_eq!(tabs.len(), 1);
+        assert!(tabs[0].unsaved);
+        assert!(
+            controller.pending_divergence().is_some(),
+            "the run finished and parked at its Keep question"
+        );
+        let request = controller.job_request_for(0).unwrap();
+        assert_eq!(request.fuse_id, default_algorithm());
+        assert_eq!(project_files(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn fuse_flag_applies_the_chosen_algorithm_and_settings() {
+        use focusforge_core::params::{ParamKind, ParamValue};
+
+        focusforge_gui::window_language::init_test_window();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = mantis_folder(dir.path(), "stack", 3);
+        let (algorithm, desc, text) = registry::stack_algorithms()
+            .into_iter()
+            .filter(|algorithm| algorithm.id() != default_algorithm())
+            .find_map(|algorithm| {
+                algorithm.params().iter().find_map(|desc| {
+                    let text = match (&desc.kind, &desc.default) {
+                        (ParamKind::Bool, ParamValue::Bool(on)) => (!on).to_string(),
+                        (ParamKind::Int { min, .. }, ParamValue::Int(v)) if min != v => {
+                            min.to_string()
+                        }
+                        (ParamKind::Float { min, .. }, ParamValue::Float(v)) if min != v => {
+                            min.to_string()
+                        }
+                        _ => return None,
+                    };
+                    Some((algorithm, desc, text))
+                })
+            })
+            .expect("a non-default algorithm has a parameter that can leave its default");
+        let crop = focusforge_core::project::params_for(algorithm)
+            .iter()
+            .any(|d| d.id == "auto-crop" && d.default == ParamValue::Bool(true));
+        let (app, controller, slot, _gate, _alive) = launch_fuse(
+            dir.path(),
+            folder,
+            algorithm.id(),
+            &[
+                (desc.id.as_str(), text.as_str()),
+                ("auto-crop", if crop { "false" } else { "true" }),
+            ],
+        );
+
+        pump_until_settled(&app, &controller, &[&slot]);
+
+        let request = controller.lock().unwrap().job_request_for(0).unwrap();
+        assert_eq!(request.fuse_id, algorithm.id());
+        assert_eq!(
+            request.fuse_values.get(&desc.id),
+            Some(&ParamValue::parse(desc, &text).unwrap())
+        );
+        assert_eq!(request.crop, !crop, "a project key reaches the project map");
+    }
+
+    #[test]
+    fn fuse_flag_waits_for_the_grouping_answer() {
+        use focusforge_gui::entry::OpenAs;
+
+        focusforge_gui::window_language::init_test_window();
+        for answer in [OpenAs::OneProject, OpenAs::NProjects] {
+            let dir = tempfile::tempdir().unwrap();
+            let both = dir.path().join("both");
+            std::fs::create_dir(&both).unwrap();
+            mantis_folder(&both, "first", 3);
+            mantis_folder(&both, "second", 3);
+            let (app, controller, slot, _gate, _alive) =
+                launch_fuse(dir.path(), both, default_algorithm(), &[]);
+            let started = std::time::Instant::now();
+            while controller.lock().unwrap().pending_question().is_none() {
+                i_slint_backend_testing::mock_elapsed_time(job::POLL);
+                controller.lock().unwrap().settle_open();
+                assert!(started.elapsed() < Duration::from_secs(120), "no question");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..5 {
+                i_slint_backend_testing::mock_elapsed_time(job::POLL);
+            }
+            assert!(slot.borrow().as_ref().is_some_and(slint::Timer::running));
+            assert!(controller.lock().unwrap().project_tabs().is_empty());
+            assert!(!controller.lock().unwrap().work_pending());
+
+            let load = controller.lock().unwrap().answer_question(answer);
+            load.expect("the answer starts a load").join().unwrap();
+            pump_until_settled(&app, &controller, &[&slot]);
+
+            let mut controller = controller.lock().unwrap();
+            let tabs = controller.project_tabs().len();
+            let ran = |controller: &AppController| {
+                controller.pending_divergence().is_some() || controller.checkpoint_count() > Some(0)
+            };
+            if answer == OpenAs::OneProject {
+                assert_eq!(tabs, 1);
+                assert!(ran(&controller), "the merged tab fused");
+            } else {
+                assert_eq!(tabs, 2);
+                for tab in 0..tabs {
+                    controller.select_project(tab);
+                    assert!(!ran(&controller), "tab {tab} must not fuse");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fuse_flag_on_an_empty_folder_refuses_and_starts_nothing() {
+        focusforge_gui::window_language::init_test_window();
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let (app, controller, slot, gate, _alive) =
+            launch_fuse(dir.path(), empty, default_algorithm(), &[]);
+
+        pump_until_settled(&app, &controller, &[&slot]);
+
+        assert!(!gate.fuse_presses_left.get());
+        let controller = controller.lock().unwrap();
+        assert!(controller.last_refusal().is_some());
+        assert!(controller.project_tabs().is_empty());
+        assert!(!controller.work_pending());
+    }
+
+    /// `Fuse stack` is disabled below two frames, so there is nothing to press.
+    #[test]
+    fn fuse_flag_presses_nothing_on_a_single_frame() {
+        focusforge_gui::window_language::init_test_window();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = mantis_folder(dir.path(), "one", 1);
+        let (app, controller, slot, _gate, _alive) =
+            launch_fuse(dir.path(), folder, default_algorithm(), &[]);
+
+        pump_until_settled(&app, &controller, &[&slot]);
+
+        let controller = controller.lock().unwrap();
+        assert_eq!(controller.project_tabs().len(), 1);
+        assert_eq!(controller.checkpoint_count(), Some(0));
+        assert!(controller.pending_divergence().is_none());
+        assert_eq!(controller.job_view(), AppController::new().job_view());
+    }
+
+    #[test]
+    fn fuse_flag_parse_rules() {
+        use clap::CommandFactory;
+        use clap::error::ErrorKind;
+
+        let kind = |args: &[&str]| parse(args).err().expect("refused").kind();
+        for args in [["--algorithm", "x"], ["--set", "a=1"]] {
+            assert_eq!(kind(&args), ErrorKind::MissingRequiredArgument, "{args:?}");
+        }
+        for args in [
+            &["--fuse", "d", "a.tif"][..],
+            &["--fuse", "d", "--open", "e"],
+            &["--fuse", "d", "--fuse-tabs", "0"],
+        ] {
+            assert_eq!(kind(args), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+        let args = parse(&["--fuse", "d", "--export-active-row"]).unwrap();
+        assert_eq!(startup_loads(&args), Some((paths(&["d"]), Vec::new())));
+        assert!(export_active_row_runs(&args));
+
+        let help = Args::command().render_long_help().to_string();
+        let entry = help
+            .split_once("--fuse <FOLDER>")
+            .expect("--fuse is listed with its value name")
+            .1;
+        let entry = entry.split("\n      --").next().unwrap();
+        assert!(entry.contains("Saves no project file"), "{entry}");
     }
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
@@ -2745,7 +3183,7 @@ mod tests {
 
     #[test]
     fn export_preview_names_a_fusion_method() {
-        i_slint_backend_testing::init_no_event_loop();
+        focusforge_gui::window_language::init_test_window();
         let app = AppWindow::new().unwrap();
         let methods: Vec<&str> = focusforge_core::registry::stack_algorithms()
             .iter()
@@ -2760,6 +3198,51 @@ mod tests {
                 "{method:?} in {context:?} is not a registered display name ({methods:?})"
             );
             assert!(!context.contains("ORB"), "{context:?}");
+        }
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn export_preview_refusals_match_the_live_export() {
+        use focusforge_core::project::ProjectError;
+        use slint::Model as _;
+
+        focusforge_gui::window_language::init_test_window();
+        let app = AppWindow::new().unwrap();
+        let too_large = ProjectError::ExportTooLarge {
+            path: PathBuf::from("mantis.jpg"),
+            format: "jpeg".into(),
+            width: 70_000,
+            height: 40_000,
+            limit: 65_535,
+        };
+        let unavailable = ProjectError::ExportSourcesUnavailable {
+            path: PathBuf::from("mantis.tif"),
+            detail: "missing: mantis_014.tif\nchanged: mantis_037.tif".into(),
+        };
+        let size_line =
+            "JPEG can't be bigger than 65,535 pixels on a side. This image is 70,000 × 40,000.";
+        for (spec, error, expected) in [
+            (
+                "refused",
+                unavailable,
+                &["mantis_014.tif — missing", "mantis_037.tif — changed"][..],
+            ),
+            ("refused-format", too_large, &[size_line][..]),
+        ] {
+            apply_export_dialog_preview(&app, spec);
+            let shown: Vec<String> = app
+                .global::<Shell>()
+                .get_export_refusal_lines()
+                .iter()
+                .map(String::from)
+                .collect();
+            assert_eq!(shown, expected, "{spec}");
+            let live: Vec<String> = job::export_refusal_lines(&job::ExportError::Project(error))
+                .iter()
+                .map(|line| focusforge_gui::texts::render(&app, line))
+                .collect();
+            assert_eq!(shown, live, "{spec}");
         }
     }
 }

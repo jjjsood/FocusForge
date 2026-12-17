@@ -9,7 +9,7 @@ import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
 import { FFManifestList, FFManifestRow } from "../../components/ff_manifest_list.slint";
 import { FFToggle } from "../../components/ff_toggle.slint";
-import { FFTextField } from "../../components/ff_text_field.slint";
+import { FFFolderField } from "../../components/ff_folder_field.slint";
 import { FFProgressBar } from "../../components/ff_progress_bar.slint";
 import { FFButton } from "../../components/ff_button.slint";
 import { FFSettingsSection } from "../../components/ff_settings_section.slint";
@@ -22,8 +22,6 @@ import { Shell } from "../../shell_state.slint";
 export { FFManifestRow }
 
 export component FFDiagnosticsPanel inherits Rectangle {
-    property <string> destination: Shell.diagnostics-destination;
-
     property <bool> is-writing: Shell.diagnostics-status == "writing";
     property <string> message-tone: Shell.diagnostics-status == "written"
         ? "success"
@@ -31,10 +29,6 @@ export component FFDiagnosticsPanel inherits Rectangle {
     property <string> field-tone: (Shell.diagnostics-status == "existing-file" || Shell.diagnostics-status == "failed")
         ? "warning"
         : "neutral";
-
-    // A user edit replaces the field's text binding; this puts the
-    // controller's destination back after every change.
-    changed destination => { dest-field.take-pushed-text(); }
 
     VerticalLayout {
         VerticalLayout {
@@ -46,7 +40,7 @@ export component FFDiagnosticsPanel inherits Rectangle {
             vertical-stretch: 1;
 
             FFSettingsSection {
-                heading: "DIAGNOSTICS";
+                heading: @tr("Diagnostics tab, section heading" => "Diagnostics");
                 spacing: Theme.space-1;
 
                 FFManifestList {
@@ -61,12 +55,12 @@ export component FFDiagnosticsPanel inherits Rectangle {
                 }
 
                 FFSettingsRow {
-                    label: "Include crash memory dumps";
+                    label: @tr("Diagnostics tab, row label" => "Include crash memory dumps");
                     align-end: true;
                     divider: false;
 
                     FFToggle {
-                        name: "Include crash memory dumps";
+                        name: @tr("Diagnostics tab, switch name" => "Include crash memory dumps");
                         on: Shell.diagnostics-include-minidumps;
                         disabled: Shell.diagnostics-busy;
                         toggled => { Shell.diagnostics-minidumps-toggled(!Shell.diagnostics-include-minidumps); }
@@ -74,7 +68,7 @@ export component FFDiagnosticsPanel inherits Rectangle {
                 }
 
                 FFStatusText {
-                    text: "May contain private data.";
+                    text: @tr("Diagnostics tab, warning" => "May contain private data.");
                     tone: "warning";
                     wrap: word-wrap;
                     opacity: Shell.diagnostics-include-minidumps ? 1.0 : 0.0;
@@ -84,21 +78,21 @@ export component FFDiagnosticsPanel inherits Rectangle {
             FFDivider { }
 
             FFRowLabel {
-                label-text: "Save to";
+                label-text: @tr("Diagnostics tab, field label" => "Save to");
 
-                // The field grows by 2 px on every edge when emphasised; its
-                // slot keeps the unemphasised height.
                 Rectangle {
                     height: ShellGeometry.field-height;
 
-                    dest-field := FFTextField {
-                        x: (parent.width - self.width) / 2;
+                    dest-field := FFFolderField {
                         y: (parent.height - self.height) / 2;
+                        width: parent.width;
+                        height: self.preferred-height;
                         text: Shell.diagnostics-destination;
                         enabled: !Shell.diagnostics-busy;
                         tone: root.field-tone;
-                        field-width: parent.width;
+                        choose-name: @tr("Diagnostics tab, button name" => "Choose the folder for the support file");
                         edited(text) => { Shell.diagnostics-destination-edited(text); }
+                        choose-requested => { Shell.diagnostics-folder-requested(); }
                     }
                 }
             }
@@ -133,11 +127,12 @@ export component FFDiagnosticsPanel inherits Rectangle {
 
             bundle-primary := FFButton {
                 kind: "primary";
-                compact: true;
                 has-icon: true;
                 icon-source: @image-url("../../../../../assets/icons/download.svg");
                 text: Shell.diagnostics-primary-label;
                 enabled: !Shell.diagnostics-busy && !Shell.diagnostics-loading;
+                tooltip: Shell.diagnostics-status == "existing-file" ? @tr("Diagnostics, button tooltip" => "Overwrite the file at the destination")
+                    : @tr("Diagnostics, button tooltip" => "Write the support file to the destination");
                 clicked => { Shell.diagnostics-primary-clicked(); }
             }
         }

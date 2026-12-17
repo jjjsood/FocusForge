@@ -1,51 +1,87 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// A two-row read-out band: SUMMARY at the left, then an ENTERED and a
-// CALCULATED row of caption-over-value cells.
+// A two-row read-out band: "Summary" at the left, then an "Entered" and a
+// "Calculated" row of caption-over-value cells.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFRowText } from "ff_row_text.slint";
 
 export struct SummaryCell {
     caption: string,
     value: string,
 }
 
-component SummaryRow inherits Rectangle {
+component SummaryRowTitle inherits Rectangle {
     in property <string> title;
-    in property <[SummaryCell]> cells;
+    out property <length> title-width: title-text.preferred-width;
 
-    Text {
-        x: ShellGeometry.summary-title-x;
+    width: title-text.preferred-width;
+
+    title-text := Text {
+        width: self.preferred-width;
         height: 100%;
         text: root.title;
-        color: Theme.text-secondary;
-        font-size: Theme.text-section.size;
-        font-weight: Theme.text-section.weight;
+        color: Theme.text-primary;
+        font-size: Theme.text-section-title.size;
+        font-weight: Theme.text-section-title.weight;
         vertical-alignment: center;
     }
-    for cell[i] in root.cells: VerticalLayout {
-        x: ShellGeometry.summary-cells-x + i * ShellGeometry.summary-cell-width;
+}
+
+// One column shared by both rows: caption over value for "Entered" and for
+// "Calculated". Its narrowest width holds the widest of the four texts.
+component SummaryColumn inherits Rectangle {
+    in property <SummaryCell> entered;
+    in property <SummaryCell> calculated;
+
+    min-width: max(max(entered-caption.preferred-width, entered-value.preferred-width),
+        max(calculated-caption.preferred-width, calculated-value.preferred-width)) + Theme.space-1;
+    preferred-width: ShellGeometry.summary-cell-width;
+
+    entered-caption := FFRowText {
         y: 3px;
-        width: ShellGeometry.summary-cell-width;
-        Text {
-            text: cell.caption;
-            color: Theme.text-muted;
-            font-size: Theme.text-section.size;
-            font-weight: Theme.text-body.weight;
-            height: Theme.space-4;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-        Text {
-            text: cell.value;
-            color: Theme.text-primary;
-            font-size: Theme.text-value.size;
-            font-weight: Theme.text-value.weight;
-            height: Theme.space-4;
-            vertical-alignment: center;
-            overflow: elide;
-        }
+        width: 100%;
+        text: root.entered.caption;
+        color: Theme.text-muted;
+        font-size: Theme.text-caption.size;
+        font-weight: Theme.text-caption.weight;
+        height: Theme.space-4;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    entered-value := FFRowText {
+        y: 3px + Theme.space-4 + ShellGeometry.summary-value-gap;
+        width: 100%;
+        text: root.entered.value;
+        color: Theme.text-primary;
+        font-size: Theme.text-value.size;
+        font-weight: Theme.text-value.weight;
+        height: Theme.space-4;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    calculated-caption := FFRowText {
+        y: root.height / 2 + 3px;
+        width: 100%;
+        text: root.calculated.caption;
+        color: Theme.text-muted;
+        font-size: Theme.text-caption.size;
+        font-weight: Theme.text-caption.weight;
+        height: Theme.space-4;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    calculated-value := FFRowText {
+        y: root.height / 2 + 3px + Theme.space-4 + ShellGeometry.summary-value-gap;
+        width: 100%;
+        text: root.calculated.value;
+        color: Theme.text-primary;
+        font-size: Theme.text-value.size;
+        font-weight: Theme.text-value.weight;
+        height: Theme.space-4;
+        vertical-alignment: center;
+        overflow: elide;
     }
 }
 
@@ -53,7 +89,16 @@ export component FFSummaryBand inherits Rectangle {
     in property <[SummaryCell]> entered: [];
     in property <[SummaryCell]> calculated: [];
 
+    // The rule, the titles and the first column keep their place and move
+    // right when the heading or the titles need more, each keeping a gap.
+    property <length> rule-x: max(ShellGeometry.summary-title-x - Theme.space-4,
+        heading-text.x + heading-text.preferred-width + Theme.space-2);
+    property <length> title-x: root.rule-x + Theme.space-4;
+    property <length> cells-x: root.title-x + max(ShellGeometry.summary-cells-x - ShellGeometry.summary-title-x,
+        max(entered-title.title-width, calculated-title.title-width) + Theme.space-2);
+
     height: ShellGeometry.summary-band-height;
+    @testable out property <length> text-overflow: max(0px, columns.min-width - columns.width);
     background: Theme.surface-canvas;
 
     Rectangle {
@@ -61,42 +106,52 @@ export component FFSummaryBand inherits Rectangle {
         height: 1px;
         background: Theme.border-default;
     }
-    Text {
+    heading-text := Text {
         x: Theme.space-4 - 1px;
         y: 0px;
         height: 100%;
-        text: "SUMMARY";
+        text: @tr("Summary band, heading" => "Summary");
         color: Theme.text-muted;
-        font-size: Theme.text-section.size;
-        font-weight: Theme.text-section.weight;
+        font-size: Theme.text-section-title.size;
+        font-weight: Theme.text-section-title.weight;
         vertical-alignment: center;
     }
     Rectangle {
-        x: ShellGeometry.summary-title-x - Theme.space-4;
+        x: root.rule-x;
         y: Theme.space-3;
         width: 1px;
         height: root.height - 2 * Theme.space-3;
         background: Theme.border-default;
     }
-    SummaryRow {
+    entered-title := SummaryRowTitle {
+        x: root.title-x;
         y: 0px;
         height: root.height / 2;
-        width: 100%;
-        title: "ENTERED";
-        cells: root.entered;
+        title: @tr("Summary band, row title" => "Entered");
     }
     Rectangle {
-        x: ShellGeometry.summary-title-x;
+        x: root.title-x;
         y: root.height / 2;
         width: root.width - self.x - Theme.space-4;
         height: 1px;
         background: Theme.border-default;
     }
-    SummaryRow {
+    calculated-title := SummaryRowTitle {
+        x: root.title-x;
         y: root.height / 2;
         height: root.height / 2;
-        width: 100%;
-        title: "CALCULATED";
-        cells: root.calculated;
+        title: @tr("Summary band, row title" => "Calculated");
+    }
+    columns := HorizontalLayout {
+        x: root.cells-x;
+        y: 0px;
+        width: root.width - self.x - Theme.space-4;
+        height: root.height;
+        alignment: start;
+
+        for i in max(root.entered.length, root.calculated.length): SummaryColumn {
+            entered: root.entered[i];
+            calculated: root.calculated[i];
+        }
     }
 }

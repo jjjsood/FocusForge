@@ -10,13 +10,15 @@ use crate::common;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use common::align::{XorShift32, blurred_scene, stack_context};
+use common::align::{XorShift32, blurred_scene, similarity_about, stack_context};
 
 use focusforge_core::algorithm::{
-    AlgorithmError, AlignContext, AlignStatus, ReadBuf, ReadReq, TileCtx, TileReader,
+    AlgorithmError, AlignContext, AlignStatus, ReadBuf, ReadReq, StackAlgorithm, TileCtx,
+    TileOutput, TileReader,
 };
 use focusforge_core::align::{FailurePolicy, Transform, WarpingReader, align_stack};
 use focusforge_core::fuse::live::{FoldAlignment, LiveDepthMap, LiveFold};
+use focusforge_core::fuse::weighted_average;
 use focusforge_core::fuse::{FusionConsumer, FusionGeometry, Plane, build, metrics};
 use focusforge_core::gpu::{AlignBackend, EccMomentSession, EccSessionRequest};
 use focusforge_core::io::{FrameDesc, FrameReader, Rect, TiffSpec, TiffStack, TiffWriter};
@@ -24,7 +26,7 @@ use focusforge_core::params::{self, ParamValue, ParamValues, StackContext};
 use focusforge_core::registry;
 use focusforge_core::test_algorithms::MemStack;
 use focusforge_core::tile::plan::{TilePlan, TileSupport};
-use focusforge_core::tile::{TileScheduler, TileSchedulerOptions};
+use focusforge_core::tile::{SampleFormat, Tile, TileScheduler, TileSchedulerOptions};
 use focusforge_core::zmap::NO_SOURCE;
 use focusforge_core::zmap::metrics::all_eight_identical_fraction;
 
@@ -156,6 +158,19 @@ fn weighted_average_tiled() -> FusionResult {
         "weighted-average-256",
         256,
         &no_explicit(),
+        None,
+    )
+}
+
+/// The single-tile run at the declared maximum `weight-exponent`.
+fn weighted_average_single_tile_at_exponent_8() -> FusionResult {
+    let mut explicit = ParamValues::new();
+    explicit.insert("weight-exponent".to_string(), ParamValue::Float(8.0));
+    run_fusion(
+        "weighted-average",
+        "weighted-average-704-exponent-8",
+        704,
+        &explicit,
         None,
     )
 }
@@ -339,9 +354,10 @@ fn assert_both_outputs_are_produced(weighted_average: &FusionResult, depth_map: 
     }
 }
 
-fn assert_weighted_average_zmap_follows_its_rule(source: &SourceFrames, result: &FusionResult) {
+/// The default `radius` and `weight-exponent` the weighted-average schema
+/// resolves to over `source`.
+fn resolved_weight_config(source: &SourceFrames) -> (u32, f32) {
     let (frames, width, height, spp) = source;
-
     let stack_ctx = StackContext::new(frames.len(), *width, *height, *spp);
     let algo = registry::find_stack("weighted-average").expect("weighted-average must resolve");
     let resolved = params::resolve(algo.params(), &ParamValues::new(), &stack_ctx)
@@ -351,32 +367,150 @@ fn assert_weighted_average_zmap_follows_its_rule(source: &SourceFrames, result: 
         .get("radius")
         .and_then(ParamValue::as_i64)
         .expect("radius must resolve") as u32;
+    let exponent = values
+        .get("weight-exponent")
+        .and_then(ParamValue::as_f64)
+        .expect("weight-exponent must resolve") as f32;
+    (radius, exponent)
+}
 
-    // `argmax_f score_f(p)` and `argmax_f score_f(p) ^ weight_exponent` name
-    // the same frame for any `weight_exponent > 0`, since `powf` with a
-    // positive exponent is strictly order-preserving on non-negative
-    // inputs -- so the raw score is enough to recompute the rule
-    // independently of whatever exponent the default resolves to.
-    let pixel_count = (*width as usize) * (*height as usize);
-    let mut best = vec![f32::NEG_INFINITY; pixel_count];
-    let mut expected_winner = vec![0u16; pixel_count];
-    for (f, samples) in frames.iter().enumerate() {
-        let pyramid = build(samples, *width, *height, *spp, 1).expect("build must succeed");
-        let scores = reference_score_plane(&pyramid.levels()[0], radius);
-        for p in 0..pixel_count {
-            if scores[p] > best[p] {
-                best[p] = scores[p];
-                expected_winner[p] = f as u16;
+/// Every frame's windowed score plane, from the published rule.
+fn reference_scores(source: &SourceFrames, radius: u32) -> Vec<Vec<f32>> {
+    let (frames, width, height, spp) = source;
+    frames
+        .iter()
+        .map(|samples| {
+            let pyramid = build(samples, *width, *height, *spp, 1).expect("build must succeed");
+            reference_score_plane(&pyramid.levels()[0], radius)
+        })
+        .collect()
+}
+
+/// The frame with the largest `key(score)` at each pixel, the lowest index on
+/// a tie.
+fn argmax_frames(scores: &[Vec<f32>], key: impl Fn(f32) -> f64) -> Vec<u16> {
+    let mut best = vec![f64::NEG_INFINITY; scores[0].len()];
+    let mut winner = vec![0u16; scores[0].len()];
+    for (f, plane) in scores.iter().enumerate() {
+        for (p, &score) in plane.iter().enumerate() {
+            let weight = key(score);
+            if weight > best[p] {
+                best[p] = weight;
+                winner[p] = f as u16;
             }
         }
     }
+    winner
+}
 
+/// The Z-Map is the argmax of the published `f32` weight over the reference
+/// scores (strictly greater, lowest index on a tie).
+fn assert_weighted_average_zmap_follows_its_rule(
+    spp: u32,
+    scores: &[Vec<f32>],
+    exponent: f32,
+    radius: u32,
+    result: &FusionResult,
+) {
+    let scale = weighted_average::weight_scale(spp, radius, exponent);
+    let expected = argmax_frames(scores, |score| {
+        f64::from(weighted_average::blend_weight(score, exponent, scale))
+    });
     assert_eq!(
-        result.zmap, expected_winner,
-        "weighted-average Z-Map rule: the recorded index must be the lowest-indexed frame attaining the maximum weight, \
-         recomputed from the published sharpness rule"
+        result.zmap, expected,
+        "weighted-average Z-Map rule at exponent {exponent}: the recorded index must be the \
+         lowest-indexed frame attaining the maximum published f32 weight"
     );
 }
+
+/// The blend with `f64` weights `score ^ exponent` and `f64` sums in ascending
+/// frame order, narrowed the way the output is (`floor(clamp(v, 0, 65535) + 0.5)`).
+fn f64_weight_composite(source: &SourceFrames, scores: &[Vec<f32>], exponent: f32) -> Vec<u16> {
+    let (frames, width, height, spp) = source;
+    let spp = *spp as usize;
+    let mut out = vec![0u16; (*width * *height) as usize * spp];
+    for p in 0..(*width * *height) as usize {
+        let weights: Vec<f64> = scores
+            .iter()
+            .map(|plane| f64::from(plane[p]).powf(f64::from(exponent)))
+            .collect();
+        let den: f64 = weights.iter().sum();
+        for c in 0..spp {
+            let value = if den > 0.0 {
+                let num: f64 = weights
+                    .iter()
+                    .zip(frames)
+                    .map(|(w, frame)| w * f64::from(frame[p * spp + c]))
+                    .sum();
+                num / den
+            } else {
+                frames
+                    .iter()
+                    .map(|f| f64::from(f[p * spp + c]))
+                    .sum::<f64>()
+                    / frames.len() as f64
+            };
+            out[p * spp + c] = (value.clamp(0.0, 65535.0) + 0.5).floor() as u16;
+        }
+    }
+    out
+}
+
+/// Largest and mean absolute 16-bit difference between two composites.
+fn composite_deviation(a: &[u16], b: &[u16]) -> (u32, f64) {
+    let max = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| u32::from(x.abs_diff(*y)))
+        .max();
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| u64::from(x.abs_diff(*y)))
+        .sum();
+    (max.unwrap_or(0), sum as f64 / a.len() as f64)
+}
+
+/// The `f32` weight against an `f64`-weight oracle, at the default exponent and
+/// at the declared maximum of 8.0: the composites differ by at most
+/// [`MAX_COMPOSITE_DEVIATION`] 16-bit steps, and the Z-Map names the raw-score
+/// argmax on at least [`MIN_ZMAP_AGREEMENT`] of the pixels.
+fn assert_f32_weight_stays_within_its_bound(
+    source: &SourceFrames,
+    scores: &[Vec<f32>],
+    radius: u32,
+    runs: [(f32, &FusionResult); 2],
+) {
+    let raw_argmax = argmax_frames(scores, f64::from);
+    for (exponent, result) in runs {
+        let (max, mean) = composite_deviation(
+            &result.composite,
+            &f64_weight_composite(source, scores, exponent),
+        );
+        let agreeing = result
+            .zmap
+            .iter()
+            .zip(&raw_argmax)
+            .filter(|(a, b)| a == b)
+            .count();
+        let agreement = agreeing as f64 / raw_argmax.len() as f64;
+        println!(
+            "f32 weight, radius {radius}, exponent {exponent}: composite vs f64 weight max {max} mean {mean:.5} LSB, \
+             Z-Map agrees with the raw-score argmax on {agreement:.6}"
+        );
+        assert!(
+            max <= MAX_COMPOSITE_DEVIATION,
+            "exponent {exponent}: composite deviates from the f64 weight by {max} LSB"
+        );
+        assert!(
+            agreement >= MIN_ZMAP_AGREEMENT,
+            "exponent {exponent}: Z-Map agrees with the raw-score argmax on only {agreement}"
+        );
+    }
+}
+
+const MAX_COMPOSITE_DEVIATION: u32 = 1;
+const MIN_ZMAP_AGREEMENT: f64 = 0.9999;
 
 fn assert_depth_map_composite_is_its_zmap(source: &SourceFrames, result: &FusionResult) {
     let (frames, width, height, spp) = source;
@@ -497,12 +631,22 @@ fn weighted_average_and_depth_map_outputs_follow_their_rules() {
     let wa_tiled = weighted_average_tiled();
     let wa_single = weighted_average_single_tile();
     let wa_forced = weighted_average_forced_to_the_default_levels();
+    let wa_exponent_8 = weighted_average_single_tile_at_exponent_8();
     let dm_tiled = depth_map_tiled();
     let dm_single = depth_map_single_tile();
     let dm_zero_radius = depth_map_zero_radius();
 
     assert_both_outputs_are_produced(&wa_tiled, &dm_tiled);
-    assert_weighted_average_zmap_follows_its_rule(&source, &wa_tiled);
+    let (radius, exponent) = resolved_weight_config(&source);
+    let scores = reference_scores(&source, radius);
+    assert_weighted_average_zmap_follows_its_rule(source.3, &scores, exponent, radius, &wa_tiled);
+    assert_weighted_average_zmap_follows_its_rule(source.3, &scores, 8.0, radius, &wa_exponent_8);
+    assert_f32_weight_stays_within_its_bound(
+        &source,
+        &scores,
+        radius,
+        [(exponent, &wa_single), (8.0, &wa_exponent_8)],
+    );
     assert_depth_map_composite_is_its_zmap(&source, &dm_tiled);
     assert_tiled_matches_single_tile_for_each(&wa_tiled, &wa_single, &dm_tiled, &dm_single);
     assert_the_trait_default_would_have_seamed(&wa_forced, &wa_single, &wa_tiled);
@@ -646,6 +790,71 @@ fn masked_tiled_matches_single_tile() {
     }
 }
 
+/// Every frame but the first through its own similarity transform (a scale
+/// within 1 % and a rotation within 0.6 degrees about the frame centre), so
+/// each warped tile has a cone strictly inside its read rect and frames
+/// whose borders have no source.
+fn similarity_transforms(frame_count: usize, side: u32) -> Vec<Transform> {
+    let centre = f64::from(side) / 2.0;
+    (0..frame_count)
+        .map(|f| {
+            if f == 0 {
+                return Transform::identity();
+            }
+            let sign = if f % 2 == 0 { 1.0 } else { -1.0 };
+            let (k, shift) = (f as f64, 0.37 * f as f64);
+            Transform::translation(sign * shift, -0.5 * shift).compose(&similarity_about(
+                1.0 + sign * 0.0011 * k,
+                -sign * 0.0017 * k,
+                centre,
+                centre,
+            ))
+        })
+        .collect()
+}
+
+/// The tiled run over frames warped by a similarity transform each equals
+/// the single-tile run, whose cone is the whole read rect, for the three
+/// methods: the cone trim leaves no sample of the composite or the Z-Map
+/// different.
+#[test]
+fn aligned_cone_warp_matches_full_read_warp() {
+    let stack = TiffStack::open(common::mantis_512_dir()).expect("mantis-512 must open");
+    let (width, height) = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    let reader = WarpingReader::new(
+        &stack,
+        (width, height),
+        spp,
+        similarity_transforms(stack.len(), width),
+    );
+    for algo_id in ["laplacian", "weighted-average", "depth-map"] {
+        let run = |tile_size: u32| {
+            run_fusion_over(
+                stack_context(&stack),
+                &reader,
+                algo_id,
+                &format!("{algo_id}-similarity-{tile_size}"),
+                tile_size,
+                &no_explicit(),
+                None,
+            )
+        };
+        let single = run(1024);
+        for tile_size in [448, 480] {
+            let tiled = run(tile_size);
+            assert_eq!(
+                tiled.zmap, single.zmap,
+                "{algo_id} at {tile_size}: Z-Maps differ"
+            );
+            assert_eq!(
+                tiled.composite, single.composite,
+                "{algo_id} at {tile_size}: composites differ"
+            );
+        }
+    }
+}
+
 const WINDOW: Rect = Rect::new(1, 3, 509, 437);
 
 /// The mantis-512 frames cut to [`WINDOW`].
@@ -730,24 +939,27 @@ fn odd_window_with_a_boundary_impulse_is_tile_invariant() {
     }
 }
 
+/// Deterministic noise in `-32768..32768`, independent per position, frame and
+/// channel.
+fn hash_noise(x: u32, y: u32, f: u32, c: u32) -> i64 {
+    let mut h = x
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(y.wrapping_mul(0x85EB_CA77))
+        .wrapping_add(f.wrapping_mul(0xC2B2_AE3D))
+        .wrapping_add(c.wrapping_mul(0x27D4_EB2F));
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    (h & 0xFFFF) as i64 - 32768
+}
+
 /// Deterministic textured frames: every frame carries noise of a similar
 /// amplitude, a little stronger in staggered blocks, so scores are near-tied
 /// almost everywhere and selections change hands across every tile edge.
 fn synthetic_frames(width: u32, height: u32, frame_count: usize) -> MemStack<u16> {
     let spp = 3u32;
-    let hash = |x: u32, y: u32, f: u32, c: u32| {
-        let mut h = x
-            .wrapping_mul(0x9E37_79B1)
-            .wrapping_add(y.wrapping_mul(0x85EB_CA77))
-            .wrapping_add(f.wrapping_mul(0xC2B2_AE3D))
-            .wrapping_add(c.wrapping_mul(0x27D4_EB2F));
-        h ^= h >> 15;
-        h = h.wrapping_mul(0x2C1B_3C6D);
-        h ^= h >> 12;
-        h = h.wrapping_mul(0x297A_2D39);
-        h ^= h >> 15;
-        (h & 0xFFFF) as i64 - 32768
-    };
     let frames = (0..frame_count as u32)
         .map(|f| {
             let mut samples = Vec::with_capacity((width * height * spp) as usize);
@@ -757,7 +969,7 @@ fn synthetic_frames(width: u32, height: u32, frame_count: usize) -> MemStack<u16
                     let amplitude = if sharp { 4000 } else { 3200 };
                     for c in 0..spp {
                         let base = 20000 + (x + 2 * y) as i64 + 3000 * c as i64;
-                        let value = base + hash(x, y, f, c) * amplitude / 32768;
+                        let value = base + hash_noise(x, y, f, c) * amplitude / 32768;
                         samples.push(value.clamp(0, 65535) as u16);
                     }
                 }
@@ -766,6 +978,106 @@ fn synthetic_frames(width: u32, height: u32, frame_count: usize) -> MemStack<u16
         })
         .collect();
     MemStack::new(width, height, spp, frames)
+}
+
+/// A bright disc (60000) of radius 100 on dark textured ground (4000), its
+/// left edge at `edge_x`. Frame 0 holds the disc's edge sharp and the ground's
+/// texture faint; every later frame blurs the disc's edge by a growing width and
+/// keeps the ground sharp, so the selection changes hands across a 56000-count
+/// step.
+fn strong_edge_frames(width: u32, height: u32, frame_count: usize, edge_x: u32) -> MemStack<u16> {
+    let spp = 3u32;
+    let radius = 100.0f64;
+    let (cx, cy) = (f64::from(edge_x) + radius, f64::from(height) / 2.0);
+    let hash = |x: u32, y: u32, c: u32| {
+        let mut h = x
+            .wrapping_mul(0x9E37_79B1)
+            .wrapping_add(y.wrapping_mul(0x85EB_CA77))
+            .wrapping_add(c.wrapping_mul(0x27D4_EB2F));
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        (h & 0xFFFF) as f64 / 65535.0 - 0.5
+    };
+    let frames = (0..frame_count as u32)
+        .map(|f| {
+            let edge_width = if f == 0 { 1.0 } else { 8.0 * f64::from(f) };
+            let texture = if f == 0 { 400.0 } else { 3000.0 };
+            let mut samples = Vec::with_capacity((width * height * spp) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let distance = (f64::from(x) - cx).hypot(f64::from(y) - cy) - radius;
+                    let inside = (0.5 - distance / (2.0 * edge_width)).clamp(0.0, 1.0);
+                    let disc_texture = if f == 0 { 3000.0 } else { 400.0 };
+                    for c in 0..spp {
+                        let noise = hash(x, y, c);
+                        let ground = 4000.0 + texture * noise;
+                        let disc = 60000.0 + disc_texture * noise;
+                        samples.push((ground + (disc - ground) * inside).round() as u16);
+                    }
+                }
+            }
+            samples
+        })
+        .collect();
+    MemStack::new(width, height, spp, frames)
+}
+
+/// With the disc's edge 120 px past the interior of the first 448 px tile
+/// planned at the pyramid-only margin (96 px), tiles at the planner's margin
+/// fuse to the bytes of one tile covering the frame, with range projection off
+/// and on; tiles at the pyramid-only margin do not.
+#[test]
+fn strong_edge_tiles_equal_one_tile() {
+    let (width, height) = (640u32, 576u32);
+    let ctx = StackContext::new(4, width, height, 3);
+    let algo = registry::find_stack("laplacian").expect("laplacian is registered");
+    let one_tile = width.max(height) + 320;
+
+    for projection in [false, true] {
+        let mut explicit = ParamValues::new();
+        if projection {
+            explicit.insert("range-projection".to_string(), ParamValue::Bool(true));
+        }
+        let resolved = params::resolve(algo.params(), &explicit, &ctx).expect("resolve");
+        let values = params::resolved_values(&resolved);
+        assert_eq!(values["levels"], ParamValue::Int(5), "levels");
+        let support = algo.tile_support(&values);
+        assert_eq!(support.margin(), 160, "projection {projection}: margin");
+
+        let plan = TilePlan::new(width, height, 448, TileSupport::from(5)).expect("448 plans");
+        let first = plan.tiles()[0].interior();
+        let frames = strong_edge_frames(width, height, 4, first.x + first.width + 120);
+        let run = |tile_size: u32, levels_override: Option<u32>| {
+            run_fusion_over(
+                context(&frames),
+                &frames,
+                "laplacian",
+                &format!("strong-edge-{projection}-{tile_size}-{levels_override:?}"),
+                tile_size,
+                &explicit,
+                levels_override,
+            )
+        };
+        let single = run(one_tile, None);
+        for tile_size in [448, support.default_tile_size()] {
+            let tiled = run(tile_size, None);
+            assert_eq!(
+                tiled.zmap, single.zmap,
+                "projection {projection}, tile {tile_size}: Z-Maps differ"
+            );
+            assert_eq!(
+                tiled.composite, single.composite,
+                "projection {projection}, tile {tile_size}: composites differ"
+            );
+        }
+
+        let cut_back = run(448, Some(5));
+        assert!(
+            cut_back.composite != single.composite,
+            "projection {projection}: the fixture must reach past the 96 px pyramid margin"
+        );
+    }
 }
 
 /// The size a run derives over a 1500x1600 frame, with two threads and a
@@ -871,7 +1183,7 @@ fn streamed_context_matches_the_resident_context() {
                 )
                 .expect("warped read"),
         );
-        tiles.push(focusforge_core::tile::Tile {
+        tiles.push(Tile {
             rect,
             samples_per_pixel: spp,
             samples,
@@ -1594,4 +1906,402 @@ fn live_aligned_refuses_a_frame_of_another_size() {
             fold.fold(open_one(&good)).expect("the stack's own size");
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// The `featureless-smoothing` parameter of `laplacian` and `depth-map`.
+// ---------------------------------------------------------------------
+
+const SMOOTHING_METHODS: [&str; 2] = ["laplacian", "depth-map"];
+
+fn featureless_smoothing(t: f64) -> ParamValues {
+    ParamValues::from([("featureless-smoothing".to_string(), ParamValue::Float(t))])
+}
+
+/// `algo_id` and its values over `frames`: the defaults with `explicit` on top.
+fn resolved_over(
+    algo_id: &str,
+    frames: &MemStack<u16>,
+    explicit: &ParamValues,
+) -> (&'static dyn StackAlgorithm, ParamValues) {
+    let algo = registry::find_stack(algo_id).expect("method is registered");
+    let resolved =
+        params::resolve(algo.params(), explicit, &context(frames)).expect("resolve must succeed");
+    (algo, params::resolved_values(&resolved))
+}
+
+fn whole(frames: &MemStack<u16>) -> (Rect, Vec<Tile>) {
+    let rect = Rect::new(0, 0, frames.width, frames.height);
+    let tiles = frames
+        .frames
+        .iter()
+        .map(|samples| Tile {
+            rect,
+            samples_per_pixel: frames.spp,
+            samples: samples.clone(),
+        })
+        .collect();
+    (rect, tiles)
+}
+
+/// `algo_id` with `featureless-smoothing = t` over `frames` in one untiled call.
+fn fuse_whole(algo_id: &str, frames: &MemStack<u16>, t: f64) -> TileOutput {
+    let (algo, values) = resolved_over(algo_id, frames, &featureless_smoothing(t));
+    let (rect, tiles) = whole(frames);
+    algo.fuse(&TileCtx::new(rect, &tiles), &values)
+        .expect("fuse")
+}
+
+/// Mean `|4 p - neighbours|` of the channel mean over the interior pixels.
+fn mean_abs_laplacian(samples: &[u16], width: u32, height: u32, spp: u32) -> f64 {
+    let (width, height, spp) = (width as usize, height as usize, spp as usize);
+    let mean: Vec<f64> = samples
+        .chunks(spp)
+        .map(|c| c.iter().map(|&v| f64::from(v)).sum::<f64>() / spp as f64)
+        .collect();
+    let mut total = 0.0;
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let p = y * width + x;
+            let around = mean[p - 1] + mean[p + 1] + mean[p - width] + mean[p + width];
+            total += (4.0 * mean[p] - around).abs();
+        }
+    }
+    total / ((width - 2) * (height - 2)) as f64
+}
+
+fn changed_pixels(a: &[u16], b: &[u16], spp: u32) -> usize {
+    a.chunks(spp as usize)
+        .zip(b.chunks(spp as usize))
+        .filter(|(a, b)| a != b)
+        .count()
+}
+
+/// One-channel frames of a flat field, each with its own noise of the same
+/// amplitude.
+fn flat_noise_frames(width: u32, height: u32, frame_count: u32) -> MemStack<u16> {
+    let frames = (0..frame_count)
+        .map(|f| {
+            (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|(x, y)| (30000 + hash_noise(x, y, f, 0) * 2000 / 32768) as u16)
+                .collect()
+        })
+        .collect();
+    MemStack::new(width, height, 1, frames)
+}
+
+#[test]
+fn featureless_smoothing_off_is_byte_identical() {
+    let frames = flat_noise_frames(320, 192, 4);
+    let (rect, tiles) = whole(&frames);
+    let ctx = TileCtx::new(rect, &tiles);
+    for algo_id in SMOOTHING_METHODS {
+        let mut explicit = featureless_smoothing(0.0);
+        if algo_id == "laplacian" {
+            explicit.insert("levels".to_string(), ParamValue::Int(3));
+        }
+        let (algo, zero) = resolved_over(algo_id, &frames, &explicit);
+        let mut absent = zero.clone();
+        assert_eq!(
+            absent.remove("featureless-smoothing"),
+            Some(ParamValue::Float(0.0)),
+            "{algo_id}: the gate is declared"
+        );
+
+        let (a, b) = (
+            algo.fuse(&ctx, &zero).expect("fuse"),
+            algo.fuse(&ctx, &absent).expect("fuse"),
+        );
+        assert_eq!(a.tile.samples, b.tile.samples, "{algo_id}: u16 composite");
+        assert_eq!(a.zmap, b.zmap, "{algo_id}: u16 Z-Map");
+        let (a32, b32) = (
+            algo.fuse_f32(&ctx, &zero).expect("fuse f32"),
+            algo.fuse_f32(&ctx, &absent).expect("fuse f32"),
+        );
+        let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&a32.tile.samples),
+            bits(&b32.tile.samples),
+            "{algo_id}: f32 composite"
+        );
+        assert_eq!(a32.zmap, b32.zmap, "{algo_id}: f32 Z-Map");
+
+        for format in [SampleFormat::U16, SampleFormat::F32] {
+            assert_eq!(
+                algo.working_bytes_per_pixel(&zero, 1, format),
+                algo.working_bytes_per_pixel(&absent, 1, format),
+                "{algo_id}: working bytes"
+            );
+        }
+        assert_eq!(
+            algo.tile_support(&zero).margin(),
+            algo.tile_support(&absent).margin(),
+            "{algo_id}: margin"
+        );
+
+        let mut defaults = explicit.clone();
+        defaults.remove("featureless-smoothing");
+        let tiled = |explicit: &ParamValues, label: &str| {
+            run_fusion_over(
+                context(&frames),
+                &frames,
+                algo_id,
+                label,
+                160,
+                explicit,
+                None,
+            )
+        };
+        let (zero_tiled, absent_tiled) = (
+            tiled(&explicit, &format!("{algo_id}-gate-zero")),
+            tiled(&defaults, &format!("{algo_id}-gate-absent")),
+        );
+        assert_eq!(zero_tiled.composite, a.tile.samples, "{algo_id}: tiled");
+        assert_eq!(absent_tiled.composite, a.tile.samples, "{algo_id}: tiled");
+        assert_eq!(zero_tiled.zmap, a.zmap, "{algo_id}: tiled Z-Map");
+        assert_eq!(absent_tiled.zmap, a.zmap, "{algo_id}: tiled Z-Map");
+    }
+}
+
+#[test]
+fn featureless_smoothing_flattens_a_flat_noise_stack() {
+    let frames = flat_noise_frames(128, 96, 6);
+    let noise = |samples: &[u16]| mean_abs_laplacian(samples, 128, 96, 1);
+    let quietest = frames
+        .frames
+        .iter()
+        .map(|f| noise(f))
+        .fold(f64::INFINITY, f64::min);
+
+    for algo_id in SMOOTHING_METHODS {
+        let off = noise(&fuse_whole(algo_id, &frames, 0.0).tile.samples);
+        let on = noise(&fuse_whole(algo_id, &frames, 1.0).tile.samples);
+        println!("{algo_id}: quietest frame {quietest:.1}, gate off {off:.1}, on {on:.1}");
+        assert!(
+            on < quietest,
+            "{algo_id}: gate on {on:.1} is not below the quietest frame {quietest:.1}"
+        );
+        if algo_id == "laplacian" {
+            assert!(off > quietest, "gate off {off:.1} against {quietest:.1}");
+        } else {
+            assert!(off > on, "{algo_id}: gate off {off:.1}, on {on:.1}");
+        }
+
+        // The gate's sums are part of the planned tile memory.
+        let (algo, off) = resolved_over(algo_id, &frames, &featureless_smoothing(0.0));
+        let (_, on) = resolved_over(algo_id, &frames, &featureless_smoothing(1.0));
+        let added = algo.working_bytes_per_pixel(&on, 3, SampleFormat::U16)
+            - algo.working_bytes_per_pixel(&off, 3, SampleFormat::U16);
+        // Three `f64` sample sums, one `f64` score sum and a `u32` count.
+        assert_eq!(added, 8 * 3 + 12, "{algo_id}: working bytes");
+    }
+}
+
+/// `(left column, width)` of the vertical lines of [`thin_line_frames`]; line
+/// `i` is sharp in frame `i`.
+const LINES: [(u32, u32); 4] = [(20, 1), (44, 2), (76, 1), (100, 2)];
+
+/// One-channel frames of bright vertical lines on a flat noisy field: each line
+/// is sharp in one frame and 7 px box-blurred in the others.
+fn thin_line_frames(width: u32, height: u32) -> MemStack<u16> {
+    let frames = (0..LINES.len() as u32)
+        .map(|f| {
+            let line_at = |x: u32| -> i64 {
+                LINES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(left, w))| {
+                        let inside = |x: i64| (i64::from(left)..i64::from(left + w)).contains(&x);
+                        if i as u32 == f {
+                            20000 * i64::from(inside(i64::from(x)))
+                        } else {
+                            let under = (-3..=3).filter(|d| inside(i64::from(x) + d)).count();
+                            20000 * under as i64 / 7
+                        }
+                    })
+                    .sum()
+            };
+            (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|(x, y)| (20000 + line_at(x) + hash_noise(x, y, f, 0) * 500 / 32768) as u16)
+                .collect()
+        })
+        .collect();
+    MemStack::new(width, height, 1, frames)
+}
+
+#[test]
+fn featureless_smoothing_keeps_thin_lines() {
+    let frames = thin_line_frames(128, 96);
+    for algo_id in SMOOTHING_METHODS {
+        let off = fuse_whole(algo_id, &frames, 0.0);
+        let on = fuse_whole(algo_id, &frames, 0.3);
+        assert_eq!(on.zmap, off.zmap, "{algo_id}: the Z-Map is the argmax");
+
+        let on_line = |p: usize| {
+            let x = p as u32 % 128;
+            LINES.iter().any(|&(left, w)| (left..left + w).contains(&x))
+        };
+        let deviation = (0..on.tile.samples.len())
+            .filter(|&p| on_line(p))
+            .map(|p| on.tile.samples[p].abs_diff(off.tile.samples[p]))
+            .max()
+            .expect("the frame holds line pixels");
+        let background = (0..on.tile.samples.len())
+            .filter(|&p| !on_line(p) && on.tile.samples[p] != off.tile.samples[p])
+            .count();
+        println!("{algo_id}: line deviation {deviation}, background pixels changed {background}");
+        assert!(background > 0, "{algo_id}: the gate never fired");
+        assert!(
+            deviation <= 1,
+            "{algo_id}: line pixels moved by {deviation} LSB"
+        );
+    }
+}
+
+#[test]
+fn featureless_smoothing_tiled_matches_single_tile() {
+    // 70 px checker blocks: flat noise of one amplitude in every frame, or
+    // texture that one frame holds far more strongly than the others.
+    let (width, height) = (320u32, 256u32);
+    let frames = (0..4u32)
+        .map(|f| {
+            let mut samples = Vec::new();
+            for y in 0..height {
+                for x in 0..width {
+                    let textured = (x / 70 + y / 70) % 2 == 0;
+                    let amplitude = match textured {
+                        false => 1500,
+                        true if (x / 70) % 4 == f => 8000,
+                        true => 500,
+                    };
+                    for c in 0..3 {
+                        let value = 30000 + hash_noise(x, y, f, c) * amplitude / 32768;
+                        samples.push(value as u16);
+                    }
+                }
+            }
+            samples
+        })
+        .collect();
+    let frames = MemStack::new(width, height, 3, frames);
+
+    for algo_id in SMOOTHING_METHODS {
+        let run = |t: f64, tile_size: u32| {
+            let mut explicit = featureless_smoothing(t);
+            if algo_id == "laplacian" {
+                explicit.insert("levels".to_string(), ParamValue::Int(3));
+            }
+            run_fusion_over(
+                context(&frames),
+                &frames,
+                algo_id,
+                &format!("{algo_id}-gate-{t}-{tile_size}"),
+                tile_size,
+                &explicit,
+                None,
+            )
+        };
+        let (tiled, single) = (run(0.5, 192), run(0.5, 1024));
+        assert_eq!(tiled.zmap, single.zmap, "{algo_id}: Z-Maps differ");
+        assert_eq!(
+            tiled.composite, single.composite,
+            "{algo_id}: composites differ"
+        );
+        let changed = changed_pixels(&single.composite, &run(0.0, 1024).composite, 3);
+        assert!(
+            changed > 0 && changed < (width * height) as usize,
+            "{algo_id}: the gate must fire on some pixels and not all, changed {changed}"
+        );
+    }
+}
+
+/// `depth-map`'s gate at its default radii over fully covered frames, from the
+/// published score rule: the pixels it fires on and the mean of the frames.
+fn depth_map_gate_oracle(source: &SourceFrames, t: f64) -> (Vec<bool>, Vec<u16>) {
+    let (frames, width, height, spp) = source;
+    let pixels = (*width * *height) as usize;
+    let mut best = vec![f32::NEG_INFINITY; pixels];
+    let mut sum = vec![0.0f64; pixels];
+    let mut samples_sum = vec![0.0f64; pixels * *spp as usize];
+    for samples in frames {
+        let pyramid = build(samples, *width, *height, *spp, 1).expect("build must succeed");
+        let raw = reference_score_plane(&pyramid.levels()[0], 4);
+        let raw = Plane::from_f32(&raw, *width, *height, 1).expect("score plane");
+        for (p, score) in reference_score_plane(&raw, 8).into_iter().enumerate() {
+            best[p] = best[p].max(score);
+            sum[p] += f64::from(score);
+        }
+        for (acc, &v) in samples_sum.iter_mut().zip(samples) {
+            *acc += f64::from(v);
+        }
+    }
+    let count = frames.len() as f64;
+    let gated = (0..pixels)
+        .map(|p| f64::from(best[p]) <= (1.0 + t) * sum[p] / count)
+        .collect();
+    let mean = samples_sum
+        .iter()
+        .map(|&v| ((v / count) as f32 + 0.5) as u16)
+        .collect();
+    (gated, mean)
+}
+
+#[test]
+fn featureless_smoothing_on_mantis_512() {
+    let source = all_frames();
+    for algo_id in SMOOTHING_METHODS {
+        let off = run_fusion(
+            algo_id,
+            &format!("{algo_id}-gate-off"),
+            448,
+            &no_explicit(),
+            None,
+        );
+        let on = run_fusion(
+            algo_id,
+            &format!("{algo_id}-gate-on"),
+            448,
+            &featureless_smoothing(0.3),
+            None,
+        );
+        assert_eq!(on.zmap, off.zmap, "{algo_id}: the Z-Map is the argmax");
+        let changed = changed_pixels(&on.composite, &off.composite, off.spp);
+        let noise = |r: &FusionResult| mean_abs_laplacian(&r.composite, r.width, r.height, r.spp);
+        println!(
+            "featureless-smoothing 0.3 on mantis-512, {algo_id}: {changed} of {} pixels changed, \
+             mean |Laplacian| off {:.1} on {:.1}",
+            off.zmap.len(),
+            noise(&off),
+            noise(&on)
+        );
+        assert!(changed > 0, "{algo_id}: the gate never fired");
+
+        if algo_id == "depth-map" {
+            let (gated, mean) = depth_map_gate_oracle(&source, 0.3);
+            let spp = off.spp as usize;
+            for (p, &gated) in gated.iter().enumerate() {
+                let range = p * spp..(p + 1) * spp;
+                let expected = if gated { &mean } else { &off.composite };
+                assert_eq!(
+                    on.composite[range.clone()],
+                    expected[range],
+                    "depth-map: pixel {p}, gated: {gated}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn live_depth_map_refuses_featureless_smoothing() {
+    let Err(err) = LiveDepthMap::new(64, 48, 1, &featureless_smoothing(0.5), 96) else {
+        panic!("a live stack must refuse featureless smoothing");
+    };
+    assert!(
+        err.to_string().contains("smoothing featureless areas"),
+        "{err}"
+    );
+    LiveDepthMap::new(64, 48, 1, &featureless_smoothing(0.0), 96).expect("the gate at 0 must plan");
 }

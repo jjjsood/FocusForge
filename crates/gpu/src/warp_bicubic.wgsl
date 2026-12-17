@@ -1,54 +1,67 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The GPU twin of `warp_from_tile_into`'s bicubic Catmull-Rom resampler.
-// The host (`warp_coords::map_coords`, via core's `Transform::map_point`
-// and its w/MIN_W guard) has already decided coverage and the mapped source
-// coordinate in f64; this kernel only interpolates. `main` works on packed
-// `u16` samples, one invocation per output word (two samples share a `u32`);
-// `main_f32` on `f32` samples, unclamped and unrounded, one per sample.
-// `word_count` is the invocation count of whichever entry point runs.
+// The GPU twin of `warp_from_tile_into`'s bicubic Catmull-Rom resampler;
+// `warp_coords` decides coverage and the tap-window precheck on the host.
+// `main` packs two `u16` samples per word, `main_f32` writes one unclamped
+// `f32` per word; `word_count` counts the invocations of either.
 
-// `offset` is the floored source pixel as a linear index into the source rect
-// (`UNCOVERED` for an uncovered pixel); `tx`/`ty` its fractions. 12 bytes.
-struct Coord {
-    offset: u32,
-    tx: f32,
-    ty: f32,
-}
+// `coords`, in source-rect coordinates: with `per_row != 0` (affine) one
+// `warp_coords::map_rows` record of 6 words per destination row, otherwise one
+// `warp_coords::map_coords` record of 3 words per destination pixel.
 
 const UNCOVERED: u32 = 0xffffffffu;
 
+// `k`, `f` and `f_low` (x | y << 16) are the per-column source step: whole
+// pixels, the fraction in units of 2^-32 and the 15 bits below it.
 struct Params {
     word_count: u32,
     sample_count: u32,
-    src_x: u32,
-    src_y: u32,
+    dst_w: u32,
     src_w: u32,
+    src_h: u32,
     spp: u32,
-    frame_w: u32,
-    frame_h: u32,
+    per_row: u32,
+    k_x: i32,
+    k_y: i32,
+    f_x: u32,
+    f_y: u32,
+    f_low: u32,
+}
+
+// A source coordinate as its floored position and fraction.
+struct Position {
+    i: i32,
+    t: f32,
+}
+
+// `anchor + dx * step` with 47 fraction bits, exact in integers, so a pixel's
+// position does not depend on its tile. `dx < 65536` and `*_low < 32768`, so
+// every partial product fits a `u32`.
+fn position(anchor: i32, anchor_frac: u32, anchor_low: u32, dx: u32, k: i32, f: u32, f_low: u32) -> Position {
+    let low = dx * (f & 0xffffu);
+    let high = dx * (f >> 16u);
+    let product = (high << 16u) + low;
+    let sum = product + anchor_frac;
+    let below = dx * f_low + anchor_low;
+    let frac = sum + (below >> 15u);
+    let carry = u32(product < low) + u32(sum < product) + u32(frac < sum);
+    let i = anchor + i32(dx) * k + i32((high >> 16u) + carry);
+    // Folding the lower bits into the last one makes the `f32` conversion round
+    // as it would from all 47.
+    let odd = frac | u32((below & 0x7fffu) != 0u);
+    return Position(i, f32(odd) * (1.0 / 4294967296.0));
 }
 
 @group(0) @binding(0) var<storage, read> src: array<u32>;
-@group(0) @binding(1) var<storage, read> coords: array<Coord>;
+@group(0) @binding(1) var<storage, read> coords: array<u32>;
 @group(0) @binding(2) var<storage, read_write> dst: array<u32>;
 @group(0) @binding(3) var<uniform> params: Params;
 
-fn clamp_tap(v: i32, dim: u32) -> i32 {
-    return clamp(v, 0, i32(dim) - 1);
-}
-
-// Reads one sample of channel `c` at absolute frame coordinates
-// `(col, row)`. `col`/`row` are already edge-clamped into `0..frame_w` /
-// `0..frame_h` by `warp_sample` below; the `u32` subtraction here cannot
-// wrap because the host's precheck (`warp_coords::map_coords`) already
-// refused every covered pixel whose tap window reaches outside the source
-// tile before this kernel is dispatched. `packed` selects two `u16`
-// samples per word against one `f32` bit pattern per word.
-fn sample(col: i32, row: i32, c: u32, packed: bool) -> f32 {
-    let x = u32(col) - params.src_x;
-    let y = u32(row) - params.src_y;
-    let idx = y * (params.src_w * params.spp) + x * params.spp + c;
+// Reads one sample of channel `c` at `(col, row)` inside the source rect.
+// `packed` selects two `u16` samples per word against one `f32` bit pattern
+// per word.
+fn sample(col: u32, row: u32, c: u32, packed: bool) -> f32 {
+    let idx = row * (params.src_w * params.spp) + col * params.spp + c;
     if (!packed) {
         return bitcast<f32>(src[idx]);
     }
@@ -65,27 +78,55 @@ fn sample(col: i32, row: i32, c: u32, packed: bool) -> f32 {
 fn warp_sample(s: u32, packed: bool) -> f32 {
     let pixel = s / params.spp;
     let c = s % params.spp;
-    let coord = coords[pixel];
-    if (coord.offset == UNCOVERED) {
-        return 0.0;
+    var ix: i32;
+    var iy: i32;
+    var tx: f32;
+    var ty: f32;
+    if (params.per_row != 0u) {
+        let dx = pixel % params.dst_w;
+        let at = (pixel / params.dst_w) * 6u;
+        let start = coords[at + 4u];
+        let end = coords[at + 5u];
+        if (dx < (start & 0x1ffffu) || dx >= (end & 0x1ffffu)) {
+            return 0.0;
+        }
+        let x = position(bitcast<i32>(coords[at]), coords[at + 2u], start >> 17u, dx, params.k_x,
+            params.f_x, params.f_low & 0xffffu);
+        let y = position(bitcast<i32>(coords[at + 1u]), coords[at + 3u], end >> 17u, dx, params.k_y,
+            params.f_y, params.f_low >> 16u);
+        ix = x.i;
+        iy = y.i;
+        tx = x.t;
+        ty = y.t;
+    } else {
+        let at = pixel * 3u;
+        let offset = coords[at];
+        if (offset == UNCOVERED) {
+            return 0.0;
+        }
+        ix = i32(offset % params.src_w);
+        iy = i32(offset / params.src_w);
+        tx = bitcast<f32>(coords[at + 1u]);
+        ty = bitcast<f32>(coords[at + 2u]);
     }
-    let ix = i32(params.src_x + coord.offset % params.src_w);
-    let iy = i32(params.src_y + coord.offset / params.src_w);
 
-    let wx = catmull_rom_weights(coord.tx);
-    let wy = catmull_rom_weights(coord.ty);
+    let wx = catmull_rom_weights(tx);
+    let wy = catmull_rom_weights(ty);
 
-    let cols = array<i32, 4>(
-        clamp_tap(ix - 1, params.frame_w),
-        clamp_tap(ix, params.frame_w),
-        clamp_tap(ix + 1, params.frame_w),
-        clamp_tap(ix + 2, params.frame_w),
+    // Clamping to the source rect is the CPU twin's frame-edge clamp wherever
+    // the host precheck passed. A per-row floor can also land one pixel beside
+    // the host's, at a fraction where that outermost tap weighs nothing.
+    let cols = array<u32, 4>(
+        clamp_index(ix - 1, params.src_w),
+        clamp_index(ix, params.src_w),
+        clamp_index(ix + 1, params.src_w),
+        clamp_index(ix + 2, params.src_w),
     );
-    let rows = array<i32, 4>(
-        clamp_tap(iy - 1, params.frame_h),
-        clamp_tap(iy, params.frame_h),
-        clamp_tap(iy + 1, params.frame_h),
-        clamp_tap(iy + 2, params.frame_h),
+    let rows = array<u32, 4>(
+        clamp_index(iy - 1, params.src_h),
+        clamp_index(iy, params.src_h),
+        clamp_index(iy + 1, params.src_h),
+        clamp_index(iy + 2, params.src_h),
     );
 
     let row0 = wx[0] * sample(cols[0], rows[0], c, packed) + wx[1] * sample(cols[1], rows[0], c, packed)
@@ -102,7 +143,7 @@ fn warp_sample(s: u32, packed: bool) -> f32 {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+    let i = linear_index(global_id);
     if (i >= params.word_count) {
         return;
     }
@@ -119,7 +160,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn main_f32(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+    let i = linear_index(global_id);
     if (i >= params.word_count) {
         return;
     }

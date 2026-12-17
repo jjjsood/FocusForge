@@ -1,141 +1,189 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The checkpoint panel: a `CHECKPOINTS` heading row with `Export image`,
-// then the empty-state line or a fixed four-row scrolling list.
+// The checkpoint panel: a shelf at the dock's bottom holding the `Checkpoints` heading,
+// the empty-state line or the scrolling list, then the Save checkpoint and Export image pills.
+// The heading folds the line or list away, leaving the heading and the pills.
 
 import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
 import { FFButton } from "../../components/ff_button.slint";
 import { FFCheckpointRow } from "../../components/ff_checkpoint_row.slint";
+import { FFDivider } from "../../components/ff_divider.slint";
 import { FFSectionHeading } from "../../components/ff_section_heading.slint";
 import { FFScrollbar } from "../../components/ff_scrollbar.slint";
+import { FFShelfGround } from "../../components/ff_shelf_ground.slint";
+import { FFStatusText } from "../../components/ff_status_text.slint";
 import { Shell } from "../../shell_state.slint";
 
 export component FFCheckpointPanel inherits Rectangle {
-    // The list's viewport height, read once at install: a fixed height never
-    // fires `checkpoint-viewport-height-changed`.
+    // The list's viewport height, reported to the controller as it changes.
     out property <length> viewport-height: list-wrap.height;
-    // The list's top: below the heading row and a `space-2` gap.
-    property <length> content-top: Theme.space-3 + ShellGeometry.checkpoint-heading-height + Theme.space-2;
-    height: root.content-top
-        + (Shell.checkpoint-rows.length > 0 ? 4 * ShellGeometry.checkpoint-row-height : Theme.text-body.size * Theme.text-body.line-height)
-        + (Shell.checkpoint-rows.length > 0 ? Theme.space-3 : Theme.space-8);
+    // The list grows with its rows up to `checkpoint-list-rows`; the empty
+    // line takes one row.
+    property <length> list-height: Shell.checkpoint-rows.length > 0
+        ? min(ShellGeometry.checkpoint-list-rows * ShellGeometry.checkpoint-row-height, Shell.checkpoint-content-height)
+        : ShellGeometry.checkpoint-row-height;
+    property <length> list-top: rule.height + ShellGeometry.checkpoint-heading-height;
+    // 1 open, 0 folded; the fold's height follows it.
+    property <float> open-amount: Shell.checkpoints-folded ? 0 : 1;
+    animate open-amount { duration: Theme.motion-fast; easing: ease-out; }
+    property <length> fold-height: root.list-height * root.open-amount;
+    property <length> actions-width: root.width - ShellGeometry.dock-divider-width
+        - 2 * ShellGeometry.dock-content-inset;
+    // The two buttons go in two rows when their labels do not fit side by side.
+    property <bool> stacked: save-checkpoint.preferred-width + checkpoint-export.preferred-width
+        + Theme.space-2 > root.actions-width;
 
-    VerticalLayout {
-        padding-left: Theme.space-1;
-        padding-right: Theme.space-1;
-        padding-top: Theme.space-3;
-        padding-bottom: Theme.space-8;
+    height: root.list-top + root.fold-height + ShellGeometry.checkpoint-actions-gap
+        + ShellGeometry.button-height + ShellGeometry.dock-content-inset
+        + (root.stacked ? ShellGeometry.button-height + Theme.space-2 : 0px);
 
-        heading-row := HorizontalLayout {
-            height: ShellGeometry.checkpoint-heading-height;
-            alignment: space-between;
+    FFShelfGround {
+        x: ShellGeometry.dock-divider-width;
+        width: parent.width - self.x;
+        height: parent.height;
+    }
 
-            Text {
-                text: "CHECKPOINTS";
-                color: Theme.text-secondary;
-                font-size: Theme.text-section.size;
-                font-weight: Theme.text-section.weight;
-                letter-spacing: Theme.text-section.letter-spacing;
-                vertical-alignment: center;
-            }
+    rule := FFDivider {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+    }
 
-            VerticalLayout {
-                alignment: center;
+    FFSectionHeading {
+        x: ShellGeometry.dock-divider-width;
+        y: rule.height + ShellGeometry.checkpoint-heading-top;
+        width: parent.width - ShellGeometry.dock-divider-width;
+        group: true;
+        arrow-end: true;
+        collapsed: Shell.checkpoints-folded;
+        inset: ShellGeometry.dock-title-inset;
+        inset-end: ShellGeometry.dock-content-inset;
+        label: @tr("Checkpoint panel, heading" => "Checkpoints");
+        count: "\{Shell.checkpoint-count}";
+        toggled => { Shell.checkpoints-fold-toggled(); }
+    }
 
-                checkpoint-export := FFButton {
-                    kind: "default";
-                    compact: true;
-                    has-icon: true;
-                    icon-source: @image-url("../../../../../assets/icons/download.svg");
-                    text: "Export image";
-                    enabled: Shell.checkpoint-export-enabled;
-                    clicked => { Shell.checkpoint-export-requested(); }
-                }
-            }
+    fold := Rectangle {
+        x: 0px;
+        y: root.list-top;
+        width: parent.width;
+        height: root.fold-height;
+        clip: true;
+
+        if Shell.checkpoint-rows.length == 0: empty-note := FFStatusText {
+            x: ShellGeometry.dock-divider-width + ShellGeometry.dock-title-inset;
+            y: 0px;
+            width: parent.width - self.x - ShellGeometry.dock-content-inset;
+            height: ShellGeometry.checkpoint-row-height;
+            text: Shell.checkpoint-line;
+            tone: "disabled";
+            wrap: word-wrap;
         }
 
-        if Shell.checkpoint-rows.length == 0: empty-note := Text {
-            text: Shell.checkpoint-line;
-            min-height: Theme.text-body.size * Theme.text-body.line-height;
-            vertical-alignment: center;
-            color: Theme.text-disabled;
-            font-size: Theme.text-body.size;
-            font-weight: Theme.text-body.weight;
-            wrap: word-wrap;
+        list-wrap := Rectangle {
+            visible: Shell.checkpoint-rows.length > 0;
+            clip: true;
+            x: ShellGeometry.dock-divider-width + ShellGeometry.dock-band-inset;
+            y: 0px;
+            width: ShellGeometry.checkpoint-list-width;
+            height: root.list-height;
+
+            changed height => { Shell.checkpoint-viewport-height-changed(self.height); }
+
+            hit-area := TouchArea {
+                width: 100%;
+                height: 100%;
+                scroll-event(event) => {
+                    Shell.checkpoint-scrolled(-event.delta-y);
+                    accept
+                }
+            }
+
+            content := Rectangle {
+                x: 0px;
+                y: -Shell.checkpoint-scroll-y;
+                width: parent.width;
+                height: Shell.checkpoint-content-height;
+
+                for row[i] in Shell.checkpoint-rows: Rectangle {
+                    y: row.top;
+                    width: parent.width;
+                    height: row.kind == "separator" ? ShellGeometry.day-separator-height : ShellGeometry.checkpoint-row-height;
+
+                    if row.kind == "separator": FFSectionHeading {
+                        width: parent.width;
+                        inset: ShellGeometry.checkpoint-glyph-x;
+                        label: row.label;
+                        compact: true;
+                        opaque: false;
+                    }
+                    if row.kind == "row": FFCheckpointRow {
+                        chip: row.chip;
+                        algorithm: row.algorithm;
+                        time-text: row.time-text;
+                        selected: row.selected;
+                        flash: row.flash;
+                        deletable: row.deletable;
+                        clicked => { Shell.checkpoint-selected(i); }
+                        delete-requested => { Shell.checkpoint-delete-requested(i); }
+                    }
+                }
+            }
+
+            sticky-heading := FFSectionHeading {
+                x: 0px;
+                y: Shell.checkpoint-sticky.y;
+                width: parent.width;
+                inset: ShellGeometry.checkpoint-glyph-x;
+                label: Shell.checkpoint-sticky.label;
+                compact: true;
+                on-shelf: true;
+                pinned: true;
+                visible: Shell.checkpoint-sticky.shown;
+            }
+
+            scrollbar := FFScrollbar {
+                x: parent.width - self.width;
+                y: 0px;
+                height: parent.height;
+                content-height: Shell.checkpoint-content-height;
+                viewport-height: parent.height;
+                offset: Shell.checkpoint-scroll-y;
+                pointer(kind, y) => { Shell.checkpoint-scrollbar-pointer(kind, y); }
+                dragged(y) => { Shell.checkpoint-scrollbar-dragged(y); }
+            }
         }
     }
 
-    // Positioned outside the header's own padded layout: a row's fixed
-    // band width reaches `dock-band-inset` from the dock's edge, 2 px
-    // (`dock-content-inset - dock-band-inset`) further out than the
-    // header's own content column, so the list sits that far further left.
-    list-wrap := Rectangle {
-        visible: Shell.checkpoint-rows.length > 0;
-        clip: true;
-        x: -(ShellGeometry.dock-content-inset - ShellGeometry.dock-band-inset);
-        y: root.content-top;
-        width: ShellGeometry.dock-width - 2 * ShellGeometry.dock-band-inset;
-        height: 4 * ShellGeometry.checkpoint-row-height;
+    GridLayout {
+        x: ShellGeometry.dock-divider-width + ShellGeometry.dock-content-inset;
+        y: root.list-top + root.fold-height + ShellGeometry.checkpoint-actions-gap;
+        width: root.actions-width;
+        height: ShellGeometry.button-height + (root.stacked ? ShellGeometry.button-height + Theme.space-2 : 0px);
+        spacing: Theme.space-2;
 
-        changed height => { Shell.checkpoint-viewport-height-changed(self.height); }
-
-        hit-area := TouchArea {
-            width: 100%;
-            height: 100%;
-            scroll-event(event) => {
-                Shell.checkpoint-scrolled(-event.delta-y);
-                accept
-            }
+        save-checkpoint := FFButton {
+            row: 0;
+            col: 0;
+            horizontal-stretch: 1;
+            has-icon: true;
+            icon-source: @image-url("../../../../../assets/icons/save.svg");
+            text: @tr("Checkpoint panel, button" => "Save checkpoint");
+            enabled: Shell.can-save-checkpoint;
+            tooltip: @tr("Checkpoint panel, save tooltip" => "Keep the current state so you can return to it");
+            clicked => { Shell.save-checkpoint-requested(); }
         }
-
-        content := Rectangle {
-            x: 0px;
-            y: -Shell.checkpoint-scroll-y;
-            width: parent.width;
-            height: Shell.checkpoint-content-height;
-
-            for row[i] in Shell.checkpoint-rows: Rectangle {
-                y: row.top;
-                width: parent.width;
-                height: row.kind == "separator" ? ShellGeometry.day-separator-height : ShellGeometry.checkpoint-row-height;
-
-                if row.kind == "separator": FFSectionHeading {
-                    width: ShellGeometry.dock-width - 2 * ShellGeometry.dock-content-inset;
-                    label: row.label;
-                    compact: true;
-                    opaque: false;
-                }
-                if row.kind == "row": FFCheckpointRow {
-                    algorithm: row.algorithm;
-                    time-text: row.time-text;
-                    selected: row.selected;
-                    flash: row.flash;
-                    deletable: row.deletable;
-                    clicked => { Shell.checkpoint-selected(i); }
-                    delete-requested => { Shell.checkpoint-delete-requested(i); }
-                }
-            }
-        }
-
-        sticky-heading := FFSectionHeading {
-            x: 0px;
-            y: Shell.checkpoint-sticky.y;
-            width: ShellGeometry.dock-width - 2 * ShellGeometry.dock-content-inset;
-            label: Shell.checkpoint-sticky.label;
-            compact: true;
-            visible: Shell.checkpoint-sticky.shown;
-        }
-
-        scrollbar := FFScrollbar {
-            x: parent.width - self.width;
-            y: 0px;
-            height: parent.height;
-            content-height: Shell.checkpoint-content-height;
-            viewport-height: parent.height;
-            offset: Shell.checkpoint-scroll-y;
-            pointer(kind, y) => { Shell.checkpoint-scrollbar-pointer(kind, y); }
-            dragged(y) => { Shell.checkpoint-scrollbar-dragged(y); }
+        checkpoint-export := FFButton {
+            row: root.stacked ? 1 : 0;
+            col: root.stacked ? 0 : 1;
+            horizontal-stretch: 1;
+            has-icon: true;
+            icon-source: @image-url("../../../../../assets/icons/download.svg");
+            text: @tr("Checkpoint panel, button" => "Export image");
+            enabled: Shell.checkpoint-export-enabled;
+            tooltip: @tr("Checkpoint panel, export tooltip" => "Save this result as a TIFF, PNG or JPEG file");
+            clicked => { Shell.checkpoint-export-requested(); }
         }
     }
 }

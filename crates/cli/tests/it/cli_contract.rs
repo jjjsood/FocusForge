@@ -174,6 +174,19 @@ fn flags_cpu_is_feature_gated() {
 }
 
 #[test]
+fn stack_help_states_tile_size_cap() {
+    let output = common::cli_bin("cli_contract")
+        .args(["stack", "--help"])
+        .output()
+        .expect("stack help must run");
+    let help = String::from_utf8_lossy(&output.stdout);
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    let needle = "On a GPU, a size whose tile the device cannot take is lowered to the largest it \
+                  can, with a notice";
+    assert!(help.contains(needle), "{needle} missing from {help}");
+}
+
+#[test]
 fn flags_new_processing_names_parse_on_every_carrier() {
     for mut args in [
         vec![

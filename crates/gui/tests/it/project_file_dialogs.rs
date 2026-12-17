@@ -16,6 +16,9 @@ use focusforge_core::project::container::{ContainerWriter, Index};
 use focusforge_core::project::{self, Metrics, SealRequest};
 use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
 use focusforge_gui::entry::LocateTarget;
+use focusforge_gui::texts::english;
+#[cfg(unix)]
+use focusforge_gui::texts::{Text, TextKey};
 use focusforge_gui::{AppController, OpenOutcome, RefusalAction};
 
 const SPP: u32 = 3;
@@ -152,10 +155,10 @@ fn fingerprint_mismatch_blocks_and_does_not_default_to_proceed() {
         0,
         "no tab exists while a mismatch is pending"
     );
-    let (title, body, _file_name) = controller
+    let (body, _file_name) = controller
         .mismatch_copy()
         .expect("a mismatch must be pending");
-    assert_eq!(title, "These frames have changed");
+    let body = english(&body);
     assert!(
         body.contains("3 frames"),
         "names the recorded frame count: {body}"
@@ -206,9 +209,10 @@ fn unresolvable_sources_warn_and_open() {
         !controller.checkpoints_panel().entries.is_empty(),
         "history is listable"
     );
-    let (_title, body, _file_name) = controller
+    let (body, _file_name) = controller
         .sources_notice()
         .expect("a missing-sources notice must be raised");
+    let body = english(&body);
     assert!(body.contains("3 of 3"), "counts the missing frames: {body}");
 
     // A project whose frames are all present shows neither the modal nor
@@ -229,8 +233,14 @@ fn missing_sources_wording_is_shared() {
 
     let mut controller = AppController::new();
     common::open_and_settle(&mut controller, &[copied]);
-    let card_reason = controller.project_cards()[0].reason.clone();
-    let (_title, body, _file_name) = controller.sources_notice().unwrap();
+    let card_reason = english(
+        controller.project_cards()[0]
+            .reason
+            .as_ref()
+            .expect("the card names its reason"),
+    );
+    let (body, _file_name) = controller.sources_notice().unwrap();
+    let body = english(&body);
     assert!(
         body.starts_with(&card_reason),
         "the dialog's first sentence is the card's reason, verbatim: card={card_reason:?} body={body:?}"
@@ -238,7 +248,7 @@ fn missing_sources_wording_is_shared() {
 
     // Built by one function, for two different counts.
     assert_eq!(
-        focusforge_gui::overlay::sources_missing_sentence(1, 5),
+        english(&focusforge_gui::overlay::sources_missing_sentence(1, 5)),
         "1 of 5 frames are missing."
     );
     assert_ne!(
@@ -443,7 +453,7 @@ fn refusals_report_their_cause_and_open_nothing() {
             controller.pending_mismatch().is_none(),
             "{name}: no pending mismatch"
         );
-        let message = controller.last_refusal().unwrap().to_string();
+        let message = english(controller.last_refusal().unwrap());
         for forbidden in ["blob", "zip", "delta", "snapshot", "No frames here"] {
             assert!(
                 !message.contains(forbidden),
@@ -487,10 +497,7 @@ fn refusals_report_their_cause_and_open_nothing() {
 /// The refusal a controller is showing: its own title and what it offers.
 fn refusal(controller: &AppController) -> (String, RefusalAction) {
     (
-        controller
-            .refusal_title()
-            .expect("a refusal is raised")
-            .to_string(),
+        english(controller.refusal_title().expect("a refusal is raised")),
         controller.refusal_action().expect("a refusal is raised"),
     )
 }
@@ -541,6 +548,45 @@ fn refusal_titles_name_their_own_cause() {
             &controller,
             "This folder cannot be read",
             PickFolder,
+        );
+        assert_eq!(
+            controller.refusal_title(),
+            Some(&Text::new(TextKey::RefusedFolder))
+        );
+        let read_err = std::fs::read_dir(&*root).unwrap_err();
+        assert_eq!(
+            controller.last_refusal(),
+            Some(&Text::plain(format!("{}: {read_err}", root.display()))),
+            "unreadable folder: the cause is shown as it is"
+        );
+    }
+
+    #[cfg(unix)]
+    if let Some(root) = common::readonly_dir("refusal_titles_locked_project", 0o500, |dir| {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.join("locked.ffp");
+        std::fs::write(&file, b"sealed away").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }) {
+        let file = root.join("locked.ffp");
+        let cause = std::fs::File::open(&file).unwrap_err().to_string();
+        let mut controller = AppController::new();
+        common::open_and_settle(&mut controller, &[file]);
+        check(
+            "locked project",
+            &controller,
+            "This project cannot be opened",
+            Close,
+        );
+        assert_eq!(
+            controller.refusal_title(),
+            Some(&Text::new(TextKey::RefusedProject))
+        );
+        let body = controller.last_refusal().expect("a refusal is raised");
+        assert_eq!(body, &Text::new(TextKey::ProjectIo).value(cause.as_str()));
+        assert_eq!(
+            english(body),
+            format!("The project file can't be read: {cause}")
         );
     }
 
@@ -644,7 +690,7 @@ fn refusal_titles_name_their_own_cause() {
         Close,
     );
     assert_eq!(
-        controller.last_refusal(),
+        controller.last_refusal().map(english).as_deref(),
         Some("demo.ffp couldn't be opened."),
         "relocated project that cannot reopen: the body names the project file"
     );
@@ -701,7 +747,7 @@ fn missing_frame_refusal_offers_locate() {
         refusal(&controller),
         ("Frame missing".to_string(), RefusalAction::LocateTab(id))
     );
-    let body = controller.last_refusal().unwrap();
+    let body = english(controller.last_refusal().unwrap());
     assert!(body.contains("frame-01.tif"), "the file is named: {body}");
     assert!(controller.images_panel().rows.iter().any(|r| r.unresolved));
 
@@ -712,7 +758,7 @@ fn missing_frame_refusal_offers_locate() {
     }
     common::locate_and_settle(&mut controller, LocateTarget::Tab(id), wrong);
     assert_eq!(
-        controller.refusal_title(),
+        controller.refusal_title().map(english).as_deref(),
         Some("These are not the project's frames")
     );
     assert!(controller.images_panel().rows.iter().any(|r| r.unresolved));
@@ -790,10 +836,10 @@ fn both_source_dialogs_name_the_project_file_alike() {
                 controller.project_tabs()[0].title,
                 copy.trim_end_matches(".ffp")
             );
-            controller.sources_notice().expect("sources are missing").2
+            controller.sources_notice().expect("sources are missing").1
         } else {
             assert!(matches!(outcome, OpenOutcome::Mismatch(_)), "{copy}");
-            controller.mismatch_copy().expect("a mismatch is pending").2
+            controller.mismatch_copy().expect("a mismatch is pending").1
         };
         assert_eq!(file_name, copy, "{fixture} opened as {copy}");
     }

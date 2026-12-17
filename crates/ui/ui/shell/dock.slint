@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // The dock: from the tab strip to the bottom bar. Composes the mode switch,
-// the checkpoint panel and the dock tab row with the dock's own chrome.
+// the tab row, the content and the checkpoint panel with the dock's own chrome.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFAppear } from "../components/ff_appear.slint";
 import { FFRunSummary } from "../components/ff_run_summary.slint";
 import { FFPanePlaceholder } from "../components/ff_pane_placeholder.slint";
+import { FFStatusText } from "../components/ff_status_text.slint";
 import { FFModeSwitch } from "dock/mode_switch.slint";
 import { FFCheckpointPanel } from "dock/checkpoint_panel.slint";
 import { FFDockTabs } from "dock/dock_tabs.slint";
@@ -15,7 +16,7 @@ import { FFSettingsPanel } from "dock/settings_panel.slint";
 import { FFImagesPanel } from "dock/images_panel.slint";
 import { FFLiveSettingsPanel } from "dock/live_settings_panel.slint";
 import { FFRigHeader } from "dock/rig_header.slint";
-import { FFLiveInfoPanel } from "dock/live_info_panel.slint";
+import { FFRigStatus } from "dock/rig_status.slint";
 import { Shell } from "../shell_state.slint";
 
 export component FFDock inherits Rectangle {
@@ -28,38 +29,38 @@ export component FFDock inherits Rectangle {
     callback images-other-key-pressed(KeyEvent) -> EventResult;
     callback images-other-key-released(KeyEvent) -> EventResult;
 
-    // Where the settings/images panel content starts: right under the tab
-    // row in stacking mode, right under the checkpoint rule in editor mode
-    // -- the dock tab row is hidden there (below), and the legend it
-    // uncovers replaces it with no gap of its own.
+    // Where the settings/images panel content starts: right under the tab row.
     property <bool> live-list-shown: Shell.dock-tab == "images" && Shell.live-frames.length > 0;
-    property <length> content-top: Shell.mode == "stacking"
-        ? dock-tabs.y + dock-tabs.height + Theme.space-2
-        : dock-tabs.y;
+    property <length> content-top: dock-tabs.y + dock-tabs.height;
+    // The content runs down to the checkpoint panel, or on the Live stack to
+    // the rig status.
+    property <length> content-bottom: Shell.live-stack-selected ? rig-status.y : checkpoint-panel.y;
 
     background: Theme.surface-raised;
 
-    VerticalLayout {
-        padding-left: ShellGeometry.dock-content-inset;
-        padding-right: ShellGeometry.dock-content-inset;
-        padding-top: Theme.space-2;
-        spacing: Theme.space-2;
-        alignment: start;
+    mode-switch := FFModeSwitch {
+        x: ShellGeometry.dock-divider-width + ShellGeometry.dock-content-inset;
+        y: ShellGeometry.dock-top-inset;
+        width: parent.width - self.x - ShellGeometry.dock-content-inset;
+        height: ShellGeometry.mode-switch-height;
+        visible: !Shell.live-stack-selected;
+    }
 
-        mode-switch := FFModeSwitch {
-            visible: !Shell.live-stack-selected;
-        }
+    dock-tabs := FFDockTabs {
+        x: ShellGeometry.dock-divider-width;
+        y: Shell.live-stack-selected ? rig-header.height + Theme.space-1
+            : mode-switch.y + mode-switch.height + Theme.space-2;
+        width: parent.width - self.x;
+        sources-only: Shell.mode == "editor";
+        active: Shell.dock-tab;
+        tab-selected(t) => { Shell.dock-tab-selected(t); }
+    }
 
-        checkpoint-panel := FFCheckpointPanel {
-            visible: !Shell.live-stack-selected;
-        }
-
-        dock-tabs := FFDockTabs {
-            // Hidden in editor mode: the legend shows in their place.
-            shown: Shell.project-loaded && Shell.mode == "stacking";
-            active: Shell.dock-tab;
-            tab-selected(t) => { Shell.dock-tab-selected(t); }
-        }
+    checkpoint-panel := FFCheckpointPanel {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        visible: !Shell.live-stack-selected;
     }
 
     settings-appear := FFAppear {
@@ -71,9 +72,8 @@ export component FFDock inherits Rectangle {
         // dock's own right edge: the panel starts `dock-content-inset` in,
         // and ends `dock-scrollbar-inset` short of the dock's far side.
         width: ShellGeometry.dock-width - ShellGeometry.dock-content-inset - ShellGeometry.dock-scrollbar-inset;
-        height: parent.height - self.y - ShellGeometry.dock-content-inset;
-        // The tabs are gone in editor mode, and with them the Settings
-        // panel -- the legend takes the whole dock body there instead.
+        height: root.content-bottom - self.y;
+        // The editor has no Settings panel -- the legend takes the dock body.
         shown: Shell.project-loaded && Shell.mode == "stacking" && Shell.dock-tab == "settings";
 
         settings-panel := FFSettingsPanel {
@@ -85,10 +85,10 @@ export component FFDock inherits Rectangle {
     }
 
     images-appear := FFAppear {
-        x: ShellGeometry.dock-content-inset;
+        x: ShellGeometry.dock-divider-width + ShellGeometry.dock-band-inset;
         y: root.content-top;
-        width: ShellGeometry.dock-width - ShellGeometry.dock-content-inset - ShellGeometry.dock-scrollbar-inset;
-        height: parent.height - self.y - ShellGeometry.dock-content-inset;
+        width: ShellGeometry.dock-width - self.x - ShellGeometry.dock-scrollbar-inset;
+        height: root.content-bottom - self.y;
         // The legend always shows in editor mode, tabs or none.
         shown: Shell.project-loaded && (Shell.mode == "editor" || Shell.dock-tab == "images");
 
@@ -97,7 +97,9 @@ export component FFDock inherits Rectangle {
             height: 100%;
             rows: Shell.images-rows;
             content-height: Shell.images-content-height;
-            header-text: Shell.images-header-text;
+            header-label: @tr("Dock, frame list heading" => "Frames");
+            header-count: Shell.images-header-count;
+            header-note: Shell.images-header-note;
             presentation: Shell.images-presentation;
             tooltip-max-width: root.tooltip-max-width;
             list-viewport-y <=> Shell.images-list-viewport-y;
@@ -129,96 +131,91 @@ export component FFDock inherits Rectangle {
         }
     }
 
-    no-project-note := Text {
-        x: ShellGeometry.dock-content-inset + Theme.space-1;
-        y: checkpoint-rule.y + checkpoint-rule.height + Theme.space-4;
+    no-project-note := FFStatusText {
+        x: ShellGeometry.dock-divider-width + ShellGeometry.dock-title-inset;
+        y: root.content-top + Theme.space-4;
         height: Theme.text-body.size * Theme.text-body.line-height;
         visible: !Shell.project-loaded && !Shell.live-stack-selected;
-        text: "No project open.";
-        color: Theme.text-disabled;
-        font-size: Theme.text-body.size;
-        font-weight: Theme.text-body.weight;
-        vertical-alignment: center;
+        text: @tr("Dock, empty-state note" => "No project open.");
+        tone: "disabled";
     }
 
-    // The rule under the checkpoint panel, full dock width -- 1 px of
-    // `border.default`.
-    checkpoint-rule := Rectangle {
-        visible: !Shell.live-stack-selected;
-        x: 0px;
-        y: checkpoint-panel.y + checkpoint-panel.height;
-        width: parent.width;
-        height: 1px;
-        background: Theme.border-default;
-    }
-
+    // The cards, placeholder, frame list or settings between the tab row and
+    // the rig status.
     if Shell.live-stack-selected: VerticalLayout {
-        x: ShellGeometry.dock-content-inset;
-        y: Theme.space-2;
-        width: parent.width - 2 * ShellGeometry.dock-content-inset;
-        height: parent.height - self.y;
-        spacing: Theme.space-3;
+        x: ShellGeometry.dock-divider-width;
+        y: root.content-top;
+        width: parent.width - self.x;
+        height: root.content-bottom - self.y;
         // The frame list takes the height the rest leaves.
         alignment: root.live-list-shown ? LayoutAlignment.stretch : LayoutAlignment.start;
 
-        // The rig header is drawn last, over the tabs, so its popover covers
-        // them; this keeps its place and the info panel's.
-        Rectangle {
-            // A card keeps its side inset from the info panel too.
-            height: rig-header.height + info-panel.height - Theme.space-2 - Theme.space-3
-                + (Shell.live-next-run-shown || Shell.live-run-card.heading != "" ? Theme.space-2 : Theme.space-1);
+        // One card at a time over the list.
+        if Shell.dock-tab == "images" && Shell.live-next-run-shown: HorizontalLayout {
+            padding-left: ShellGeometry.dock-content-inset;
+            padding-right: ShellGeometry.dock-content-inset;
+            padding-top: Theme.space-3;
+            padding-bottom: Theme.space-1;
+
+            FFRunSummary {
+                heading: @tr("Next run card, heading" => "Next run");
+                note: @tr("Next run card, note" => "From Settings");
+                empty-title: @tr("Next run card, empty title" => "Range not set yet");
+                empty-body: @tr("Next run card, empty body" => "Set it in Settings or with the jog bar.");
+                rows: Shell.live-settings.summary;
+            }
         }
-        // One card at a time over the tabs.
-        if Shell.live-next-run-shown: FFRunSummary {
-            heading: "NEXT RUN";
-            note: "from Settings";
-            empty-title: "Range not set yet";
-            empty-body: "Set it in Settings or with the jog bar.";
-            rows: Shell.live-settings.summary;
+        if Shell.dock-tab == "images" && Shell.live-run-card.heading != "": HorizontalLayout {
+            padding-left: ShellGeometry.dock-content-inset;
+            padding-right: ShellGeometry.dock-content-inset;
+            padding-top: Theme.space-3;
+            padding-bottom: Theme.space-1;
+
+            FFRunSummary {
+                heading: Shell.live-run-card.heading;
+                status-icon: Shell.live-run-card.status-icon;
+                title: Shell.live-run-card.title;
+                quiet-title: Shell.live-run-card.quiet-title;
+                lines: Shell.live-run-card.lines;
+                gaps: Shell.live-run-card.gaps;
+                gap-lines-shown: Shell.live-run-card.gap-lines-shown;
+                closing-lines: Shell.live-run-card.closing-lines;
+                gaps-viewport-y <=> Shell.live-run-gaps-viewport-y;
+                positions: Shell.live-run-card.positions;
+                positions-viewport-y <=> Shell.live-run-positions-viewport-y;
+                positions-scrollbar-pointer(kind, y, cy, ch, vh) => { Shell.live-run-positions-scrollbar-pointer(kind, y, cy, ch, vh); }
+                gaps-scrollbar-pointer(kind, y, cy, ch, vh) => { Shell.live-run-gaps-scrollbar-pointer(kind, y, cy, ch, vh); }
+                positions-scrollbar-dragged(y, ch, vh) => { Shell.live-run-positions-scrollbar-dragged(y, ch, vh); }
+                gaps-scrollbar-dragged(y, ch, vh) => { Shell.live-run-gaps-scrollbar-dragged(y, ch, vh); }
+            }
         }
-        if Shell.live-run-card.heading != "": FFRunSummary {
-            heading: Shell.live-run-card.heading;
-            status-icon: Shell.live-run-card.status-icon;
-            title: Shell.live-run-card.title;
-            quiet-title: Shell.live-run-card.quiet-title;
-            lines: Shell.live-run-card.lines;
-            gaps: Shell.live-run-card.gaps;
-            gap-lines-shown: Shell.live-run-card.gap-lines-shown;
-            closing-lines: Shell.live-run-card.closing-lines;
-            gaps-viewport-y <=> Shell.live-run-gaps-viewport-y;
-            positions: Shell.live-run-card.positions;
-            positions-viewport-y <=> Shell.live-run-positions-viewport-y;
-            positions-scrollbar-pointer(kind, y, cy, ch, vh) => { Shell.live-run-positions-scrollbar-pointer(kind, y, cy, ch, vh); }
-            gaps-scrollbar-pointer(kind, y, cy, ch, vh) => { Shell.live-run-gaps-scrollbar-pointer(kind, y, cy, ch, vh); }
-            positions-scrollbar-dragged(y, ch, vh) => { Shell.live-run-positions-scrollbar-dragged(y, ch, vh); }
-            gaps-scrollbar-dragged(y, ch, vh) => { Shell.live-run-gaps-scrollbar-dragged(y, ch, vh); }
-        }
-        FFDockTabs {
-            shown: true;
-            active: Shell.dock-tab;
-            tab-selected(t) => { Shell.dock-tab-selected(t); }
-        }
-        if Shell.dock-tab == "images" && Shell.live-frames.length == 0: FFPanePlaceholder {
-            width: parent.width;
-            compact: true;
-            content-inset: Theme.space-6;
-            title: "No frames yet";
-            body: "";
+        if Shell.dock-tab == "images" && Shell.live-frames.length == 0: VerticalLayout {
+            padding-top: Theme.space-3;
+
+            FFPanePlaceholder {
+                width: parent.width;
+                compact: true;
+                content-inset: Theme.space-6;
+                title: @tr("Live frame list, empty title" => "No frames yet");
+                body: @tr("Live frame list, empty body" => "Frames appear here live as the rail shoots.");
+            }
         }
         if root.live-list-shown: Rectangle {
             vertical-stretch: 1;
 
             live-list := FFImagesPanel {
-                x: 0px;
-                y: -Theme.space-1;
-                width: ShellGeometry.dock-width - ShellGeometry.dock-content-inset - ShellGeometry.dock-scrollbar-inset;
-                height: parent.height - self.y - ShellGeometry.dock-content-inset;
+                x: ShellGeometry.dock-band-inset;
+                y: 0px;
+                width: parent.width - self.x - ShellGeometry.dock-scrollbar-inset;
+                height: parent.height;
                 mutable: false;
                 rows: Shell.live-frames;
                 row-flags: Shell.live-frame-flags;
                 content-height: Shell.live-frames-content-height;
-                header-text: Shell.live-frames-header;
+                header-label: @tr("Dock, frame list heading" => "Frames");
+                header-count: Shell.live-frames-count;
                 header-note: Shell.live-frames-note;
+                presentation: "live";
                 tooltip-max-width: root.tooltip-max-width;
                 list-viewport-y <=> Shell.live-frames-viewport-y;
                 follows-end: true;
@@ -233,25 +230,28 @@ export component FFDock inherits Rectangle {
                 }
             }
         }
-        if Shell.dock-tab == "settings": FFLiveSettingsPanel {
+        if Shell.dock-tab == "settings": HorizontalLayout {
+            padding-left: ShellGeometry.dock-content-inset;
+            padding-right: ShellGeometry.dock-content-inset;
+            padding-top: Theme.space-3;
+
+            FFLiveSettingsPanel { }
         }
     }
 
-    // The 1 px rule at x 1180 that separates the dock from the toolbar and
-    // the canvas.
+    // The rule that separates the dock from the toolbar and the canvas.
     dock-edge := Rectangle {
         x: 0px;
         y: 0px;
-        width: 1px;
+        width: ShellGeometry.dock-divider-width;
         height: parent.height;
         background: Theme.border-default;
     }
 
-    info-panel := FFLiveInfoPanel {
+    rig-status := FFRigStatus {
         x: 0px;
-        y: rig-header.height;
+        y: parent.height - self.height;
         width: parent.width;
-        height: self.preferred-height;
         visible: Shell.live-stack-selected;
     }
 

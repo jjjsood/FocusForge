@@ -12,12 +12,13 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 
 use focusforge_core::project::Checkpoint;
-use focusforge_core::project::Op;
 pub use focusforge_core::project::{InMemoryCheckpoint, InMemoryKind, ParentRef};
 use focusforge_core::registry;
 
+use crate::texts::{Text, TextKey};
+
 /// A row's own height, top to top of the next row.
-pub const ROW_HEIGHT: f32 = 40.0;
+pub const ROW_HEIGHT: f32 = 50.0;
 /// A day separator's own height.
 pub const SEPARATOR_HEIGHT: f32 = 16.0;
 
@@ -27,8 +28,9 @@ pub const SEPARATOR_HEIGHT: f32 = 16.0;
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckpointEntry {
     /// `Some` draws a compact `FFSectionHeading`; `None` draws `FFCheckpointRow`.
-    pub separator_label: Option<String>,
-    pub algorithm: String,
+    pub separator_label: Option<Text>,
+    /// The row's name; an empty plain text for a separator.
+    pub algorithm: Text,
     pub time_text: String,
     pub top: f32,
     pub selected: bool,
@@ -44,19 +46,12 @@ pub struct CheckpointEntry {
     /// The creation generation of a row a checkpoint creation just added;
     /// `None` for every other entry.
     pub fresh: Option<u64>,
+    /// The checkpoint's colour; `None` for a separator. [`build_model`]
+    /// leaves it unset, the controller fills it.
+    pub colour: Option<[u8; 3]>,
 }
 
 pub(crate) use focusforge_core::project::{held_index, held_key, stroke_chain};
-
-/// The counted phrase a question about unsaved ops opens with, in digits:
-/// "12 brush strokes", or empty for no ops.
-pub(crate) fn op_summary<'a>(ops: impl IntoIterator<Item = &'a Op>) -> String {
-    match ops.into_iter().count() {
-        0 => String::new(),
-        1 => "1 brush stroke".to_string(),
-        count => format!("{count} brush strokes"),
-    }
-}
 
 /// The checkpoint panel's whole state -- entries and the scroll offset
 /// [`crate::scroll::clamp_scroll`] already clamps for the
@@ -105,16 +100,16 @@ fn local_datetime(unix_secs: i64) -> Option<ZonedDateTime> {
         .map(|at| at.to_zoned_datetime(TimeZone::system()))
 }
 
-/// `TODAY`/`YESTERDAY` for the last two local days, `"12 SEP 2026"` beyond
+/// `Today`/`Yesterday` for the last two local days, `"12 Sep 2026"` beyond
 /// that -- `today` is the caller's own reading of the local date, so a test
 /// can pin it instead of racing the real clock.
-fn day_label(date: Date, today: Date) -> String {
+fn day_label(date: Date, today: Date) -> Text {
     if date == today {
-        "TODAY".to_string()
+        Text::new(TextKey::DayToday)
     } else if today.yesterday().ok() == Some(date) {
-        "YESTERDAY".to_string()
+        Text::new(TextKey::DayYesterday)
     } else {
-        date.strftime("%d %b %Y").to_string().to_uppercase()
+        Text::plain(date.strftime("%d %b %Y").to_string())
     }
 }
 
@@ -263,31 +258,35 @@ pub fn build_model(
         if multi_day && last_date != Some(date) {
             entries.push(CheckpointEntry {
                 separator_label: Some(day_label(date, today)),
-                algorithm: String::new(),
+                algorithm: Text::plain(""),
                 time_text: String::new(),
                 top,
                 selected: false,
                 id: None,
                 next_separator_top: None,
                 fresh: None,
+                colour: None,
             });
             top += SEPARATOR_HEIGHT;
             last_date = Some(date);
         }
         let id = row.id();
+        let key = if row.is_retouch() {
+            TextKey::RetouchOn
+        } else {
+            TextKey::Plain
+        };
+        let method = row.algorithm();
         entries.push(CheckpointEntry {
             separator_label: None,
-            algorithm: if row.is_retouch() {
-                format!("Retouch on {}", algorithm_label(row.algorithm()))
-            } else {
-                algorithm_label(row.algorithm())
-            },
+            algorithm: Text::new(key).method(method, algorithm_label(method)),
             time_text: local_hhmmss(row.created_at()),
             top,
             selected: selected == Some(id.as_str()),
             id: Some(id),
             next_separator_top: None,
             fresh: None,
+            colour: None,
         });
         top += ROW_HEIGHT;
     }
@@ -313,6 +312,8 @@ pub fn build_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::texts::{english, render};
+    use focusforge_core::project::Op;
 
     fn checkpoint(id: &str, created_at: i64) -> Checkpoint {
         Checkpoint {
@@ -329,6 +330,66 @@ mod tests {
             hidden: false,
             colour_index: None,
         }
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn a_day_label_is_a_key_for_the_last_two_days_and_the_date_before() {
+        let today = jiff::civil::date(2026, 1, 1);
+        for (date, label, words) in [
+            (today, Text::new(TextKey::DayToday), "Today"),
+            (
+                jiff::civil::date(2025, 12, 31),
+                Text::new(TextKey::DayYesterday),
+                "Yesterday",
+            ),
+            (
+                jiff::civil::date(2025, 12, 30),
+                Text::plain("30 Dec 2025"),
+                "30 Dec 2025",
+            ),
+        ] {
+            assert_eq!(day_label(date, today), label);
+            assert_eq!(english(&label), words);
+        }
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn checkpoint_rows_name_the_method_in_the_window_language() {
+        crate::window_language::init_test_window();
+        let app = crate::AppWindow::new().expect("the testing backend creates a window");
+        let noon = 1_756_468_800;
+        let mut fused = checkpoint("fused", noon - 120);
+        fused.algorithm = "weighted-average".to_string();
+        let mut retouched = checkpoint("retouched", noon - 60);
+        retouched.algorithm = fused.algorithm.clone();
+        retouched.ops = vec![stroke(1)];
+        let unregistered = checkpoint("unregistered", noon);
+        let today = local_datetime(noon).unwrap().date();
+        let saved = [&unregistered, &retouched, &fused];
+        let model = build_model(&saved, &[], &[], today, None, 0.0);
+        let shown = || -> Vec<String> {
+            model
+                .entries
+                .iter()
+                .map(|entry| render(&app, &entry.algorithm))
+                .collect()
+        };
+        let in_english = [
+            "a-stack-algorithm",
+            "Retouch on Soft transitions",
+            "Soft transitions",
+        ];
+        assert_eq!(shown(), in_english);
+
+        crate::window_language::apply(Some("qps"));
+        let pseudo = shown();
+        assert_eq!(pseudo[0], in_english[0], "an unregistered id");
+        for row in &pseudo[1..] {
+            assert!(!row.contains("Soft transitions"), "{row:?}");
+        }
+        assert!(!pseudo[1].contains("Retouch"), "{:?}", pseudo[1]);
     }
 
     #[test]
@@ -352,15 +413,14 @@ mod tests {
         let older_cp = checkpoint("b", noon - 3 * 86_400);
         let today = local_datetime(noon).unwrap().date();
         let model = build_model(&[&today_cp, &older_cp], &[], &[], today, None, 0.0);
-        let labels: Vec<&str> = model
+        let labels: Vec<&Text> = model
             .entries
             .iter()
-            .filter_map(|e| e.separator_label.as_deref())
+            .filter_map(|e| e.separator_label.as_ref())
             .collect();
         assert_eq!(labels.len(), 2, "one separator per distinct day");
-        assert_eq!(labels[0], "TODAY");
-        assert_ne!(labels[1], "TODAY");
-        assert_ne!(labels[1], "YESTERDAY");
+        assert_eq!(*labels[0], Text::new(TextKey::DayToday));
+        assert_eq!(labels[1].key, TextKey::Plain);
     }
 
     #[test]
@@ -369,7 +429,10 @@ mod tests {
         c.algorithm = "not-a-real-algorithm".to_string();
         let today = local_datetime(c.created_at).unwrap().date();
         let model = build_model(&[&c], &[], &[], today, None, 0.0);
-        assert_eq!(model.entries[0].algorithm, "not-a-real-algorithm");
+        assert_eq!(
+            model.entries[0].algorithm,
+            Text::new(TextKey::Plain).method("not-a-real-algorithm", "not-a-real-algorithm")
+        );
     }
 
     #[test]
@@ -397,21 +460,21 @@ mod tests {
                 .algorithm
                 .clone()
         };
-        assert_eq!(label("fused"), "Details");
-        assert_eq!(label("retouched"), "Retouch on Details");
-        assert_eq!(
-            label("held:0"),
-            "Retouch on Details",
-            "held ops on a saved parent"
-        );
+        let row = |key, id: &str, name: &str| Text::new(key).method(id, name);
+        let details = row(TextKey::RetouchOn, "laplacian", "Details");
+        assert_eq!(label("fused"), row(TextKey::Plain, "laplacian", "Details"));
+        assert_eq!(label("retouched"), details);
+        assert_eq!(english(&label("retouched")), "Retouch on Details");
+        assert_eq!(label("held:0"), details, "held ops on a saved parent");
+        let unregistered = "a-stack-algorithm";
         assert_eq!(
             label("held:1"),
-            "a-stack-algorithm",
+            row(TextKey::Plain, unregistered, unregistered),
             "a held fuse is not a retouch"
         );
         assert_eq!(
             label("held:2"),
-            "Retouch on a-stack-algorithm",
+            row(TextKey::RetouchOn, unregistered, unregistered),
             "held ops on a held fuse, unregistered id verbatim"
         );
     }
@@ -489,12 +552,13 @@ mod tests {
         assert_eq!(ids, ["held:1", "held:0", "a"], "newest first");
         assert_eq!(rows[0].time_text, local_hhmmss(map_at));
         assert_eq!(rows[1].time_text, local_hhmmss(ops_at));
-        assert_eq!(rows[0].algorithm, "Retouch on saved-algorithm");
-        assert_eq!(rows[1].algorithm, "Retouch on saved-algorithm");
-        let labels: Vec<&str> = model
+        let retouch = Text::new(TextKey::RetouchOn).method("saved-algorithm", "saved-algorithm");
+        assert_eq!(rows[0].algorithm, retouch);
+        assert_eq!(rows[1].algorithm, retouch);
+        let labels: Vec<&Text> = model
             .entries
             .iter()
-            .filter_map(|e| e.separator_label.as_deref())
+            .filter_map(|e| e.separator_label.as_ref())
             .collect();
         assert_eq!(labels.len(), 2, "today's rows, then the saved row's day");
     }
@@ -533,7 +597,8 @@ mod tests {
         assert_eq!(ids, ["held:2", "held:0", "b"]);
         assert_eq!(model.row_count, 3);
         assert_eq!(
-            rows[1].algorithm, "Retouch on hidden-algorithm",
+            rows[1].algorithm,
+            Text::new(TextKey::RetouchOn).method("hidden-algorithm", "hidden-algorithm"),
             "an op row names its hidden parent's algorithm"
         );
     }
@@ -585,16 +650,6 @@ mod tests {
             1.0,
             0.0,
         )
-    }
-
-    #[test]
-    fn an_op_summary_counts_in_digits() {
-        assert_eq!(op_summary(&[stroke(0)]), "1 brush stroke");
-        assert_eq!(
-            op_summary(&[stroke(0), stroke(1), stroke(2)]),
-            "3 brush strokes"
-        );
-        assert_eq!(op_summary(&[]), "");
     }
 
     fn ops_entry(ops: Vec<Op>, parent: Option<ParentRef>) -> InMemoryCheckpoint {

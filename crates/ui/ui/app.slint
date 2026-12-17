@@ -4,12 +4,17 @@
 // this file exports.
 
 import { Theme, TypeRole, ThemeProbe } from "theme.slint";
+import { Texts } from "texts.slint";
+import { ParamTexts } from "param_texts.slint";
+import { ButtonTexts } from "button_texts.slint";
 // Re-exported so Rust can reach them through this file; `Primitives` stays
 // unreachable outside `theme.slint`.
-export { Theme, TypeRole, ThemeProbe }
+export { Theme, TypeRole, ThemeProbe, Texts, ParamTexts, ButtonTexts }
 
 import { StageTile } from "components/ff_stage_view.slint";
 export { StageTile }
+import { ShortcutChord } from "components/ff_shortcut_row.slint";
+export { ShortcutChord }
 
 import { GapCellMark, GapLabelMark, GapTag } from "components/ff_gap_cell.slint";
 export { GapCellMark, GapLabelMark, GapTag }
@@ -27,7 +32,7 @@ import { FFIconBar } from "shell/icon_bar.slint";
 import { FFNotificationCenter } from "shell/notification_center.slint";
 import { FFSettingsModal, FFManifestRow } from "shell/settings_modal.slint";
 export { FFManifestRow }
-import { FFCheckpointDelete, FFResumeRuns, FFDeviceChoice, FFCloseGuard, FFDivergenceWarning, FFExportDialog, FFFingerprintMismatch, FFFrameSetWarning, FFGroupingQuestion, FFRefusalDialog, FFSourcesMissing, FFDriverConfirm, FFConnectionTest } from "shell/dialogs.slint";
+import { FFCheckpointDelete, FFWorkingFolderChange, FFLogFolderChange, FFCrashFolderChange, FFSettingsMove, FFSettingsExisting, FFResumeRuns, FFDeviceChoice, FFCloseGuard, FFDivergenceWarning, FFExportDialog, FFFingerprintMismatch, FFFrameSetWarning, FFGroupingQuestion, FFMergeQuestion, FFRefusalDialog, FFSourcesMissing, FFDriverConfirm, FFConnectionTest } from "shell/dialogs.slint";
 import { FFToast } from "components/ff_toast.slint";
 import { FFDialog } from "components/ff_dialog.slint";
 import { FFProjectsOverlay } from "shell/projects_overlay.slint";
@@ -37,19 +42,22 @@ import { FFAnalyticsOverlay } from "shell/analytics_overlay.slint";
 import { FFJogBar } from "shell/jog_bar.slint";
 import { FFLoadingIndicator } from "shell/loading.slint";
 import { RunSummaryRow, RunSummaryLine, RunSummaryGap } from "components/ff_run_summary.slint";
-import { Shell, ProjectTabView, LiveRunCard, ImageRowView, LiveRangeField, LiveTimingRow, LiveFindRange, LiveTurntableField, LiveTurntable, LiveSettings, LiveInfo, RigProfileRow, RigView, CheckpointEntryView, CheckpointStickyView, SettingsRow, SectionHeadView, JogBarView, RigSettingRowView, RigFieldView, RigColumnView, RigEditorView, SearchRowView, SearchGroupView, FunctionChipView, NotificationRowView, AnalyticsRowView, CalculatorFieldView, RecentRowView, ProjectCardView, AboutState, UpdateControlsState, InputRow, InputGroup, PerformanceCap, PerformanceState, StoragePathState, StorageState, TestStepView, RigTestView, ExportRowView } from "shell_state.slint";
-export { Shell, ProjectTabView, LiveRunCard, ImageRowView, LiveRangeField, LiveTimingRow, LiveFindRange, LiveTurntableField, LiveTurntable, LiveSettings, LiveInfo, RigProfileRow, RigView, CheckpointEntryView, CheckpointStickyView, SettingsRow, SectionHeadView, JogBarView, RigSettingRowView, RigFieldView, RigColumnView, RigEditorView, RunSummaryRow, RunSummaryLine, RunSummaryGap, SearchRowView, SearchGroupView, FunctionChipView, NotificationRowView, AnalyticsRowView, CalculatorFieldView, RecentRowView, ProjectCardView, AboutState, UpdateControlsState, InputRow, InputGroup, PerformanceCap, PerformanceState, StoragePathState, StorageState, TestStepView, RigTestView, ExportRowView }
+import { Shell, ProjectTabView, LiveRunCard, ImageRowView, LiveRangeField, LiveTimingRow, LiveFindRange, LiveTurntableField, LiveTurntable, LiveSettings, LiveInfo, RigProfileRow, RigView, CheckpointEntryView, CheckpointStickyView, SettingsRow, SectionHeadView, JogBarView, RigSettingRowView, RigFieldView, RigColumnView, RigEditorView, SearchRowView, SearchGroupView, FunctionChipView, NotificationRowView, AnalyticsRowView, CalculatorFieldView, RecentRowView, ProjectCardView, AboutState, UpdateControlsState, ShortcutRow, ShortcutArea, PerformanceCap, PerformanceState, FolderFieldState, StorageState, TestStepView, RigTestView, ExportRowView } from "shell_state.slint";
+export { Shell, ProjectTabView, LiveRunCard, ImageRowView, LiveRangeField, LiveTimingRow, LiveFindRange, LiveTurntableField, LiveTurntable, LiveSettings, LiveInfo, RigProfileRow, RigView, CheckpointEntryView, CheckpointStickyView, SettingsRow, SectionHeadView, JogBarView, RigSettingRowView, RigFieldView, RigColumnView, RigEditorView, RunSummaryRow, RunSummaryLine, RunSummaryGap, SearchRowView, SearchGroupView, FunctionChipView, NotificationRowView, AnalyticsRowView, CalculatorFieldView, RecentRowView, ProjectCardView, AboutState, UpdateControlsState, ShortcutRow, ShortcutArea, PerformanceCap, PerformanceState, FolderFieldState, StorageState, TestStepView, RigTestView, ExportRowView }
 export { SummaryCell }
 
 // Sees every key press ahead of the element that holds keyboard focus.
 component FFKeyRoot inherits Window {
     // Takes the press when it answers `accept`.
     callback key-captured(KeyEvent) -> EventResult;
+    // A press no focus holder took.
+    callback key-unhandled(KeyEvent) -> EventResult;
 
     FocusScope {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(event) => { return root.key-captured(event); }
+        key-pressed(event) => { return root.key-unhandled(event); }
         @children
     }
 }
@@ -72,6 +80,10 @@ export component AppWindow inherits FFKeyRoot {
     // The stop key of a moving rail; true takes the press.
     callback stop-key-pressed(string, bool, bool, bool, bool) -> bool;
     key-captured(event) => { return root.capture-key(event); }
+    // Tab can rest where nothing forwards Escape, such as the icon bar.
+    key-unhandled(event) => {
+        return event.text == Key.Escape && root.overlay-open ? root.window-key-pressed(event) : reject;
+    }
 
     // Named `window-maximized`, not `maximized`: `Window` already declares
     // an in-out `maximized` (`i-slint-compiler` 1.19.1's `Window` builtin,
@@ -134,6 +146,14 @@ export component AppWindow inherits FFKeyRoot {
     // tabs) `fuse-enabled` and `toolbar-run-state` already resolve to their
     // inert values, so the row renders itself disabled without a separate
     // hidden state.
+    // An open overlay that is not modal.
+    property <bool> overlay-open: Shell.projects-overlay-open || Shell.calculator-open
+        || Shell.analytics-open || Shell.function-search-open || root.rig-settings-shown;
+
+    // A fully drawn Projects overlay hides the Tab stops it covers; through
+    // the slide they stay drawn.
+    private property <bool> projects-cover: Shell.projects-overlay-open && projects-overlay.opacity == 1;
+
     if Shell.mode != "editor": toolbar := FFToolbar {
         x: ShellGeometry.icon-bar-width;
         y: ShellGeometry.strip-height;
@@ -163,8 +183,19 @@ export component AppWindow inherits FFKeyRoot {
         width: root.width - ShellGeometry.dock-width - ShellGeometry.icon-bar-width;
         height: root.height - ShellGeometry.strip-height - ShellGeometry.toolbar-height
             - ShellGeometry.bottom-bar-height;
+        // Under an open overlay the canvas is no Tab stop; `focus()` still
+        // puts the keys here, for Escape.
+        focus-on-tab-navigation: !root.overlay-open;
 
-        key-pressed(event) => { return root.window-key-pressed(event); }
+        key-pressed(event) => {
+            // Under a dialog Tab stays here: walking on would reach controls
+            // behind it.
+            if root.dialog-open && (event.text == Key.Tab || event.text == Key.Backtab)
+                && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                return accept;
+            }
+            return root.window-key-pressed(event);
+        }
         key-released(event) => { return root.window-key-released(event); }
         focus-changed-event(reason) => { Shell.canvas-focus-changed(); }
 
@@ -195,6 +226,7 @@ export component AppWindow inherits FFKeyRoot {
     }
 
     dock := FFDock {
+        visible: !root.projects-cover;
         z: root.rig-popover-shown ? 1 : 0;
         x: root.width - ShellGeometry.dock-width;
         y: ShellGeometry.strip-height;
@@ -217,7 +249,7 @@ export component AppWindow inherits FFKeyRoot {
         bell-activated => {
             Shell.bell-activated();
             if Shell.notification-center-open {
-                notification-center.focus-center();
+                notification-center.focus-center(false);
             }
         }
     }
@@ -230,6 +262,7 @@ export component AppWindow inherits FFKeyRoot {
     }
 
     bottom-bar := FFBottomBar {
+        covered: root.projects-cover;
         z: Shell.overlay-mode-menu-open ? 1 : 0;
         x: ShellGeometry.icon-bar-width;
         y: root.height - ShellGeometry.bottom-bar-height;
@@ -248,6 +281,7 @@ export component AppWindow inherits FFKeyRoot {
     }
 
     if Shell.mode == "editor": editor-toolbar := FFEditorToolbar {
+        visible: !root.projects-cover;
         x: ShellGeometry.icon-bar-width;
         y: ShellGeometry.strip-height;
         width: root.width - ShellGeometry.dock-width - ShellGeometry.icon-bar-width;
@@ -329,7 +363,7 @@ export component AppWindow inherits FFKeyRoot {
     property <bool> dialog-open: Shell.question-open || Shell.refusal-open || Shell.mismatch-open
         || Shell.sources-missing-open || Shell.export-open || Shell.frame-warning-open
         || Shell.divergence-open || Shell.close-guard-open || Shell.checkpoint-delete-open
-        || root.rig-delete-open || root.move-warning-open || Shell.rail-close-open
+        || Shell.folder-change-row != "" || Shell.merge-open || root.rig-delete-open || root.move-warning-open || Shell.rail-close-open
         || Shell.test-close-open || Shell.live-close-open || Shell.series-stop-open
         || Shell.resume-list-open || Shell.device-choice-open;
 
@@ -417,15 +451,16 @@ export component AppWindow inherits FFKeyRoot {
 
     // The window's key handling for the canvas and for every focus holder
     // that rejects a key. `reject` so the chrome accelerators still reach the
-    // parent; `key-pressed` auto-repeats while a key is held, which
-    // `AppController::set_space_held`'s idempotence absorbs.
+    // parent, `accept` for Escape so it acts once; `key-pressed` auto-repeats
+    // while a key is held, which `AppController::set_space_held`'s idempotence
+    // absorbs.
     function window-key-pressed(event: KeyEvent) -> EventResult {
         if event.text == Key.Escape && root.dismiss-front-dialog() {
             return accept;
         }
         root.canvas-key-pressed(event.text, event.modifiers.control, event.modifiers.shift,
             event.modifiers.alt);
-        return reject;
+        return event.text == Key.Escape ? accept : reject;
     }
 
     function window-key-released(event: KeyEvent) -> EventResult {
@@ -482,6 +517,10 @@ export component AppWindow inherits FFKeyRoot {
             Shell.checkpoint-delete-cancelled();
             return true;
         }
+        if Shell.folder-change-row != "" {
+            Shell.folder-change-cancelled(Shell.folder-change-row);
+            return true;
+        }
         if Shell.divergence-open {
             return true;
         }
@@ -508,6 +547,10 @@ export component AppWindow inherits FFKeyRoot {
             Shell.mismatch-cancelled();
             return true;
         }
+        if Shell.merge-open {
+            Shell.merge-cancelled();
+            return true;
+        }
         if Shell.question-open {
             Shell.question-cancelled();
             return true;
@@ -516,6 +559,14 @@ export component AppWindow inherits FFKeyRoot {
     }
 
     grouping-question := FFGroupingQuestion {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+    }
+
+    merge-question := FFMergeQuestion {
         z: 2;
         x: 0px;
         y: 0px;
@@ -562,20 +613,27 @@ export component AppWindow inherits FFKeyRoot {
     }
 
     toast := FFToast {
-        z: 2;
-        x: ShellGeometry.icon-bar-width + Theme.space-4;
-        y: ShellGeometry.strip-height + ShellGeometry.toolbar-height + Theme.space-4;
+        // Above the pane's bottom edge, or above the jog bar while it floats there.
+        property <length> bottom-gap: Shell.live-stack-selected
+            ? ShellGeometry.pane-inset + ShellGeometry.pane-chrome-inset
+                + ShellGeometry.floating-bar-height + ShellGeometry.toast-bar-gap
+            : 2 * ShellGeometry.pane-inset;
+        z: projects-overlay.shown || calculator-overlay.shown || rig-overlay.shown || analytics-overlay.shown ? -1 : 2;
+        x: ShellGeometry.toast-left;
+        y: canvas-ground.y + canvas-ground.height - self.bottom-gap - self.height;
         toast-open: Shell.toast-open;
         title: Shell.toast-title;
         kind: Shell.toast-kind;
-        link-label: Shell.toast-link-label;
+        context: Shell.toast-context;
+        action: Shell.toast-action;
         dismissed => { Shell.toast-dismissed(); }
-        link-activated => {
+        activated(keyboard) => {
             Shell.toast-activated(Shell.toast-id);
             if Shell.notification-center-open {
-                notification-center.focus-center();
+                notification-center.focus-center(keyboard);
             }
         }
+        action-activated => { Shell.toast-action-activated(Shell.toast-id); }
         changed held => { Shell.toast-hold-changed(self.held); }
     }
 
@@ -608,6 +666,77 @@ export component AppWindow inherits FFKeyRoot {
         confirmed => { Shell.checkpoint-delete-confirmed(); }
     }
 
+    working-folder-change := FFWorkingFolderChange {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: Shell.folder-change-row == "working";
+        context: Shell.folder-change-context;
+        body: Shell.folder-change-body;
+        info: Shell.folder-change-info;
+        secondary-pressed => { Shell.folder-change-kept("working"); }
+        confirmed => { Shell.folder-change-deleted("working"); }
+        cancelled => { Shell.folder-change-cancelled("working"); }
+    }
+
+    log-folder-change := FFLogFolderChange {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: Shell.folder-change-row == "logs";
+        context: Shell.folder-change-context;
+        body: Shell.folder-change-body;
+        secondary-pressed => { Shell.folder-change-kept("logs"); }
+        confirmed => { Shell.folder-change-deleted("logs"); }
+        cancelled => { Shell.folder-change-cancelled("logs"); }
+    }
+
+    crash-folder-change := FFCrashFolderChange {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: Shell.folder-change-row == "crashes";
+        context: Shell.folder-change-context;
+        body: Shell.folder-change-body;
+        info: Shell.folder-change-info;
+        secondary-pressed => { Shell.folder-change-kept("crashes"); }
+        confirmed => { Shell.folder-change-deleted("crashes"); }
+        cancelled => { Shell.folder-change-cancelled("crashes"); }
+    }
+
+    settings-move := FFSettingsMove {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: Shell.folder-change-row == "settings" && !Shell.folder-change-existing;
+        context: Shell.folder-change-context;
+        body: Shell.folder-change-body;
+        confirmed => { Shell.folder-change-kept("settings"); }
+        cancelled => { Shell.folder-change-cancelled("settings"); }
+    }
+
+    settings-existing := FFSettingsExisting {
+        z: 2;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: Shell.folder-change-row == "settings" && Shell.folder-change-existing;
+        context: Shell.folder-change-context;
+        body: Shell.folder-change-body;
+        secondary-pressed => { Shell.folder-change-kept("settings"); }
+        confirmed => { Shell.folder-change-deleted("settings"); }
+        cancelled => { Shell.folder-change-cancelled("settings"); }
+    }
+
     resume-runs := FFResumeRuns {
         z: 2;
         x: 0px;
@@ -632,11 +761,12 @@ export component AppWindow inherits FFKeyRoot {
         height: root.height;
         panel-height: 148px;
         open: root.rig-delete-open;
-        title: "Delete profile " + Shell.rig-editor.name + "?";
-        body: "This cannot be undone.";
-        confirm-label: "Delete";
+        title: @tr("Rig profile delete dialog, title" => "Delete profile {}?", Shell.rig-editor.name);
+        body: @tr("Rig profile delete dialog, body" => "This cannot be undone.");
+        confirm-label: @tr("Rig profile delete dialog, confirm button" => "Delete");
         confirm-kind: "danger";
         cancelled => { Shell.rig-profile-delete-cancelled(); }
+        confirm-tooltip: @tr("Rig profile delete dialog, confirm tooltip" => "Remove this rig profile for good");
         confirmed => { Shell.rig-profile-deleted(); }
     }
 
@@ -650,12 +780,14 @@ export component AppWindow inherits FFKeyRoot {
         panel-height: 160px;
         open: root.move-warning-open;
         tone: "warning";
-        title: "This rail does not know its ends";
-        body: "FocusForge cannot stop it before the end. A crash can damage the rig or the subject.";
-        secondary-label: "Move, don't ask again this session";
+        title: @tr("Rail move warning, title" => "This rail does not know its ends");
+        body: @tr("Rail move warning, body" => "FocusForge cannot stop it before the end. A crash can damage the rig or the subject.");
+        secondary-label: @tr("Rail move warning, secondary button" => "Move, don't ask again this session");
         secondary-width: 240px;
-        confirm-label: "Move";
+        confirm-label: @tr("Rail move warning, confirm button" => "Move");
         cancelled => { Shell.jog-move-cancelled(); }
+        secondary-tooltip: @tr("Rail move warning, secondary tooltip" => "Move now and skip this warning until you quit");
+        confirm-tooltip: @tr("Rail move warning, confirm tooltip" => "Move the rail now");
         secondary-pressed => { Shell.jog-move-confirmed-for-session(); }
         confirmed => { Shell.jog-move-confirmed(); }
     }
@@ -678,10 +810,11 @@ export component AppWindow inherits FFKeyRoot {
 
     test-close := StopConfirm {
         open: Shell.test-close-open;
-        title: "The connection test is running";
-        body: "Closing stops the test and the rail where it is.";
-        confirm-label: "Stop test";
+        title: @tr("Connection test close dialog, title" => "The connection test is running");
+        body: @tr("Connection test close dialog, body" => "Closing stops the test and the rail where it is.");
+        confirm-label: @tr("Connection test close dialog, confirm button" => "Stop test");
         cancelled => { Shell.test-close-cancelled(); }
+        confirm-tooltip: @tr("Connection test close dialog, confirm tooltip" => "End the test and close");
         confirmed => { Shell.test-close-confirmed(); }
     }
 
@@ -697,19 +830,21 @@ export component AppWindow inherits FFKeyRoot {
 
     live-close := StopConfirm {
         open: Shell.live-close-open;
-        title: "A capture is running";
-        body: "Closing the tab stops it.";
-        confirm-label: "Stop and close";
+        title: @tr("Capture tab close dialog, title" => "A capture is running");
+        body: @tr("Capture tab close dialog, body" => "Closing the tab stops it.");
+        confirm-label: @tr("Capture tab close dialog, confirm button" => "Stop and close");
         cancelled => { Shell.live-close-cancelled(); }
+        confirm-tooltip: @tr("Capture tab close dialog, confirm tooltip" => "End the capture, then close this tab");
         confirmed => { Shell.live-close-confirmed(); }
     }
 
     rail-close := StopConfirm {
         open: Shell.rail-close-open;
-        title: "The rail is moving";
-        body: "Quitting stops the rail where it is.";
-        confirm-label: "Stop rail and quit";
+        title: @tr("Rail quit dialog, title" => "The rail is moving");
+        body: @tr("Rail quit dialog, body" => "Quitting stops the rail where it is.");
+        confirm-label: @tr("Rail quit dialog, confirm button" => "Stop rail and quit");
         cancelled => { Shell.rail-close-cancelled(); }
+        confirm-tooltip: @tr("Rail quit dialog, confirm tooltip" => "Halt the rail, then leave FocusForge");
         confirmed => { Shell.rail-close-confirmed(); }
     }
 
@@ -717,11 +852,13 @@ export component AppWindow inherits FFKeyRoot {
     // one.
     series-stop := StopConfirm {
         open: Shell.series-stop-open;
-        title: "Stop the capture?";
-        body: "You can resume it later.";
-        cancel-label: "Continue";
-        confirm-label: "Stop";
+        title: @tr("Capture stop dialog, title" => "Stop the capture?");
+        body: @tr("Capture stop dialog, body" => "You can resume it later.");
+        cancel-label: @tr("Capture stop dialog, cancel button" => "Continue");
+        confirm-label: @tr("Capture stop dialog, confirm button" => "Stop");
         cancelled => { Shell.series-stop-cancelled(); }
+        cancel-tooltip: @tr("Capture stop dialog, cancel tooltip" => "Let the capture go on");
+        confirm-tooltip: @tr("Capture stop dialog, confirm tooltip" => "End the capture; you can resume it later");
         confirmed => { Shell.series-stop-confirmed(); }
     }
 

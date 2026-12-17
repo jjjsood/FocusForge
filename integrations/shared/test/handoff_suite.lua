@@ -368,8 +368,11 @@ case("editor_result_name: a single default-named export takes the headless resul
   eq(H.editor_result_name({ "/w/results/frames.tif" }, "/lib/IMG_0001.CR3"), "IMG_0001-stacked.tif")
   eq(H.editor_result_name({ "C:\\w\\results\\frames.png" }, "D:\\shoot\\IMG_0001.CR3"), "IMG_0001-stacked.png")
   eq(H.editor_result_name({ "/w/results/frames.tif" }, "00.tif"), "00-stacked.tif")
+  eq(H.editor_result_name({ "/w/results/frames-depth-map.tif" }, "/lib/IMG_0001.CR3"), "IMG_0001-stacked.tif")
+  eq(H.editor_result_name({ "C:\\w\\results\\frames-laplacian.png" }, "IMG_0001.CR3"), "IMG_0001-stacked.png")
   for _, paths in ipairs({ { "/r/Frames.tif" }, { "/r/mine.tif" }, { "/r/frames" }, { "/r/frames." },
-    { "/r/frames.tif", "/r/frames.png" }, {} }) do
+    { "/r/frames.tif", "/r/frames.png" }, { "/r/Frames-laplacian.tif" }, { "/r/frames-.tif" },
+    { "/r/frames-depth-map.tif", "/r/frames.png" }, {} }) do
     eq(H.editor_result_name(paths, "/lib/IMG_0001.CR3"), nil, table.concat(paths, ","))
   end
   eq(H.editor_result_name({ "/r/frames.tif" }, ".hidden"), nil, "no stem")

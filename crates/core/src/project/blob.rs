@@ -211,7 +211,7 @@ pub fn source_hash(
     if let Some(recorded) = recorded.filter(|r| r.stamp() == stamp) {
         return Ok((stamp, recorded.hash.clone()));
     }
-    memoised_hash(path, stamp, false)
+    memoised_hash(path, stamp, false, HashThreads::Rayon)
 }
 
 /// [`source_hash`] without a recorded hash, and with the memo's hash reused
@@ -221,7 +221,23 @@ pub fn source_hash(
 /// Without a change time (non-Unix), such a rewrite within one process still
 /// reuses the memoised hash.
 pub fn source_hash_change_checked(path: &Path) -> Result<(FileStamp, String), ProjectError> {
-    memoised_hash(path, FileStamp::of(path)?, true)
+    memoised_hash(path, FileStamp::of(path)?, true, HashThreads::Rayon)
+}
+
+/// [`source_hash`] without a recorded hash, hashing a file it has to read on
+/// the calling thread alone. For a background walk that runs beside work that
+/// needs the cores; it fills the same memo, and the hash is the same.
+pub fn source_hash_single_threaded(path: &Path) -> Result<(FileStamp, String), ProjectError> {
+    memoised_hash(path, FileStamp::of(path)?, false, HashThreads::Single)
+}
+
+/// Where a file's bytes are hashed.
+#[derive(Clone, Copy)]
+enum HashThreads {
+    /// Across rayon's global pool.
+    Rayon,
+    /// On the calling thread.
+    Single,
 }
 
 /// The memoised hash at `stamp` (and, when `by_change_time`, the file's
@@ -232,6 +248,7 @@ fn memoised_hash(
     path: &Path,
     stamp: FileStamp,
     by_change_time: bool,
+    threads: HashThreads,
 ) -> Result<(FileStamp, String), ProjectError> {
     let changed = change_time(path)?;
     let mut memo = SOURCE_HASHES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -241,7 +258,7 @@ fn memoised_hash(
     {
         return Ok((stamp, hash.clone()));
     }
-    let hash = hash_file(path)?;
+    let hash = hash_file(path, threads)?;
     memo.insert(path.to_path_buf(), (stamp, changed, hash.clone()));
     Ok((stamp, hash))
 }
@@ -285,19 +302,21 @@ fn non_resident_bytes(_path: &Path) -> u64 {
 
 /// blake3 of a whole file, hex.
 ///
-/// `update_mmap_rayon` maps the **whole** file, so this must never run
-/// inside a `par_iter`: 61 reference frames hashed concurrently would map up
-/// to 16 GB at once, well past an 8 GB memory ceiling. One file at a time is
-/// one 268 MB mapping, and the hashing of that one file is already
+/// Both modes map the **whole** file, so this must never run inside a
+/// `par_iter`: 61 reference frames hashed concurrently would map up to 16 GB
+/// at once, well past an 8 GB memory ceiling. One file at a time is one 268 MB
+/// mapping; with [`HashThreads::Rayon`] the hashing of that one file is
 /// rayon-parallel internally.
-fn hash_file(path: &Path) -> Result<String, ProjectError> {
+fn hash_file(path: &Path, threads: HashThreads) -> Result<String, ProjectError> {
     if timing_enabled() {
         record_timing(TimingCounter::HashMissBytes, non_resident_bytes(path));
     }
     let mut hasher = blake3::Hasher::new();
-    hasher
-        .update_mmap_rayon(path)
-        .map_err(|source| ProjectError::io(path, source))?;
+    match threads {
+        HashThreads::Rayon => hasher.update_mmap_rayon(path),
+        HashThreads::Single => hasher.update_mmap(path),
+    }
+    .map_err(|source| ProjectError::io(path, source))?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -620,6 +639,33 @@ mod tests {
             non_resident_bytes(dir.path()),
             unmappable.div_ceil(page) * page,
             "a failed map counts the whole length"
+        );
+    }
+
+    #[test]
+    fn single_threaded_hash_matches_the_rayon_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.bin");
+        let mut state = 0x1234_5678u32;
+        let bytes: Vec<u8> = (0..3 * 1024 * 1024 + 7)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 8) as u8
+            })
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let expected = blake3::hash(&bytes).to_hex().to_string();
+        assert_eq!(hash_file(&path, HashThreads::Rayon).unwrap(), expected);
+        assert_eq!(hash_file(&path, HashThreads::Single).unwrap(), expected);
+        let (_, memoised) = source_hash_single_threaded(&path).unwrap();
+        assert_eq!(memoised, expected);
+        assert_eq!(
+            source_hash(&path, None).unwrap().1,
+            expected,
+            "source_hash agrees"
         );
     }
 

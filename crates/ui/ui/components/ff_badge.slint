@@ -1,39 +1,89 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// A small pill naming a checkpoint's role in its row: BASE, FUSION, UNSAVED. With
-// `step-state` it is the round numbered badge of a column.
+// A small pill naming a checkpoint's role in its row: Base, Fusion, Unsaved. With
+// `step-state` it is the round numbered badge of a column. `large` is the
+// taller pill of an overlay's key and range, optionally with a colour dot
+// before its label. It has no base element, so a parent that is not a layout
+// gives it its preferred size.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 
-export component FFBadge inherits Rectangle {
+export component FFBadge {
     in property <string> text: "";
-    // A status chip beside a read-out: taller, body-sized muted text.
-    in property <bool> chip: false;
-    // A chip with nothing to report: its text in `Theme.text-disabled`.
-    in property <bool> disabled: false;
-    // "filled", "missing" (a required value is empty) or "waiting": draws the
-    // badge round and sized to its number. Empty keeps the pill.
+    // "filled" (a check), "missing" (a required value is empty) or "waiting"
+    // (its column is locked): draws the badge as an 18 px circle. Empty keeps
+    // the pill.
     in property <string> step-state: "";
+    // The 22 px pill in caption type, drawn with no fill.
+    in property <bool> large: false;
+    // With `large`: the pill on `Theme.surface-raised` in primary ink, 24 px high.
+    in property <bool> raised: false;
+    // With `large`: a dot of this colour before the label; transparent shows none.
+    in property <color> swatch: transparent;
+
+    // How far the label exceeds its box; 0 when it fits.
+    @testable out property <length> text-overflow: max(0px, label.preferred-width - label.width);
 
     property <bool> round: root.step-state != "";
-    property <color> step-ink: root.step-state == "filled" ? Theme.accent-default
-        : root.step-state == "missing" ? Theme.status-warning : Theme.text-disabled;
+    // The role pill: round ends and a 1 px edge inside its text padding.
+    property <bool> role: !root.round;
+    property <length> pad: root.round ? 0px : Theme.space-2 - 1px;
+    property <bool> dotted: root.large && root.swatch != transparent;
+    property <length> label-x: root.large
+        ? ShellGeometry.badge-large-inset + (root.dotted ? ShellGeometry.badge-swatch-size + ShellGeometry.badge-swatch-gap : 0px)
+        : 0px;
+    property <color> step-ink: root.step-state == "missing" ? Theme.pill-warning-text : Theme.text-disabled;
 
-    width: root.round ? ShellGeometry.badge-height : label.preferred-width + 2 * Theme.space-2;
-    height: root.chip ? ShellGeometry.pane-label-height : ShellGeometry.badge-height;
-    border-radius: root.round ? Theme.radius-full : Theme.radius-sm;
-    border-width: root.step-state == "missing" ? 1px : 0px;
-    border-color: Theme.status-warning;
-    background: root.step-state == "filled" ? Theme.accent-subtle : Theme.surface-overlay;
+    out property <length> natural-width: root.round ? ShellGeometry.badge-pill-height
+        : root.large ? root.label-x + label.preferred-width + ShellGeometry.badge-large-inset
+        : label.preferred-width + 2 * root.pad;
 
+    preferred-width: root.natural-width;
+    min-width: root.natural-width;
+    max-width: root.natural-width;
+    height: root.large ? (root.raised ? ShellGeometry.badge-proposal-height : ShellGeometry.badge-large-height)
+        : ShellGeometry.badge-pill-height;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-pill;
+        border-width: root.round || root.role ? 1px : 0px;
+        border-color: root.step-state == "missing" ? Theme.pill-warning-border : Theme.border-default;
+        background: root.step-state == "filled" ? Theme.surface-overlay
+            : root.step-state == "missing" ? Theme.pill-warning-fill
+            : root.round ? transparent
+            : root.large ? (root.raised ? Theme.surface-raised : transparent)
+            : Theme.surface-overlay;
+    }
+    if root.step-state == "filled": Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: ShellGeometry.badge-glyph-size;
+        height: ShellGeometry.badge-glyph-size;
+        source: @image-url("../../../../assets/icons/check.svg");
+        colorize: Theme.text-secondary;
+    }
+
+    if root.dotted: Rectangle {
+        x: ShellGeometry.badge-large-inset;
+        y: (parent.height - self.height) / 2;
+        width: ShellGeometry.badge-swatch-size;
+        height: ShellGeometry.badge-swatch-size;
+        border-radius: Theme.radius-pill;
+        background: root.swatch;
+    }
     label := Text {
-        text: root.text;
+        x: root.large ? root.label-x : root.pad;
+        width: root.large ? self.preferred-width : root.width - 2 * root.pad;
+        overflow: elide;
+        text: root.step-state == "filled" ? "" : root.text;
         color: root.round ? root.step-ink
-            : root.disabled ? Theme.text-disabled
-            : root.chip ? Theme.text-muted : Theme.text-secondary;
-        font-size: root.chip ? Theme.text-body.size : Theme.text-section.size;
-        font-weight: Theme.text-body.weight;
+            : root.raised ? Theme.text-primary
+            : Theme.text-secondary;
+        font-size: root.large ? Theme.text-caption.size : Theme.text-pill.size;
+        font-weight: root.large ? Theme.text-caption.weight : root.role ? Theme.text-pill.weight : Theme.text-body.weight;
         horizontal-alignment: center;
         vertical-alignment: center;
     }

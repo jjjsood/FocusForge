@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // A glyph button: transparent at rest, `Theme.surface-hover` under the
-// pointer, one centred icon, `Theme.radius-sm` corners. Optionally a count
+// pointer, one centred icon, `Theme.radius-small` corners (pill corners when
+// `round`). Optionally a count
 // badge on its top-right corner, a place in the keyboard focus order and a
 // spinner in place of the icon.
 
 import { Theme } from "../theme.slint";
+import { FFFocusOutline } from "ff_focus_outline.slint";
 import { FFPressRipple } from "ff_press_ripple.slint";
 import { FFSpinner } from "ff_spinner.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFIconButton inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
+    // The keys of the control's shortcut, one cap each in the tooltip.
+    in property <[string]> tooltip-detail: [];
     in property <image> icon;
     in property <length> glyph-size: Theme.icon-md;
     in property <length> pad: Theme.space-2;
@@ -25,16 +32,19 @@ export component FFIconButton inherits Rectangle {
     in property <bool> filled: false;
     // An armed toggle: accent fill, glyph in `Theme.text-on-accent`.
     in property <bool> selected: false;
-    // The icon bar's open-surface look: hover ground, accent glyph and a 2 px
-    // accent bar on the bar's left edge.
+    // The icon bar's open-surface look: overlay ground and a primary glyph.
     in property <bool> current: false;
     // The accessible name; an icon carries no text of its own.
     in property <string> name: "";
-    // A count disc on the top-right corner, hidden at 0. While it shows, the
-    // glyph rests in `Theme.text-primary`.
+    // A neutral count disc on the top-right corner, hidden at 0; a second
+    // digit widens it to a pill.
     in property <int> badge: 0;
-    // A dismiss control: the glyph rests in `Theme.text-muted`.
+    // A quiet control (a dismiss cross, a header action): the glyph rests in
+    // `Theme.text-muted`.
     in property <bool> quiet: false;
+    // The hover and press fill, the ripple and the focus ring at pill radius
+    // instead of `Theme.radius-small`.
+    in property <bool> round: false;
     // Takes keyboard focus (a 1 px accent ring); Return and Space trigger.
     in property <bool> focusable: false;
     // Drawn focused without the keyboard being there, as `FFField`'s own
@@ -51,17 +61,19 @@ export component FFIconButton inherits Rectangle {
     property <float> disabled-mix: !root.enabled ? 1.0 : 0.0;
     animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
     property <color> disabled-fill: root.selected ? Theme.accent-default.with-alpha(0.5)
-        : root.current ? Theme.surface-hover : transparent;
+        : root.current ? Theme.surface-overlay : transparent;
     property <color> enabled-fill: root.selected ? Theme.accent-default
-        : (root.enabled && area.has-hover) || root.current ? Theme.surface-hover
+        : root.current ? Theme.surface-overlay
+        : root.enabled && area.has-hover ? Theme.surface-hover
         : root.filled ? Theme.surface-overlay
         : transparent;
     property <color> enabled-ink: root.selected ? Theme.text-on-accent
-        : root.current ? Theme.accent-default
+        : root.current ? Theme.text-primary
         : root.enabled && root.recolor-on-hover && area.has-hover ? Theme.text-primary
-        : root.badge > 0 ? Theme.text-primary
         : root.quiet ? Theme.text-muted
         : root.glyph-color;
+
+    property <length> corner: root.round ? Theme.radius-pill : Theme.radius-small;
 
     forward-focus: key;
     width: root.glyph-size + 2 * root.pad;
@@ -73,7 +85,7 @@ export component FFIconButton inherits Rectangle {
 
     Rectangle {
         background: root.disabled-fill.mix(root.enabled-fill, root.disabled-mix);
-        border-radius: Theme.radius-sm;
+        border-radius: root.corner;
 
         key := FocusScope {
             enabled: root.enabled && root.focusable;
@@ -100,7 +112,7 @@ export component FFIconButton inherits Rectangle {
             pressed-x: area.pressed-x;
             pressed-y: area.pressed-y;
             enabled: root.enabled;
-            radius: Theme.radius-sm;
+            radius: root.corner;
         }
         Image {
             visible: !root.busy;
@@ -113,37 +125,33 @@ export component FFIconButton inherits Rectangle {
             width: root.glyph-size;
             height: root.glyph-size;
         }
-        if root.current: Rectangle {
-            x: -Theme.space-2;
-            width: 2px;
-            height: 100%;
-            background: Theme.accent-default;
-        }
-        if root.focused || key.has-focus: ring := Rectangle {
-            width: 100%;
-            height: 100%;
-            border-width: 1px;
-            border-color: Theme.accent-default;
-            border-radius: Theme.radius-sm;
+        if root.focused || key.has-focus: ring := FFFocusOutline {
+            radius: root.corner;
         }
         if root.badge > 0: Rectangle {
-            x: parent.width - 14px;
-            y: -5px;
-            width: max(18px, count.preferred-width + 2 * Theme.space-1);
-            height: 18px;
-            border-radius: Theme.radius-full;
-            background: Theme.accent-default;
+            // Widening keeps the disc's centre, so two digits stay inside a
+            // narrow rail.
+            x: parent.width - 5px - self.width / 2;
+            y: -2px;
+            width: max(self.height, count.preferred-width + 2 * Theme.space-1);
+            height: 16px;
+            border-radius: Theme.radius-pill;
+            background: Theme.text-primary;
 
             count := Text {
                 width: 100%;
                 height: 100%;
                 text: root.badge;
-                color: Theme.text-on-accent;
-                font-size: Theme.text-section.size;
-                font-weight: Theme.text-section.weight;
+                color: Theme.surface-window;
+                font-size: Theme.text-pill.size;
+                font-weight: Theme.text-pill.weight;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
         }
+    }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; keys: root.tooltip-detail; }
     }
 }

@@ -10,6 +10,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::controller::ShellMode;
+use crate::texts::{Text, TextKey};
 
 /// The controller-tracked pseudo-modifier `space` sits beside the three
 /// real keyboard modifiers Slint reports.
@@ -191,10 +192,42 @@ impl fmt::Display for Trigger {
     }
 }
 
-/// The caps a trigger is drawn as: modifiers in `Ctrl`, `Shift`, `Alt`,
-/// `Space` order, then the key upper-cased (a named key as its cap) or
-/// `Click`, `Drag` or `Wheel`, with `Middle` or `Right` ahead of a non-left button.
+/// The platform the key caps are written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Mac,
+    Other,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Platform::Mac
+        } else {
+            Platform::Other
+        }
+    }
+}
+
+/// What stands between the caps of a chord written out as text.
+pub(crate) fn chord_separator(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => "",
+        Platform::Other => " + ",
+    }
+}
+
+/// The caps a trigger is drawn as on this platform.
 pub fn key_caps(trigger: &Trigger) -> Vec<String> {
+    key_caps_on(trigger, Platform::current())
+}
+
+/// The caps a trigger is drawn as: modifiers, then the key upper-cased (a
+/// named key as its cap) or `Click`, `Drag` or `Wheel`, with `Middle` or
+/// `Right` ahead of a non-left button. Elsewhere the modifiers read `Ctrl`,
+/// `Shift`, `Alt`, `Space`; on a Mac `ctrl` is Command and `alt` is Option, so
+/// they read `⌥`, `⇧`, `⌘` in the order macOS menus write them, then `Space`.
+pub fn key_caps_on(trigger: &Trigger, platform: Platform) -> Vec<String> {
     let (mods, device) = match trigger {
         Trigger::Wheel(mods) => (*mods, "Wheel".to_string()),
         Trigger::Drag { button, mods } => (*mods, button_cap(*button, "Drag")),
@@ -207,17 +240,25 @@ pub fn key_caps(trigger: &Trigger) -> Vec<String> {
             (*mods, cap)
         }
     };
-    [
-        (mods.ctrl, "Ctrl"),
-        (mods.shift, "Shift"),
-        (mods.alt, "Alt"),
-        (mods.space, "Space"),
-    ]
-    .into_iter()
-    .filter(|(held, _)| *held)
-    .map(|(_, cap)| cap.to_string())
-    .chain([device])
-    .collect()
+    let held = match platform {
+        Platform::Other => [
+            (mods.ctrl, "Ctrl"),
+            (mods.shift, "Shift"),
+            (mods.alt, "Alt"),
+            (mods.space, "Space"),
+        ],
+        Platform::Mac => [
+            (mods.alt, "\u{2325}"),
+            (mods.shift, "\u{21E7}"),
+            (mods.ctrl, "\u{2318}"),
+            (mods.space, "Space"),
+        ],
+    };
+    held.into_iter()
+        .filter(|(held, _)| *held)
+        .map(|(_, cap)| cap.to_string())
+        .chain([device])
+        .collect()
 }
 
 fn button_cap(button: Button, gesture: &str) -> String {
@@ -227,6 +268,33 @@ fn button_cap(button: Button, gesture: &str) -> String {
         Button::Right => format!("Right {gesture}"),
         Button::Other => format!("Other {gesture}"),
     }
+}
+
+/// Every cap of two or more letters `key_caps_on` draws, whole, with the text
+/// that words it.
+const CAP_WORDS: [(&str, TextKey); 14] = [
+    ("Ctrl", TextKey::CapCtrl),
+    ("Shift", TextKey::CapShift),
+    ("Alt", TextKey::CapAlt),
+    ("Space", TextKey::CapSpace),
+    ("Esc", TextKey::CapEsc),
+    ("Wheel", TextKey::CapWheel),
+    ("Click", TextKey::CapClick),
+    ("Drag", TextKey::CapDrag),
+    ("Middle Click", TextKey::CapMiddleClick),
+    ("Middle Drag", TextKey::CapMiddleDrag),
+    ("Right Click", TextKey::CapRightClick),
+    ("Right Drag", TextKey::CapRightDrag),
+    ("Other Click", TextKey::CapOtherClick),
+    ("Other Drag", TextKey::CapOtherDrag),
+];
+
+/// The text of one cap; a letter or a glyph is shown as it is.
+pub(crate) fn cap_text(cap: &str) -> Text {
+    CAP_WORDS
+        .iter()
+        .find(|(word, _)| *word == cap)
+        .map_or_else(|| Text::plain(cap), |&(_, key)| Text::new(key))
 }
 
 /// The actions the table can name.
@@ -368,31 +436,31 @@ impl fmt::Display for Action {
 impl Action {
     /// The name the settings table shows; [`Display`](fmt::Display) gives
     /// the id the settings file stores.
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> TextKey {
         match self {
-            Action::ZoomAtCursor => "Zoom",
-            Action::StepSourceFrame => "Step through frames",
-            Action::PanHorizontal => "Pan sideways",
-            Action::Pan => "Pan",
-            Action::BrushSize => "Brush size",
-            Action::BrushSoftness => "Brush softness",
-            Action::Undo => "Undo",
-            Action::Redo => "Redo",
-            Action::PickSourceUnderPointer => "Show source frame",
-            Action::Paint => "Paint",
-            Action::BrushModeNormal => "Brush: Normal",
-            Action::BrushModeLighten => "Brush: Lighten",
-            Action::BrushModeDarken => "Brush: Darken",
-            Action::BrushModeDetail => "Brush: Detail",
-            Action::ToggleBrushPreview => "Brush preview",
-            Action::OpenFunctionSearch => "Search tools",
-            Action::JogBack => "Jog back",
-            Action::JogForward => "Jog forward",
-            Action::JogBackFine => "Jog back (fine)",
-            Action::JogForwardFine => "Jog forward (fine)",
-            Action::StopMotion => "Stop motion",
-            Action::ToggleOverlay => "Overlay",
-            Action::CycleOverlayMode => "Overlay mode",
+            Action::ZoomAtCursor => TextKey::ActionZoomAtCursor,
+            Action::StepSourceFrame => TextKey::ActionStepSourceFrame,
+            Action::PanHorizontal => TextKey::ActionPanHorizontal,
+            Action::Pan => TextKey::ActionPan,
+            Action::BrushSize => TextKey::ActionBrushSize,
+            Action::BrushSoftness => TextKey::ActionBrushSoftness,
+            Action::Undo => TextKey::ActionUndo,
+            Action::Redo => TextKey::ActionRedo,
+            Action::PickSourceUnderPointer => TextKey::ActionPickSourceUnderPointer,
+            Action::Paint => TextKey::ActionPaint,
+            Action::BrushModeNormal => TextKey::ActionBrushModeNormal,
+            Action::BrushModeLighten => TextKey::ActionBrushModeLighten,
+            Action::BrushModeDarken => TextKey::ActionBrushModeDarken,
+            Action::BrushModeDetail => TextKey::ActionBrushModeDetail,
+            Action::ToggleBrushPreview => TextKey::ActionToggleBrushPreview,
+            Action::OpenFunctionSearch => TextKey::ActionOpenFunctionSearch,
+            Action::JogBack => TextKey::ActionJogBack,
+            Action::JogForward => TextKey::ActionJogForward,
+            Action::JogBackFine => TextKey::ActionJogBackFine,
+            Action::JogForwardFine => TextKey::ActionJogForwardFine,
+            Action::StopMotion => TextKey::ActionStopMotion,
+            Action::ToggleOverlay => TextKey::ActionToggleOverlay,
+            Action::CycleOverlayMode => TextKey::ActionCycleOverlayMode,
         }
     }
 }
@@ -405,11 +473,34 @@ pub struct Binding {
     pub editor: Option<Action>,
 }
 
+impl Binding {
+    /// The action this row fires in `mode`.
+    pub fn action_in(&self, mode: ShellMode) -> Option<Action> {
+        match mode {
+            ShellMode::Stacking => self.stacking,
+            ShellMode::Editor => self.editor,
+        }
+    }
+
+    /// Whether this row and `other` both have an action in some mode.
+    pub fn shares_a_mode_with(&self, other: &Binding) -> bool {
+        (self.stacking.is_some() && other.stacking.is_some())
+            || (self.editor.is_some() && other.editor.is_some())
+    }
+}
+
+/// Whether `key` can be the key of a table row: a printable character or one
+/// of the keys written by name. Control characters and unnamed private-use
+/// codes (function keys, Home, Delete, …) have no cap.
+pub fn key_has_cap_name(key: char) -> bool {
+    NAMED_KEYS.iter().any(|(c, ..)| *c == key)
+        || !(key.is_control() || ('\u{E000}'..='\u{F8FF}').contains(&key))
+}
+
 const M: Modifiers = Modifiers::NONE;
 
-/// Trigger-keyed entries, presented as display rows -- the ninth (`Paint`'s
-/// drag) is a hidden row, absent from `DISPLAY_ROWS`, and the fifteenth
-/// (`ctrl+k`) is listed only while the function search is available.
+/// Trigger-keyed entries -- the ninth (`Paint`'s drag) is never listed, and
+/// the fifteenth (`ctrl+k`) only while the function search is available.
 /// `defaults_match_the_settled_table` asserts the mapping row for row.
 pub const DEFAULT_BINDINGS: [Binding; 22] = [
     Binding {
@@ -567,137 +658,94 @@ pub const DEFAULT_BINDINGS: [Binding; 22] = [
     },
 ];
 
-/// The display rows the settings table shows, `—` where the column is `None`.
+/// The blocks of the shortcut list, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    General,
+    Stacking,
+    Editor,
+    Live,
+}
+
+impl Area {
+    const ALL: [Area; 4] = [Area::General, Area::Stacking, Area::Editor, Area::Live];
+
+    pub fn heading(self) -> TextKey {
+        match self {
+            Area::General => TextKey::ShortcutAreaGeneral,
+            Area::Stacking => TextKey::ShortcutAreaStacking,
+            Area::Editor => TextKey::ShortcutAreaEditor,
+            Area::Live => TextKey::ShortcutAreaLive,
+        }
+    }
+}
+
+/// One action of the shortcut list with every chord that fires it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InputRowView {
-    pub input: String,
-    pub stacking: String,
-    pub editor: String,
+pub struct ShortcutRowView {
+    pub label: TextKey,
+    /// The key caps of each trigger, in table order.
+    pub chords: Vec<Vec<String>>,
+    /// The table row behind a row of exactly one trigger; `None` for a
+    /// fixed shortcut or a row several triggers share.
+    pub binding: Option<usize>,
+    /// Whether the window can rebind it: one keyboard trigger.
+    pub editable: bool,
 }
 
-/// One heading of the settings table and its rows, in table order.
+/// One block of the shortcut list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InputGroupView {
-    pub heading: &'static str,
-    pub rows: Vec<InputRowView>,
+pub struct ShortcutAreaView {
+    pub area: Area,
+    pub heading: TextKey,
+    pub rows: Vec<ShortcutRowView>,
 }
 
-/// The settings table's groups, in display order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Group {
-    Project,
-    View,
-    Frames,
-    Painting,
-    History,
-    Search,
-    Motion,
-    Window,
-    Other,
+/// Shortcuts handled outside `InputTable` that no `[input]` table can rebind,
+/// the same action in both modes.
+pub const FIXED_SHORTCUTS: [(Trigger, TextKey); 5] = [
+    (ctrl_key('n'), TextKey::ShortcutNewProject),
+    (ctrl_key('o'), TextKey::ShortcutOpenProject),
+    (ctrl_key('s'), TextKey::SaveProject),
+    (ctrl_key('w'), TextKey::ShortcutCloseProject),
+    (
+        Trigger::Key {
+            key: '\u{1B}',
+            mods: M,
+        },
+        TextKey::ShortcutClosePanel,
+    ),
+];
+
+const fn ctrl_key(key: char) -> Trigger {
+    Trigger::Key {
+        key,
+        mods: Modifiers { ctrl: true, ..M },
+    }
 }
 
-impl Group {
-    fn of(action: Action) -> Self {
-        match action {
-            Action::ZoomAtCursor
-            | Action::Pan
-            | Action::PanHorizontal
-            | Action::ToggleOverlay
-            | Action::CycleOverlayMode => Group::View,
-            Action::StepSourceFrame | Action::PickSourceUnderPointer => Group::Frames,
-            Action::BrushSize
-            | Action::BrushSoftness
-            | Action::Paint
-            | Action::BrushModeNormal
-            | Action::BrushModeLighten
-            | Action::BrushModeDarken
-            | Action::BrushModeDetail
-            | Action::ToggleBrushPreview => Group::Painting,
-            Action::Undo | Action::Redo => Group::History,
-            Action::OpenFunctionSearch => Group::Search,
-            Action::JogBack
+fn is_live(action: Action) -> bool {
+    matches!(
+        action,
+        Action::JogBack
             | Action::JogForward
             | Action::JogBackFine
             | Action::JogForwardFine
-            | Action::StopMotion => Group::Motion,
-        }
-    }
-
-    fn heading(self) -> &'static str {
-        match self {
-            Group::Project => "PROJECT",
-            Group::View => "VIEW",
-            Group::Frames => "FRAMES",
-            Group::Painting => "BRUSH",
-            Group::History => "HISTORY",
-            Group::Search => "SEARCH",
-            Group::Motion => "MOTION",
-            Group::Window => "WINDOW",
-            Group::Other => "OTHER",
-        }
-    }
+            | Action::StopMotion
+    )
 }
 
-/// Shortcuts handled outside `InputTable` that no `[input]` table can rebind:
-/// listed read-only, the same action in both columns.
-const FIXED_ROWS: [(Group, &str, &str); 5] = [
-    (Group::Project, "Ctrl + N", "New project"),
-    (Group::Project, "Ctrl + O", "Open project"),
-    (Group::Project, "Ctrl + S", "Save project"),
-    (Group::Project, "Ctrl + W", "Close project"),
-    (Group::Window, "Esc", "Close panel"),
-];
-
-/// The `DEFAULT_BINDINGS` indices each display row merges --
-/// `[5, 6]` (Ctrl+Z / Ctrl+Shift+Z) is the one row whose two triggers name
-/// *different* actions per mode column.
-const DISPLAY_ROWS: [&[usize]; 17] = [
-    &[0],
-    &[1],
-    &[2],
-    &[3, 4],
-    &[5, 6],
-    &[7],
-    &[9],
-    &[10],
-    &[11],
-    &[12],
-    &[13],
-    &[14],
-    &[15, 17],
-    &[16, 18],
-    &[19],
-    &[20],
-    &[21],
-];
-
-/// A trigger as the settings table prints it: its [`key_caps`] joined by
-/// ` + `.
-fn table_input(trigger: &Trigger) -> String {
-    key_caps(trigger).join(" + ")
-}
-
-fn column(
-    bindings: &[Binding],
-    group: &[usize],
-    select: impl Fn(&Binding) -> Option<Action>,
-) -> String {
-    let mut values: Vec<Action> = Vec::new();
-    for &i in group {
-        if let Some(action) = select(&bindings[i])
-            && values.last() != Some(&action)
-        {
-            values.push(action);
-        }
-    }
-    if values.is_empty() {
-        "—".to_string()
-    } else {
-        values
-            .iter()
-            .map(|action| action.label())
-            .collect::<Vec<_>>()
-            .join(" / ")
+/// The (area, action) pairs a row of the table appears under: the same action
+/// in both modes is one General entry, otherwise one entry per mode; jog and
+/// stop actions always belong to Live.
+fn binding_areas(binding: &Binding) -> Vec<(Area, Action)> {
+    let live_or = |area: Area, action: Action| if is_live(action) { Area::Live } else { area };
+    match (binding.stacking, binding.editor) {
+        (Some(s), Some(e)) if s == e => vec![(live_or(Area::General, s), s)],
+        (s, e) => [(Area::Stacking, s), (Area::Editor, e)]
+            .into_iter()
+            .filter_map(|(area, action)| action.map(|a| (live_or(area, a), a)))
+            .collect(),
     }
 }
 
@@ -717,12 +765,13 @@ impl Default for InputTable {
 }
 
 impl InputTable {
+    /// The action `trigger` fires in `mode`. Two rows may share a trigger when
+    /// they have no mode in common; the one with an action in `mode` answers.
     pub fn action(&self, trigger: &Trigger, mode: ShellMode) -> Option<Action> {
-        let binding = self.bindings.iter().find(|b| b.trigger == *trigger)?;
-        match mode {
-            ShellMode::Stacking => binding.stacking,
-            ShellMode::Editor => binding.editor,
-        }
+        self.bindings
+            .iter()
+            .filter(|b| b.trigger == *trigger)
+            .find_map(|b| b.action_in(mode))
     }
 
     /// The trigger of the first row, in table order, whose editor column is
@@ -734,59 +783,80 @@ impl InputTable {
             .map(|b| b.trigger)
     }
 
-    /// The settings table, grouped: the rebindable rows (the function search's
-    /// only while `search_available`) plus the fixed shortcuts.
-    /// A row joins the group of its first stacking action, else of its first
-    /// editor action, else OTHER; empty groups are left out.
-    pub fn display_groups(&self, search_available: bool) -> Vec<InputGroupView> {
-        let rebindable = DISPLAY_ROWS
+    /// The trigger of the first row, in table order, that fires `action` in
+    /// either mode.
+    pub fn trigger(&self, action: Action) -> Option<Trigger> {
+        self.bindings
             .iter()
-            .filter(|row| {
-                search_available
-                    || row
-                        .iter()
-                        .all(|&i| self.bindings[i].editor != Some(Action::OpenFunctionSearch))
-            })
-            .map(|row| {
-                let first = |select: fn(&Binding) -> Option<Action>| {
-                    row.iter().find_map(|&i| select(&self.bindings[i]))
-                };
-                let group = first(|b| b.stacking)
-                    .or_else(|| first(|b| b.editor))
-                    .map_or(Group::Other, Group::of);
-                let view = InputRowView {
-                    input: row
-                        .iter()
-                        .map(|&i| table_input(&self.bindings[i].trigger))
-                        .collect::<Vec<_>>()
-                        .join(" / "),
-                    stacking: column(&self.bindings, row, |b| b.stacking),
-                    editor: column(&self.bindings, row, |b| b.editor),
-                };
-                (group, view)
-            });
-        let fixed = FIXED_ROWS.iter().map(|&(group, input, action)| {
-            let view = InputRowView {
-                input: input.to_string(),
-                stacking: action.to_string(),
-                editor: action.to_string(),
-            };
-            (group, view)
-        });
-        let mut rows: Vec<(Group, InputRowView)> = fixed.chain(rebindable).collect();
-        // Stable: rows keep table order inside a group.
-        rows.sort_by_key(|(group, _)| *group);
-        let mut groups: Vec<InputGroupView> = Vec::new();
-        for (group, view) in rows {
-            match groups.last_mut() {
-                Some(last) if last.heading == group.heading() => last.rows.push(view),
-                _ => groups.push(InputGroupView {
-                    heading: group.heading(),
-                    rows: vec![view],
-                }),
+            .find(|b| b.stacking == Some(action) || b.editor == Some(action))
+            .map(|b| b.trigger)
+    }
+
+    /// The shortcut list, one block per non-empty [`Area`]: the fixed
+    /// shortcuts (General, first), then the table rows in table order, one row
+    /// per (area, action). The paint drag is never listed, the function
+    /// search's row only while `search_available`.
+    pub fn shortcut_areas(
+        &self,
+        search_available: bool,
+        platform: Platform,
+    ) -> Vec<ShortcutAreaView> {
+        let mut found: Vec<(Area, Action, Vec<usize>)> = Vec::new();
+        for (i, binding) in self.bindings.iter().enumerate() {
+            for (area, action) in binding_areas(binding) {
+                let listed = action != Action::Paint
+                    && (search_available || action != Action::OpenFunctionSearch);
+                if !listed {
+                    continue;
+                }
+                match found
+                    .iter_mut()
+                    .find(|(a, act, _)| *a == area && *act == action)
+                {
+                    Some((.., indices)) => indices.push(i),
+                    None => found.push((area, action, vec![i])),
+                }
             }
         }
-        groups
+        let fixed = FIXED_SHORTCUTS.iter().map(|(trigger, label)| {
+            let row = ShortcutRowView {
+                label: *label,
+                chords: vec![key_caps_on(trigger, platform)],
+                binding: None,
+                editable: false,
+            };
+            (Area::General, row)
+        });
+        let table = found.into_iter().map(|(area, action, indices)| {
+            let binding = (indices.len() == 1).then(|| indices[0]);
+            let row = ShortcutRowView {
+                label: action.label(),
+                chords: indices
+                    .iter()
+                    .map(|&i| key_caps_on(&self.bindings[i].trigger, platform))
+                    .collect(),
+                binding,
+                editable: binding
+                    .is_some_and(|i| matches!(self.bindings[i].trigger, Trigger::Key { .. })),
+            };
+            (area, row)
+        });
+        let rows: Vec<(Area, ShortcutRowView)> = fixed.chain(table).collect();
+        Area::ALL
+            .into_iter()
+            .filter_map(|area| {
+                let rows: Vec<ShortcutRowView> = rows
+                    .iter()
+                    .filter(|(a, _)| *a == area)
+                    .map(|(_, row)| row.clone())
+                    .collect();
+                (!rows.is_empty()).then(|| ShortcutAreaView {
+                    area,
+                    heading: area.heading(),
+                    rows,
+                })
+            })
+            .collect()
     }
 }
 
@@ -826,4 +896,75 @@ pub enum PointerKind {
     Down,
     Up,
     Move,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::texts::render;
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn a_chord_joins_its_caps_as_the_platform_writes_them() {
+        assert_eq!(chord_separator(Platform::Other), " + ");
+        assert_eq!(chord_separator(Platform::Mac), "");
+        let joined = |trigger: &str, platform| {
+            let trigger = trigger.parse().expect("a trigger spelling");
+            key_caps_on(&trigger, platform).join(chord_separator(platform))
+        };
+        assert_eq!(joined("ctrl+shift+k", Platform::Other), "Ctrl + Shift + K");
+        assert_eq!(joined("ctrl+shift+k", Platform::Mac), "\u{21E7}\u{2318}K");
+        for platform in [Platform::Other, Platform::Mac] {
+            assert_eq!(joined("f8", platform), "F8");
+        }
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn every_cap_is_a_listed_word_or_at_most_one_letter() {
+        crate::window_language::init_test_window();
+        let app = crate::AppWindow::new().expect("the testing backend creates a window");
+        let keys: Vec<char> = NAMED_KEYS
+            .map(|(key, ..)| key)
+            .into_iter()
+            .chain(['q', '7'])
+            .collect();
+        let buttons = [Button::Left, Button::Middle, Button::Right, Button::Other];
+        let mut seen = std::collections::HashSet::new();
+        for bits in 0..16_u8 {
+            let mods = Modifiers {
+                ctrl: bits & 1 != 0,
+                shift: bits & 2 != 0,
+                alt: bits & 4 != 0,
+                space: bits & 8 != 0,
+            };
+            let triggers = [Trigger::Wheel(mods)]
+                .into_iter()
+                .chain(buttons.into_iter().flat_map(|button| {
+                    [
+                        Trigger::Drag { button, mods },
+                        Trigger::Click { button, mods },
+                    ]
+                }))
+                .chain(keys.iter().map(|&key| Trigger::Key { key, mods }));
+            for trigger in triggers {
+                for platform in [Platform::Other, Platform::Mac] {
+                    for cap in key_caps_on(&trigger, platform) {
+                        let text = cap_text(&cap);
+                        if cap.chars().filter(|c| c.is_alphabetic()).count() > 1 {
+                            assert_ne!(text.key, TextKey::Plain, "{cap:?} of {trigger}");
+                        }
+                        assert_eq!(render(&app, &text), cap, "{trigger} on {platform:?}");
+                        seen.insert(cap);
+                    }
+                }
+            }
+        }
+        for (cap, _) in CAP_WORDS {
+            assert!(seen.contains(cap), "{cap:?} is never drawn");
+        }
+        for plain in ["Q", "\u{2318}"] {
+            assert_eq!(cap_text(plain), Text::plain(plain));
+        }
+    }
 }

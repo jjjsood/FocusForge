@@ -19,7 +19,8 @@ fn a_panic_on_a_named_pool_thread_is_reported_with_that_thread_name() {
     }
     let dir = tempfile::tempdir().unwrap();
     focusforge_diagnostics::init(&focusforge_diagnostics::Options {
-        data_dir: Some(dir.path().to_path_buf()),
+        log_dir: Some(focusforge_diagnostics::log_dir(dir.path())),
+        crash_dir: Some(focusforge_diagnostics::crash_dir(dir.path())),
         verbosity: 0,
     });
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// A raised card telling the viewer a canvas pane has nothing to show yet.
+// A raised card telling the viewer a canvas pane has nothing to show yet; in
+// its `bare` form, the same words as muted lines on the pane itself.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
@@ -8,57 +9,62 @@ import { FFButton } from "ff_button.slint";
 
 // What a Live stack pane without a frame says, in whichever window shows it.
 export global LivePaneCopy {
-    out property <string> title: "No frames yet";
+    out property <string> frame-title: @tr("Live stack pane, title" => "Waiting for the first frame");
+    out property <string> composite-title: @tr("Live stack pane, title" => "The composite builds up here");
     // Both panes' title when no preview runs, over the reason why.
-    out property <string> no-preview-title: "No live preview";
-    out property <string> caption: "Preview, not aligned";
-    out property <string> caption-aligned: "Preview, aligned";
-    out property <string> caption-stopped: "Preview stopped";
+    out property <string> no-preview-title: @tr("Live stack pane, title" => "No live preview");
+    out property <string> caption: @tr("Live stack pane, caption" => "Preview, not aligned");
+    out property <string> caption-aligned: @tr("Live stack pane, caption" => "Preview, aligned");
+    out property <string> caption-stopped: @tr("Live stack pane, caption" => "Preview stopped");
 }
 
 export component FFPanePlaceholder inherits Rectangle {
-    in property <string> title: "Not fused yet";
-    in property <string> body: "Press Fuse stack.";
+    in property <string> title: @tr("Pane placeholder, title" => "Not fused yet");
+    in property <string> body: @tr("Pane placeholder, body" => "Press Fuse stack.");
     in property <string> action-label: "";
     // Body-size title, for a placeholder inside the dock.
     in property <bool> compact: false;
+    // No card: muted lines, the title over the body, no action.
+    in property <bool> bare: false;
     in property <length> content-inset: Theme.space-4;
-    in property <length> corner-radius: Theme.radius-lg;
+    in property <length> corner-radius: Theme.radius-card;
+    in property <string> action-tooltip: "";
     callback action-requested();
 
     width: ShellGeometry.pane-placeholder-width;
     height: layout.preferred-height;
-    background: Theme.surface-raised;
+    background: root.bare ? transparent : Theme.surface-raised;
     border-radius: root.corner-radius;
 
     layout := VerticalLayout {
-        padding: root.content-inset;
+        padding: root.bare ? 0px : root.content-inset;
         spacing: Theme.space-2;
 
-        Text {
+        title-text := Text {
             text: root.title;
-            color: Theme.text-primary;
-            font-size: root.compact ? Theme.text-body.size : Theme.text-title.size;
-            font-weight: Theme.text-title.weight;
+            color: root.bare ? Theme.text-muted : Theme.text-primary;
+            font-size: root.bare || root.compact ? Theme.text-body.size : Theme.text-title.size;
+            font-weight: root.bare ? Theme.text-body.weight : Theme.text-title.weight;
             horizontal-alignment: center;
+            wrap: word-wrap;
         }
         if root.body != "": Text {
             text: root.body;
             color: Theme.text-muted;
-            font-size: Theme.text-value.size;
-            font-weight: Theme.text-value.weight;
+            font-size: root.bare ? Theme.text-body.size : Theme.text-value.size;
+            font-weight: root.bare ? Theme.text-body.weight : Theme.text-value.weight;
             horizontal-alignment: center;
             wrap: word-wrap;
         }
-        if root.action-label != "": Rectangle {
+        if root.action-label != "" && !root.bare: Rectangle {
             height: ShellGeometry.toolbar-button-height;
 
             FFButton {
                 x: (parent.width - self.width) / 2;
                 width: self.preferred-width;
                 kind: "default";
-                compact: true;
                 text: root.action-label;
+                tooltip: root.action-tooltip;
                 clicked => { root.action-requested(); }
             }
         }

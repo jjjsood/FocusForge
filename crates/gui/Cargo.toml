@@ -33,7 +33,7 @@ mcp = [
 # this feature is on.
 theme-sheet = ["dep:focusforge-ui-theme-sheet", "focusforge-ui-theme-sheet/generate"]
 # Exposes the window's test entry points to its own test targets.
-test-hooks = []
+test-hooks = ["dep:i-slint-backend-testing"]
 
 [dependencies]
 slint = { version = "~1.19", default-features = false, features = [
@@ -60,6 +60,9 @@ notify-rust = "4.18"
 tracing = "0.1.44"
 jiff = "1.0.0"
 webbrowser = "1.2"
+sys-locale = "0.3"
+# Only through `test-hooks`: the headless backend of the in-process tests.
+i-slint-backend-testing = { version = "~1.19", optional = true }
 
 # Attaching the starting terminal's console for `--help` and argument errors,
 # since the Windows build is a windowed binary, and keeping the event loop's

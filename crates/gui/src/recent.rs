@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::texts::{Text, TextKey};
 use crate::{entry, settings};
 
 /// The most entries the file ever holds.
@@ -99,62 +100,80 @@ fn civil_day(unix_secs: i64) -> i64 {
     unix_secs.div_euclid(86_400)
 }
 
-/// `"today"`, `"yesterday"`, or `"D Mon"` (e.g. `"21 Aug"`) -- both
+/// Today, yesterday, or `"D Mon"` (e.g. `"21 Aug"`) -- both
 /// `opened_at` and `now` are Unix seconds, so a test controls "now" without
 /// touching the system clock. An older `opened_at` outside years 1 to 9999
 /// reads as the bare number.
-pub fn format_date(opened_at: i64, now: i64) -> String {
+pub fn format_date(opened_at: i64, now: i64) -> Text {
     match civil_day(now) - civil_day(opened_at) {
-        0 => "today".to_string(),
-        1 => "yesterday".to_string(),
+        0 => Text::new(TextKey::DayToday),
+        1 => Text::new(TextKey::DayYesterday),
         // Civil arithmetic, because `jiff::Timestamp` ends more than a day
         // before year 9999 does.
-        _ => jiff::civil::date(1970, 1, 1)
-            .at(0, 0, 0, 0)
-            .checked_add(jiff::SignedDuration::from_secs(opened_at))
-            .ok()
-            .filter(|utc| utc.year() >= 1)
-            .map_or_else(
-                || opened_at.to_string(),
-                |utc| format!("{} {}", utc.day(), utc.strftime("%b")),
-            ),
+        _ => Text::plain(
+            jiff::civil::date(1970, 1, 1)
+                .at(0, 0, 0, 0)
+                .checked_add(jiff::SignedDuration::from_secs(opened_at))
+                .ok()
+                .filter(|utc| utc.year() >= 1)
+                .map_or_else(
+                    || opened_at.to_string(),
+                    |utc| format!("{} {}", utc.day(), utc.strftime("%b")),
+                ),
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::format_date;
+    use crate::texts::{Text, TextKey, english};
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn the_last_two_days_are_keys_and_an_older_day_is_plain() {
+        let now = 1_772_452_800;
+        assert_eq!(format_date(now, now), Text::new(TextKey::DayToday));
+        assert_eq!(
+            format_date(now - 86_400, now),
+            Text::new(TextKey::DayYesterday)
+        );
+        assert_eq!(format_date(now - 2 * 86_400, now), Text::plain("28 Feb"));
+    }
 
     #[test]
     fn today_yesterday_and_older_days_across_month_and_year_boundaries() {
         for (opened_at, now, text) in [
             // 2026-03-01 00:00, seen at noon the same day.
-            (1_772_323_200, 1_772_366_400, "today"),
+            (1_772_323_200, 1_772_366_400, "Today"),
             // 28 Feb 23:59:59, seen 11 s later on 1 March.
-            (1_772_323_199, 1_772_323_210, "yesterday"),
+            (1_772_323_199, 1_772_323_210, "Yesterday"),
             // 31 Dec 23:59:59, seen at midnight.
-            (1_798_761_599, 1_798_761_600, "yesterday"),
+            (1_798_761_599, 1_798_761_600, "Yesterday"),
             (1_772_323_199, 1_772_452_800, "28 Feb"),
             (1_798_761_599, 1_798_891_200, "31 Dec"),
             (1_709_208_000, 1_709_640_000, "29 Feb"),
         ] {
-            assert_eq!(format_date(opened_at, now), text);
+            assert_eq!(english(&format_date(opened_at, now)), text);
         }
     }
 
     #[test]
     fn an_older_day_reads_from_year_1_to_year_9999() {
         let now = 1_772_366_400;
-        assert_eq!(format_date(-62_135_596_800, now), "1 Jan");
-        assert_eq!(format_date(-1, now), "31 Dec");
-        assert_eq!(format_date(0, now), "1 Jan");
-        assert_eq!(format_date(253_402_300_799, now), "31 Dec");
+        assert_eq!(format_date(-62_135_596_800, now), Text::plain("1 Jan"));
+        assert_eq!(format_date(-1, now), Text::plain("31 Dec"));
+        assert_eq!(format_date(0, now), Text::plain("1 Jan"));
+        assert_eq!(format_date(253_402_300_799, now), Text::plain("31 Dec"));
     }
 
     #[test]
     fn a_second_outside_years_1_to_9999_prints_as_raw_seconds() {
         for opened_at in [i64::MIN, -62_135_596_801, 253_402_300_800, i64::MAX] {
-            assert_eq!(format_date(opened_at, 1_772_366_400), opened_at.to_string());
+            assert_eq!(
+                format_date(opened_at, 1_772_366_400),
+                Text::plain(opened_at.to_string())
+            );
         }
     }
 }

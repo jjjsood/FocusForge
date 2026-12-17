@@ -13,6 +13,7 @@
 - [Installing FocusForge](getting-started.md)
 - [Your first stack](guide/first-stack.md)
   - [Opening and fusing in detail](guide/open-and-fuse.md)
+- [Shooting a stack with a focusing rail](guide/capture.md)
 - [The window](guide/gui.md)
   - [The Images panel](guide/images-panel.md)
 - [Stacking settings](guide/stacking.md)
@@ -32,6 +33,8 @@
 # Appendix
 
 - [How much free RAM a stack needs](free-ram.md)
+- [The settings file](settings-file.md)
+- [Rig settings](capture-rig-settings.md)
 - [Command-line reference](reference/cli.md)
 - [Batch runs from the command line](reference/batch-runs.md)
 - [Use FocusForge from Python](reference/python.md)

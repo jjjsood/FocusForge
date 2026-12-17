@@ -11,7 +11,9 @@ use focusforge_core::params::{
 };
 use focusforge_core::step_plan::{Optics, PLAN_PARAMS, StepPlan, plan};
 
+use crate::param_texts;
 use crate::settings_panel::{field_row, violation_text};
+use crate::texts::{Text, TextKey};
 
 /// Focus planes the illustration draws, however many frames the plan needs.
 const MAX_PLANES: u64 = 30;
@@ -37,23 +39,37 @@ const OBJECTIVE_SLOTS: [Option<&str>; 5] = [
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldView {
     pub label: String,
+    /// The parameter's help sentence, the caption's tooltip.
+    pub help: String,
     /// The text as typed, or the formatted value while none was typed.
     pub text: String,
-    /// The violation line under the field; empty while the entry is valid.
-    pub error: String,
+    /// The violation line under the field; `None` while the entry is valid.
+    pub error: Option<Text>,
 }
+
+/// A parameter as (schema, id), what [`crate::param_texts`] looks its texts
+/// up by.
+pub type ParamKey = (&'static str, &'static str);
 
 /// Everything the overlay shows for the current entries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalculatorView {
     pub optics_labels: Vec<String>,
+    pub optics_ids: Vec<String>,
+    /// The selected optics' variant id.
     pub optics_selected: String,
+    /// The optics parameter's help sentence, the caption's tooltip.
+    pub optics_help: String,
     pub objective: bool,
     /// The five field slots; `None` hides a slot.
     pub fields: Vec<Option<FieldView>>,
+    /// The parameter each of `fields` shows.
+    pub field_params: Vec<Option<ParamKey>>,
     /// SUMMARY ENTERED then CALCULATED, as (caption, value).
     pub entered: Vec<(String, String)>,
-    pub calculated: Vec<(String, String)>,
+    /// The parameter each of `entered` shows.
+    pub entered_params: Vec<ParamKey>,
+    pub calculated: Vec<(Text, String)>,
     pub step: String,
     pub depth_of_field: String,
     pub frames: String,
@@ -113,6 +129,14 @@ pub(crate) fn decimal_point(text: &str) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// A label without the unit in its parentheses.
+pub(crate) fn caption(label: &str) -> String {
+    label
+        .split_once(" (")
+        .map_or(label, |(head, _)| head)
+        .to_string()
 }
 
 /// The unit a summary value carries after its number.
@@ -176,14 +200,13 @@ impl Calculator {
         self.plan = plan(&self.values);
     }
 
-    /// Selects the optics whose variant label is `label`; an unknown label
-    /// changes nothing.
-    pub fn set_optics(&mut self, label: &str) {
+    /// Selects the optics variant `variant_id`; an unknown id changes nothing.
+    pub fn set_optics(&mut self, variant_id: &str) {
         let optics = desc("optics");
         let ParamKind::Enum { variants } = &optics.kind else {
             unreachable!("optics is an enum parameter");
         };
-        let Some(variant) = variants.iter().find(|v| v.label == label) else {
+        let Some(variant) = variants.iter().find(|v| v.id == variant_id) else {
             return;
         };
         let value = ParamValue::parse(optics, &variant.id).expect("a declared variant parses");
@@ -222,43 +245,44 @@ impl Calculator {
         let ParamKind::Enum { variants } = &optics.kind else {
             unreachable!("optics is an enum parameter");
         };
-        let selected = self
+        let optics_selected = self
             .values
             .get("optics")
             .and_then(ParamValue::as_enum)
-            .unwrap_or_default();
-        let optics_selected = variants
-            .iter()
-            .find(|v| v.id == selected)
-            .map(|v| v.label.clone())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_string();
 
-        let row = |id: &str| field_row("calculator", desc(id), &self.values[id], false);
+        let row = |id: &str| {
+            field_row(
+                param_texts::STEP_PLAN,
+                "calculator",
+                desc(id),
+                &self.values[id],
+                false,
+            )
+        };
         // Floats read as the plain number, not at the slider's step decimals.
         let plain = |id: &str| match &self.values[id] {
             ParamValue::Float(f) => f.to_string(),
             _ => row(id).value_text.to_string(),
         };
-        let caption = |label: &str| {
-            label
-                .split_once(" (")
-                .map_or(label, |(head, _)| head)
-                .to_string()
-        };
+        let key = |id| (param_texts::STEP_PLAN, id);
         let fields = self
             .slots()
             .iter()
             .map(|slot| {
                 slot.map(|id| FieldView {
                     label: desc(id).label.clone(),
+                    help: desc(id).help.clone(),
                     text: self.typed.get(id).cloned().unwrap_or_else(|| plain(id)),
-                    error: self.errors.get(id).map(violation_text).unwrap_or_default(),
+                    error: self.errors.get(id).map(violation_text),
                 })
             })
             .collect();
 
         let optics_value = if self.objective() { "NA" } else { "f-stop" };
         let mut entered = vec![(caption(&optics.label), optics_value.to_string())];
+        let mut entered_params = vec![key("optics")];
         let order = [
             "magnification",
             "aperture",
@@ -271,6 +295,7 @@ impl Calculator {
             if self.slots().contains(&Some(id)) {
                 let value = format!("{}{}", plain(id), unit(id));
                 entered.push((caption(&desc(id).label), value));
+                entered_params.push(key(id));
             }
         }
 
@@ -281,19 +306,28 @@ impl Calculator {
         let duration = duration(plan.duration_s);
         let mut calculated = Vec::new();
         if matches!(plan.optics, Optics::Lens { .. }) {
-            calculated.push((caption(&desc("na").label), format!("{:.3}", plan.na)));
+            let na = Text::plain(caption(&desc("na").label));
+            calculated.push((na, format!("{:.3}", plan.na)));
         }
-        calculated.push(("Depth of field".to_string(), depth_of_field.clone()));
-        calculated.push(("Step".to_string(), step.clone()));
-        calculated.push(("Frames".to_string(), frames.clone()));
-        calculated.push(("Duration".to_string(), duration.clone()));
+        for (key, value) in [
+            (TextKey::CalculatorDepthOfField, &depth_of_field),
+            (TextKey::CalculatorStep, &step),
+            (TextKey::Frames, &frames),
+            (TextKey::CalculatorDuration, &duration),
+        ] {
+            calculated.push((Text::new(key), value.clone()));
+        }
 
         CalculatorView {
             optics_labels: variants.iter().map(|v| v.label.clone()).collect(),
+            optics_ids: variants.iter().map(|v| v.id.clone()).collect(),
             optics_selected,
+            optics_help: optics.help.clone(),
             objective: self.objective(),
             fields,
+            field_params: self.slots().iter().map(|slot| slot.map(key)).collect(),
             entered,
+            entered_params,
             calculated,
             step,
             depth_of_field,
@@ -319,7 +353,7 @@ mod tests {
         );
         assert_eq!(view.entered[2].0, "f-stop");
 
-        calculator.set_optics("Objective (NA)");
+        calculator.set_optics("objective");
         let view = calculator.view();
         assert_eq!(view.entered[0], ("Optics".to_string(), "NA".to_string()));
         assert_eq!(view.entered[1].0, "Numerical aperture");

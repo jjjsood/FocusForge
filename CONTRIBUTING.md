@@ -58,10 +58,15 @@ integrations/  optional host plug-ins: `lightroom/focusforge.lrplugin/` is the
                Lightroom Classic plug-in and `darktable/focusforge/` the darktable
                script; the host-free Lua core, `focusforge_handoff.lua`, ships in
                both folders, byte-identical; `shared/test/` holds its suite
+python/        the `focusforge` Python package, which runs `focusforge-cli`; its
+               tests and example notebook. `pyproject.toml` at the root builds
+               it with maturin, bundling a CLI without camera capture
 spikes/        standalone, workspace-excluded feasibility spikes
 fixtures/      small checked-in TIFF crops, a RAW frame, folders that open
                or are refused, and `.ffp` projects (valid, corrupt, mismatched,
-               missing frames) used by the test suite and the UI journeys
+               missing frames) used by the test suite and the UI journeys;
+               `stack-detection/` holds one folder per capture scenario with the
+               split expected of it
 tests/ui/      end-to-end window journeys written as numbered steps
 docs/          the user manual, an mdBook (`book.toml` at the root); its
                images live in `docs/assets/manual/`
@@ -169,6 +174,18 @@ report and flight recording, and the crash-notice bookkeeping and diagnostics
 bundle's redaction and manifest, each writing into its own temporary directory
 rather than a shared one.
 
+The Python tests run against the installed package, from the repository root in
+a virtual environment:
+
+```
+pip install . pytest
+python -I -m pytest python/tests
+```
+
+`cargo test` and `tools/check-all.sh` do not run them; the gate checks only how
+the package finds its CLI (`tools/python-locator-selftest.py`). The `PyPI`
+workflow (`.github/workflows/pypi.yml`) runs them against each built wheel.
+
 The capture crates and the `capture` commands are tested against a simulated rig
 and scripted devices. The suites that need the non-default `capture-simulator`
 feature run in the `capture backends` stage of `tools/check-all.sh`, which
@@ -198,7 +215,7 @@ The two sharpness `device_lost` tests re-run themselves in a child process of
 their test binary with `FF_FORCE_DEVICE_LOST=3`, since the GPU operation count
 it arms is process-wide.
 
-`tests/ui/` holds 28 journeys, each one whole path through the window as
+`tests/ui/` holds 34 journeys, each one whole path through the window as
 numbered clicks, keys and hovers with an `Expect:` line per step, plus
 `features/` files listing which journey covers which feature. They are run by
 hand or by a script against `focusforge-gui`; `tests/ui/README.md` gives the
@@ -220,10 +237,10 @@ not needed; the darktable checks and the shared suite still run.
 `crates/gpu`'s WGSL fusion and warp kernels, and the pipeline in
 `focusforge-cli` that dispatches them, sit behind the `gpu` Cargo feature — on
 by default, so a plain `cargo build --workspace` or `cargo test --workspace`
-compiles and, where a test drives the `laplacian` algorithm or
-`align --write-warped`, runs them. `--no-default-features` excludes the GPU
-path entirely and still compiles, test targets included; that build's one
-behavioural check
+compiles and, where a test drives the `laplacian`, `depth-map` or
+`weighted-average` algorithm or `align --write-warped`, runs them.
+`--no-default-features` excludes the GPU path entirely and still compiles, test
+targets included; that build's one behavioural check
 (`cargo test -p focusforge-cli --no-default-features --test it cli::no_gpu_flag_absent_without_the_feature`)
 is run by hand, not in the standing gate.
 `cargo clippy --workspace --all-targets -- -D warnings` lints the default
@@ -300,8 +317,11 @@ collects and prints refresh statistics when a frame is rendered;
 `book.toml` at the repository root configures it. The `book` workflow builds it
 with a pinned mdBook on every push and pull request and publishes it to GitHub
 Pages from `main`. To build it locally, fetch the same mdBook release the
-workflow pins (checking its SHA-256), run `mdbook build` from the repository
-root and check the links with `python3 -I tools/check-book-links.py book`.
+workflow pins (checking its SHA-256), install gettext and the translation
+helpers (`cargo install --locked mdbook-i18n-helpers --version 0.4.0`, which
+`mdbook serve` needs too) and run `tools/build-manual.sh` from the repository
+root. It builds the English book into `book/` and one per catalog in `po/` into
+`book-i18n/`, and checks them all; only the English book is published.
 
 Each feature file in `tests/ui/features/` has a `Book:` line naming the manual
 sections that show the feature; `python3 tools/check-manual-coverage.py` fails
@@ -321,6 +341,17 @@ Every image in `docs/assets/manual/` is generated, never hand-taken:
 - Part I example crops: `python3 -I tools/manual-examples.py` (needs Pillow,
   through `focusforge-cli`; `--check` compares decoded pixels).
 - The fusion-method comparison: `python3 -I tools/manual-fusion-compare.py`.
+
+## Translations
+
+The window's texts live in `.slint` files as `@tr()` calls. Their gettext catalogs are in `crates/ui/translations/`: the template `focusforge-ui.pot` and one `<lang>/LC_MESSAGES/focusforge-ui.po` for `de`, `fr`, `es` and `it`. `qps` is a generated pseudo-language of accented, lengthened English that shows untranslated and clipped texts; never edit it by hand.
+
+```bash
+tools/update-translations.sh              # re-extract the texts, merge them into every catalog, rebuild qps
+python3 -I tools/check-translations.py    # catalogs, template, untranslated literals, tooltips
+```
+
+`update-translations.sh` needs `slint-tr-extractor` 1.19.1, the gettext tools and `python3`; building the app needs none of them. `check-translations.py` is a stage of `tools/check-all.sh`. The window tests in `crates/gui/tests/it/window_language.rs` walk every window in each language, `qps` included, and fail on a text that does not fit. The window language is chosen at start from the saved Settings choice, then the system language, then English; `focusforge-gui --language <code>` overrides it for one run (a hidden flag).
 
 ## Building the UI
 
@@ -372,8 +403,8 @@ jobs are capped at min(24, cores) in the gate script itself unless
 `CARGO_BUILD_JOBS` is set. A full run also builds, lints and tests the theme
 sheet (`theme sheet feature` stage) and checks the size of each generated
 Slint source (`generated UI size` stage, `tools/check-ui-size.py`, which holds
-a byte budget per generated file: 17.4 MB main window, 1.1 MB comparison
-window, 24.4 MB theme sheet). The sheet is built, tested and checked only when
+a byte budget per generated file: 30 MB main window, 1.4 MB comparison
+window, 40.5 MB theme sheet). The sheet is built, tested and checked only when
 a path under `crates/ui*/` or `crates/gui/`, or the root `Cargo.toml`,
 `Cargo.lock` or `rust-toolchain.toml`, changed since the merge base, and
 always in CI or when no base resolves; otherwise the stage prints `SKIP`, and
@@ -411,10 +442,35 @@ entries above a download table. `tools/release-assets.py` decides that file
 list and fails on any extra or missing file. Before creating or pushing a tag,
 run the documented Linux package recipe and inspect its two artifacts locally.
 
+The same tag starts `.github/workflows/pypi.yml`, which builds Python wheels for
+Linux x86_64, macOS arm64 and Windows x86_64, tests each one installed and
+publishes them to TestPyPI; a final version goes on to PyPI through the `pypi`
+environment.
+
 Pull requests run the same package jobs and assemble the release files without
 creating a release. macOS produces an Apple silicon (arm64) DMG and Windows
 produces one combined MSI; their target runners validate the installed package
 before uploading it for the assemble job.
+
+The assemble job also writes a winget manifest for the portable ZIP
+(`tools/release-assets.py winget-manifest`) and uploads it as the
+`winget-manifest` workflow artifact; it is not a release file. The `winget` job,
+on pull requests and tags alike, runs `winget validate` on it, installs the ZIP
+with `winget install --manifest` and starts both programs through their command
+aliases. On a stable tag, after the release is published and that job is green,
+`winget-submit` sends the manifest to `microsoft/winget-pkgs` with
+`wingetcreate`. A pre-release tag submits nothing.
+
+The maintainer sets this up once:
+
+- a repository environment named `winget`;
+- in it, the secret `WINGET_CREATE_GITHUB_TOKEN`: a classic personal access
+  token with the `public_repo` scope only, from an account used for nothing
+  else (the scope can write to every public repository of its owner).
+
+The first stable submission opens a new-package pull request in
+`microsoft/winget-pkgs`, which its moderators review before `winget` offers the
+package.
 
 The macOS and Windows targets are type-checked natively: the macOS and Windows
 legs of the check workflow each run `tools/check-all.sh`, which builds the

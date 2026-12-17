@@ -1,61 +1,55 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// One editor function on the bar: body selects, chevron opens its flyout. As a
-// `selector`, a name and chevron that open a list.
+// One editor function on the bar, a pill: body selects, chevron opens its
+// flyout. As a `selector`, a name and chevron that open a list.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFFocusOutline } from "ff_focus_outline.slint";
 import { FFPressRipple } from "ff_press_ripple.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
-// A 1 px edge drawn as straight segments, `dash-on` long with `dash-off`
-// between, on the outline of the box it fills.
+// The chip's edge drawn as dashes, `dash-on` long with `dash-off` between,
+// along the straight top and bottom runs of the pill.
 component ChipDashedEdge inherits Rectangle {
     in property <color> ink;
 
     property <length> pitch: ShellGeometry.function-chip-dash-on + ShellGeometry.function-chip-dash-off;
-    // The vertical edges run between the horizontal ones.
-    property <length> inner-height: root.height - 2px;
+    // The runs between the two end arcs.
+    property <length> run-start: root.height / 2;
+    property <length> run-length: root.width - root.height;
 
-    for i in ceil(root.width / root.pitch): Rectangle {
-        x: i * root.pitch;
+    for i in ceil(root.run-length / root.pitch): Rectangle {
+        x: root.run-start + i * root.pitch;
         y: 0px;
-        width: min(ShellGeometry.function-chip-dash-on, root.width - self.x);
+        width: min(ShellGeometry.function-chip-dash-on, root.run-start + root.run-length - self.x);
         height: 1px;
         background: root.ink;
     }
-    for i in ceil(root.width / root.pitch): Rectangle {
-        x: i * root.pitch;
+    for i in ceil(root.run-length / root.pitch): Rectangle {
+        x: root.run-start + i * root.pitch;
         y: root.height - 1px;
-        width: min(ShellGeometry.function-chip-dash-on, root.width - self.x);
+        width: min(ShellGeometry.function-chip-dash-on, root.run-start + root.run-length - self.x);
         height: 1px;
-        background: root.ink;
-    }
-    for i in ceil(root.inner-height / root.pitch): Rectangle {
-        x: 0px;
-        y: 1px + i * root.pitch;
-        width: 1px;
-        height: min(ShellGeometry.function-chip-dash-on, root.height - 1px - self.y);
-        background: root.ink;
-    }
-    for i in ceil(root.inner-height / root.pitch): Rectangle {
-        x: root.width - 1px;
-        y: 1px + i * root.pitch;
-        width: 1px;
-        height: min(ShellGeometry.function-chip-dash-on, root.height - 1px - self.y);
         background: root.ink;
     }
 }
 
 export component FFFunctionChip inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
+    // The keys of the control's shortcut, one cap each in the tooltip.
+    in property <[string]> tooltip-detail: [];
     in property <string> label;
     in property <image> icon;
-    // Draws a round dot of `dot-diameter` in the glyph box instead of `icon`.
+    // Draws a round dot of `dot-diameter` in `dot-color` instead of `icon`.
     in property <bool> show-dot: false;
     in property <length> dot-diameter: ShellGeometry.function-chip-dot-min;
+    in property <color> dot-color: Theme.text-secondary;
     in property <string> value-text: "";
-    // The selected tool.
+    // The selected tool; the pill draws as at rest.
     in property <bool> active: false;
-    // Unavailable: no fill, a border, disabled ink.
+    // Unavailable: no fill, an edge, disabled ink.
     in property <bool> muted: false;
     // The flyout is open.
     in property <bool> open: false;
@@ -71,20 +65,15 @@ export component FFFunctionChip inherits Rectangle {
     callback flyout-toggled();
 
     property <bool> hot: root.hovered || body-hit.has-hover || chevron-hit.has-hover;
-    property <bool> accent-edge: root.open || root.focused;
     property <color> ink: root.muted ? Theme.text-disabled
         : root.hot ? Theme.text-primary : Theme.text-secondary;
-    property <color> glyph-ink: root.muted ? Theme.text-disabled
-        : root.active ? Theme.accent-default : root.ink;
 
-    height: ShellGeometry.function-chip-height;
+    height: ShellGeometry.button-height;
     width: row.preferred-width;
-    background: root.muted ? transparent
-        : root.active ? Theme.accent-subtle : Theme.surface-overlay;
+    background: root.muted ? transparent : Theme.surface-overlay;
     border-width: 1px;
-    border-color: root.accent-edge ? Theme.accent-default
-        : root.muted ? Theme.border-default
-        : root.hot ? Theme.border-strong : transparent;
+    border-color: root.open || (root.hot && !root.muted) ? Theme.border-strong : Theme.border-default;
+    border-radius: Theme.radius-pill;
 
     body-ripple := FFPressRipple {
         pressed: body-hit.pressed;
@@ -94,6 +83,7 @@ export component FFFunctionChip inherits Rectangle {
         width: body-hit.width;
         // An unavailable function cannot be selected.
         enabled: !root.muted;
+        radius: Theme.radius-pill;
     }
     chevron-ripple := FFPressRipple {
         pressed: chevron-hit.pressed;
@@ -101,22 +91,23 @@ export component FFFunctionChip inherits Rectangle {
         pressed-y: chevron-hit.pressed-y;
         x: chevron-hit.x;
         width: chevron-hit.width;
+        radius: Theme.radius-pill;
     }
 
     row := HorizontalLayout {
-        padding-left: ShellGeometry.function-chip-inset-left;
-        padding-right: ShellGeometry.function-chip-inset-right;
+        padding-left: ShellGeometry.button-padding;
+        padding-right: ShellGeometry.button-padding;
         spacing: ShellGeometry.function-chip-gap;
 
         if !root.selector: Rectangle {
-            width: ShellGeometry.function-chip-glyph-box;
+            width: root.show-dot ? max(ShellGeometry.function-chip-dot-box, root.dot-diameter) : ShellGeometry.function-chip-glyph-box;
             if root.show-dot: Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 width: root.dot-diameter;
                 height: root.dot-diameter;
                 border-radius: self.height / 2;
-                background: root.glyph-ink;
+                background: root.muted ? Theme.text-disabled : root.dot-color;
             }
             if !root.show-dot: Image {
                 x: (parent.width - self.width) / 2;
@@ -124,7 +115,7 @@ export component FFFunctionChip inherits Rectangle {
                 width: ShellGeometry.function-chip-glyph-box;
                 height: ShellGeometry.function-chip-glyph-box;
                 source: root.icon;
-                colorize: root.glyph-ink;
+                colorize: root.ink;
             }
         }
         Text {
@@ -157,10 +148,14 @@ export component FFFunctionChip inherits Rectangle {
         }
     }
 
-    if root.temporary && !root.accent-edge && !root.hot: ChipDashedEdge {
+    if root.temporary && !root.open && !root.hot: ChipDashedEdge {
         width: 100%;
         height: 100%;
         ink: Theme.text-muted;
+    }
+
+    if root.focused: FFFocusOutline {
+        radius: Theme.radius-pill;
     }
 
     // The pointer targets. The elements over them carry the accessibility
@@ -194,7 +189,7 @@ export component FFFunctionChip inherits Rectangle {
         x: chevron-hit.x;
         width: chevron-hit.width;
         accessible-role: button;
-        accessible-label: root.label + " settings";
+        accessible-label: @tr("Function chip, settings button" => "{} settings", root.label);
         accessible-expandable: true;
         accessible-expanded: root.open;
     }
@@ -213,5 +208,10 @@ export component FFFunctionChip inherits Rectangle {
         accessible-enabled: false;
         accessible-expandable: true;
         accessible-expanded: root.open;
+    }
+
+    // Not over the open list.
+    if root.tooltip != "" && !root.open: Tooltip {
+        FFTooltip { text: root.tooltip; keys: root.tooltip-detail; }
     }
 }

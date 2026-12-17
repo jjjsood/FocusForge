@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use focusforge_capture::reshoot::RESHOOT_PARAMS;
 use slint::ComponentHandle;
 use slint::Model as _;
 use slint::winit_030::{CustomApplicationHandler, EventResult, WinitWindowAccessor, winit};
@@ -27,9 +28,10 @@ use crate::canvas::{
 };
 use crate::comparison::{self, ComparisonWindow};
 use crate::controller::{
-    AppController, ChromeKey, DockTab, FramePane, GroupingQuestion, GuardSecondary, JobView,
-    LabelMark, LocateTarget, OpenAs, OpenOutcome, OverlayMode, RefusalAction, SaveAsk,
-    SettingsSection, ShellEvent, ShellMode, StoragePath, WindowChromeIntent, WindowTarget,
+    AppController, ChromeKey, DockTab, FolderDialogKind, FolderRowView, FramePane,
+    GroupingQuestion, GuardSecondary, JobView, LabelMark, LocateTarget, OpenAs, OpenOutcome,
+    OverlayMode, RefusalAction, SaveAsk, SettingsSection, ShellEvent, ShellMode, ShortcutNotice,
+    StorageFolder, WindowChromeIntent, WindowTarget,
 };
 use crate::diagnostics::{
     DiagnosticsStatus, DiagnosticsView, InputBatch, InputSurface, finish_input_batches,
@@ -40,29 +42,34 @@ use crate::diagnostics::{
     EditSpanFields, TimingCounter, measurement_scope, measurement_scope_with_edit,
     measurement_scope_with_fields, record_timing,
 };
+use crate::function_registry::FunctionId;
 use crate::gpu_canvas::{CanvasRenderer, InstallResult};
-use crate::images::ROW_HEIGHT;
-use crate::input_map::{Button, Modifiers, PointerKind};
+use crate::images::LIVE_ROW_HEIGHT;
+use crate::input_map::{
+    Action, Button, Modifiers, Platform, PointerKind, cap_text, chord_separator,
+};
 use crate::job;
 use crate::live_stack::{self, CardRow, RangeField};
 use crate::notifications::Kind;
 use crate::overlay::{Thumbnail, grouping_body};
+use crate::param_texts;
 use crate::picker::{self, DialogAnswer, DialogRequest};
-use crate::rig::{Column, Control, RigEditor};
-use crate::settings_panel::{HeadingState, PanelModel, RowKind};
+use crate::rig::{Column, Control, RigEditor, split_unit};
+use crate::settings_panel::{HeadingState, PanelModel, RowKind, SettingsRow};
+use crate::texts::{self, Text, TextKey};
 use crate::viewport::{PaneDraw, PaneRect};
 use focusforge_ui::{
     AboutState, AnalyticsRowView, AppWindow, CalculatorFieldView,
     CheckpointEntryView as GeneratedCheckpointEntry, CheckpointStickyView, ExportRowView,
-    FFManifestRow, FlyoutRow as GeneratedFlyoutRow, FunctionChipView, GapTag,
+    FFManifestRow, FlyoutRow as GeneratedFlyoutRow, FolderFieldState, FunctionChipView, GapTag,
     ImageRowView as GeneratedImageRow, JogBarView, LiveFindRange, LiveInfo, LiveRangeField,
     LiveRunCard, LiveSettings, LiveTimingRow, LiveTurntable, LiveTurntableField,
     NotificationRowView, OverlapSegmentView, PerformanceCap, PerformanceState,
     ProjectCardView as GeneratedProjectCard, ProjectTabView, RecentRowView as GeneratedRecentRow,
     RigColumnView, RigEditorView, RigFieldView, RigProfileRow, RigSettingRowView, RigTestView,
     RigView, RunSummaryGap, RunSummaryLine, RunSummaryRow, SearchGroupView, SearchRowView,
-    SectionHeadView, SettingsRow as GeneratedSettingsRow, Shell, StoragePathState, StorageState,
-    SummaryCell, TestStepView, Theme, UpdateControlsState,
+    SectionHeadView, SettingsRow as GeneratedSettingsRow, Shell, StorageState, SummaryCell,
+    TestStepView, Theme, UpdateControlsState,
 };
 
 /// `slint::platform::PointerEventButton` -> `input_map::Button` -- the only
@@ -137,7 +144,7 @@ pub struct Canvas {
     tab: Option<usize>,
     /// The left `FFPane`'s refusal lines, kept until a different frame opens
     /// or the same one succeeds; empty while the frame shows.
-    frame_refusal: Vec<String>,
+    frame_refusal: Vec<Text>,
     /// The frame that last failed to open; not retried until the selection
     /// moves off it.
     failed_frame: Option<PathBuf>,
@@ -187,7 +194,7 @@ impl Canvas {
 
     /// Why the last [`Self::set_frame`] could not open its frame, one entry
     /// per line; empty when it opened.
-    pub fn frame_refusal(&self) -> &[String] {
+    pub fn frame_refusal(&self) -> &[Text] {
         &self.frame_refusal
     }
 
@@ -315,10 +322,10 @@ impl Canvas {
     }
 
     /// Shows what the controller says the left pane holds: a frame or the
-    /// checkpoint's render, the refusal lines of an unrenderable checkpoint,
-    /// a result's preview while its render loads, or nothing while it renders
-    /// without one. A checkpoint render that fails to open is refused as the
-    /// checkpoint `label` names.
+    /// checkpoint's render, a refusal of an unrenderable checkpoint, a
+    /// result's preview while its render loads, or nothing while it renders
+    /// without one. A checkpoint that cannot be rendered, or whose render
+    /// fails to open, is refused as the checkpoint `label` names.
     pub fn show_frame_pane(&mut self, pane: Option<FramePane>, label: &str) {
         match pane {
             Some(FramePane::Preview { pixels, extent }) => {
@@ -343,7 +350,9 @@ impl Canvas {
                 self.preview = None;
                 match other {
                     Some(FramePane::Frame(path, view)) => self.set_frame(Some(&path), view),
-                    Some(FramePane::Refused(lines)) => self.refuse_frame(lines),
+                    Some(FramePane::Refused) => {
+                        self.refuse_frame(job::checkpoint_refusal_lines(label))
+                    }
                     _ => self.set_frame(None, None),
                 }
             }
@@ -395,7 +404,7 @@ impl Canvas {
     }
 
     /// Drops whatever frame was open and shows `lines` in its place.
-    pub fn refuse_frame(&mut self, lines: Vec<String>) {
+    pub fn refuse_frame(&mut self, lines: Vec<Text>) {
         self.set_frame(None, None);
         self.frame_refusal = lines;
     }
@@ -616,39 +625,131 @@ fn settle_completion(
 /// for a save whenever one is.
 pub fn push_busy(app: &AppWindow, controller: &AppController) {
     let saving = controller.save_in_flight();
-    app.global::<Shell>()
-        .set_load_caption(if saving { "Saving…" } else { "Loading…" }.into());
+    let caption = if saving {
+        TextKey::SavingCaption
+    } else {
+        TextKey::LoadingCaption
+    };
+    app.global::<Shell>().set_load_caption(word(app, caption));
     app.global::<Shell>()
         .set_load_active(controller.load_in_flight() || saving || controller.opening_pending());
 }
 
-/// Fills the Input map tab: its grouped rows, its provenance line and the
-/// lines naming a refused `[input]` table.
+/// The words of a text that takes no values.
+fn word(app: &AppWindow, key: TextKey) -> slint::SharedString {
+    crate::texts::render(app, &Text::new(key)).into()
+}
+
+/// The caps of one chord, worded in the selected language.
+fn render_caps(app: &AppWindow, caps: &[String]) -> Vec<String> {
+    caps.iter()
+        .map(|cap| crate::texts::render(app, &cap_text(cap)))
+        .collect()
+}
+
+fn caps_model(app: &AppWindow, caps: &[String]) -> slint::ModelRc<slint::SharedString> {
+    let caps: Vec<slint::SharedString> =
+        render_caps(app, caps).into_iter().map(Into::into).collect();
+    Rc::new(slint::VecModel::from(caps)).into()
+}
+
+/// The line under a row whose rebind did not apply.
+fn shortcut_message(app: &AppWindow, notice: &ShortcutNotice) -> String {
+    match notice {
+        ShortcutNotice::Refused(text) => crate::texts::render(app, text),
+        ShortcutNotice::Taken { caps, holder } => {
+            let chord = render_caps(app, caps).join(chord_separator(Platform::current()));
+            let taken = Text::new(TextKey::ShortcutTaken)
+                .value(chord)
+                .value(word(app, *holder).as_str());
+            crate::texts::render(app, &taken)
+        }
+    }
+}
+
+/// Hands each control with a shortcut the caps its tooltip shows.
+fn push_control_shortcuts(app: &AppWindow, controller: &AppController) {
+    let caps = |action| caps_model(app, &controller.action_key_caps(action));
+    let shell = app.global::<Shell>();
+    shell.set_undo_shortcut(caps(Action::Undo));
+    shell.set_redo_shortcut(caps(Action::Redo));
+    shell.set_jog_back_shortcut(caps(Action::JogBack));
+    shell.set_jog_forward_shortcut(caps(Action::JogForward));
+    shell.set_jog_back_fine_shortcut(caps(Action::JogBackFine));
+    shell.set_jog_forward_fine_shortcut(caps(Action::JogForwardFine));
+    shell.set_jog_stop_shortcut(caps(Action::StopMotion));
+    shell.set_overlay_shortcut(caps(Action::ToggleOverlay));
+    shell.set_overlay_mode_shortcut(caps(Action::CycleOverlayMode));
+}
+
+/// Fills the Shortcuts tab: its area blocks, its provenance line and the
+/// lines naming a refused `[input]` table. Every control's tooltip shortcut
+/// follows the same table.
 pub fn push_input_map_view(app: &AppWindow, controller: &AppController) {
-    let groups: Vec<crate::InputGroup> = controller
-        .input_groups()
+    push_control_shortcuts(app, controller);
+    let listening = controller.shortcut_listening();
+    let pending = controller.shortcut_pending();
+    let notice = controller
+        .shortcut_notice()
+        .map(|(row, notice)| (row, shortcut_message(app, notice)));
+    let chord = |caps: Vec<String>| crate::ShortcutChord {
+        caps: caps_model(app, &caps),
+    };
+    let areas: Vec<crate::ShortcutArea> = controller
+        .shortcut_areas()
         .into_iter()
-        .map(|g| {
-            let rows: Vec<crate::InputRow> = g
+        .map(|area| {
+            let rows: Vec<crate::ShortcutRow> = area
                 .rows
                 .into_iter()
-                .map(|r| crate::InputRow {
-                    input: r.input.into(),
-                    stacking: r.stacking.into(),
-                    editor: r.editor.into(),
+                .map(|r| {
+                    let chords: Vec<crate::ShortcutChord> =
+                        r.chords.into_iter().map(chord).collect();
+                    let binding = r.binding.filter(|_| r.editable);
+                    let pending_caps = pending
+                        .as_ref()
+                        .filter(|(row, _)| Some(*row) == binding)
+                        .map(|(_, caps)| caps.clone());
+                    let (state, message) = match binding {
+                        None => ("read-only", ""),
+                        Some(i) if listening == Some(i) => ("listening", ""),
+                        Some(_) if pending_caps.is_some() => ("pending", ""),
+                        Some(i) => match &notice {
+                            Some((row, message)) if *row == i => ("refused", message.as_str()),
+                            _ => ("idle", ""),
+                        },
+                    };
+                    let (chords, previous) = match pending_caps {
+                        Some(caps) => (vec![chord(caps)], chords),
+                        None => (chords, Vec::new()),
+                    };
+                    crate::ShortcutRow {
+                        label: word(app, r.label),
+                        chords: Rc::new(slint::VecModel::from(chords)).into(),
+                        previous: Rc::new(slint::VecModel::from(previous)).into(),
+                        binding: binding.map_or(-1, |i| i as i32),
+                        state: state.into(),
+                        message: message.into(),
+                    }
                 })
                 .collect();
-            crate::InputGroup {
-                heading: g.heading.into(),
+            crate::ShortcutArea {
+                heading: word(app, area.heading),
                 rows: Rc::new(slint::VecModel::from(rows)).into(),
             }
         })
         .collect();
     app.global::<Shell>()
-        .set_input_groups(Rc::new(slint::VecModel::from(groups)).into());
+        .set_shortcut_areas(Rc::new(slint::VecModel::from(areas)).into());
+    app.global::<Shell>()
+        .set_shortcut_listening(listening.is_some() || pending.is_some());
     let (source, problems) = controller.input_source();
-    app.global::<Shell>().set_input_source(source.into());
-    let problems: Vec<slint::SharedString> = problems.into_iter().map(Into::into).collect();
+    app.global::<Shell>()
+        .set_input_source(crate::texts::render(app, &source).into());
+    let problems: Vec<slint::SharedString> = problems
+        .iter()
+        .map(|problem| crate::texts::render(app, problem).into())
+        .collect();
     app.global::<Shell>()
         .set_input_problems(Rc::new(slint::VecModel::from(problems)).into());
 }
@@ -688,6 +789,7 @@ pub fn publish_completed(
         (controller.frame_draw(), controller.plane_draw())
     };
     if let Some(lines) = changed_lines(
+        app,
         app.global::<Shell>().get_frame_message_lines(),
         canvas.borrow().frame_refusal(),
     ) {
@@ -854,7 +956,10 @@ fn show_comparison_pane(
             };
         (
             detached,
-            pane_label_text(&controller.frame_pane_label(), label_mark),
+            pane_label_text(
+                &texts::render_line(app, &controller.frame_pane_line()),
+                label_mark,
+            ),
             label_mark,
             controller.active_project().is_some() || live_ready,
             controller.live_stack_selected() && !live_ready,
@@ -937,9 +1042,9 @@ fn show_comparison_pane(
                 window.set_pane_label_icon(matches!(label_mark, Some(LabelMark::Icon(_))));
                 window.set_pane_label_swatch(matches!(label_mark, Some(LabelMark::Swatch(_))));
                 window.set_pane_label_icon_color(label_mark_color(label_mark));
-                window.set_bar_title("FocusForge — Frame".into());
+                window.set_bar_title(word(app, TextKey::BarTitleFrame));
                 if let Some(lines) =
-                    changed_lines(window.get_message_lines(), canvas.frame_refusal())
+                    changed_lines(app, window.get_message_lines(), canvas.frame_refusal())
                 {
                     window.set_message_lines(lines);
                 }
@@ -976,8 +1081,8 @@ fn show_comparison_pane(
             PaneSource::Composite => {
                 window.set_pane_label_icon(false);
                 window.set_pane_label_swatch(false);
-                window.set_bar_title("FocusForge — Composite".into());
-                if let Some(lines) = changed_lines(window.get_message_lines(), &messages) {
+                window.set_bar_title(word(app, TextKey::BarTitleComposite));
+                if let Some(lines) = changed_lines(app, window.get_message_lines(), &messages) {
                     window.set_message_lines(lines);
                 }
                 match plane_draw
@@ -1041,21 +1146,21 @@ fn set_frame_label_mark(app: &AppWindow, mark: Option<LabelMark>) {
         .set_frame_label_icon_color(label_mark_color(mark));
 }
 
-/// A fresh model for `lines`, or `None` when `current` already holds them:
-/// a pane's message lines are replaced only on a change, since a fresh model
-/// re-mounts every line.
+/// A fresh model of `lines` worded, or `None` when `current` already shows
+/// them: a pane's message lines are replaced only on a change, since a fresh
+/// model re-mounts every line.
 fn changed_lines(
+    app: &AppWindow,
     current: slint::ModelRc<slint::SharedString>,
-    lines: &[String],
+    lines: &[Text],
 ) -> Option<slint::ModelRc<slint::SharedString>> {
-    if current
+    let lines: Vec<slint::SharedString> = lines
         .iter()
-        .map(|line| line.to_string())
-        .eq(lines.iter().cloned())
-    {
+        .map(|line| crate::texts::render(app, line).into())
+        .collect();
+    if current.iter().eq(lines.iter().cloned()) {
         return None;
     }
-    let lines: Vec<slint::SharedString> = lines.iter().map(|line| line.as_str().into()).collect();
     Some(slint::ModelRc::new(slint::VecModel::from(lines)))
 }
 
@@ -1130,6 +1235,7 @@ pub fn repaint(
         (feed, loaded, live, live_planes, lines)
     };
     if let Some(lines) = changed_lines(
+        app,
         app.global::<Shell>().get_composite_message_lines(),
         &message_lines,
     ) {
@@ -1199,7 +1305,7 @@ pub fn repaint(
                 .unwrap_or_default(),
             controller.shared_frames(),
             controller.raw_precision(),
-            controller.frame_pane_label(),
+            texts::render_line(app, &controller.frame_pane_line()),
             controller.frame_pane_label_mark(),
             controller.frame_draw(),
             controller.plane_draw(),
@@ -1226,6 +1332,7 @@ pub fn repaint(
         .set_frame_label(pane_label_text(&frame_label, frame_label_mark).into());
     set_frame_label_mark(app, frame_label_mark);
     if let Some(lines) = changed_lines(
+        app,
         app.global::<Shell>().get_frame_message_lines(),
         canvas.borrow().frame_refusal(),
     ) {
@@ -1420,7 +1527,7 @@ fn model_publication_scope(event: &ShellEvent) -> Option<crate::diagnostics::Mea
         ShellEvent::ProjectsChanged
         | ShellEvent::TabScrollChanged
         | ShellEvent::QuestionRaised(_)
-        | ShellEvent::EntryRefused(_)
+        | ShellEvent::EntryRefused
         | ShellEvent::MismatchRaised
         | ShellEvent::LocateReady
         | ShellEvent::OverlayChanged
@@ -1575,6 +1682,27 @@ macro_rules! forward {
         let $ctx = $ctx.clone();
         $target.$register($handler);
     }};
+}
+
+/// Runs `act` (which opens the settings modal on a section and returns its
+/// open state), then pushes the settings views the way the other openers do.
+fn open_settings_from_notification(ctx: &Context, act: impl FnOnce(&mut AppController) -> bool) {
+    record_settings_input();
+    let (open, section) = {
+        let mut controller = ctx.lock();
+        let open = act(&mut controller);
+        (open, controller.settings_section())
+    };
+    if let Some(app) = ctx.app.upgrade() {
+        app.global::<Shell>().set_settings_open(open);
+        app.global::<Shell>()
+            .set_settings_section(section.slug().into());
+        push_performance_view(&app, &ctx.controller);
+        push_storage_view(&app, &ctx.controller);
+        refresh_toast(&app, &ctx.controller);
+        direct_publication_scope(InputSurface::Settings);
+        repaint(&app, &ctx.controller, &ctx.canvas);
+    }
 }
 
 impl Context {
@@ -2025,14 +2153,14 @@ pub fn push_diagnostics_view(app: &AppWindow, controller: &Arc<Mutex<AppControll
         .iter()
         .map(|entry| FFManifestRow {
             name: entry.name.clone().into(),
-            value: entry.value.clone().into(),
+            value: texts::render(app, &entry.value).into(),
             not_redacted: entry.not_redacted,
         })
         .collect();
     app.global::<Shell>()
         .set_diagnostics_rows(Rc::new(slint::VecModel::from(rows)).into());
     app.global::<Shell>()
-        .set_diagnostics_note(view.note.as_deref().unwrap_or_default().into());
+        .set_diagnostics_note(optional_words(app, view.note.as_ref()));
     app.global::<Shell>()
         .set_diagnostics_include_minidumps(view.include_minidumps);
     app.global::<Shell>().set_diagnostics_loading(view.loading);
@@ -2062,9 +2190,9 @@ fn set_diagnostics_destination_fields(app: &AppWindow, view: &DiagnosticsView) {
     };
     app.global::<Shell>().set_diagnostics_status(status.into());
     app.global::<Shell>()
-        .set_diagnostics_message(view.message.as_str().into());
+        .set_diagnostics_message(texts::render(app, &view.message).into());
     app.global::<Shell>()
-        .set_diagnostics_primary_label(view.primary_label.as_str().into());
+        .set_diagnostics_primary_label(texts::render(app, &view.primary_label).into());
     app.global::<Shell>().set_diagnostics_busy(view.busy);
 }
 
@@ -2075,20 +2203,20 @@ pub fn push_performance_view(app: &AppWindow, controller: &Arc<Mutex<AppControll
     let view = controller.lock().unwrap().performance_view();
     let cap = |field: &crate::performance_settings::CapField| PerformanceCap {
         text: field.text.as_str().into(),
-        placeholder: field.placeholder.into(),
+        placeholder: crate::texts::render(app, &field.placeholder).into(),
         unit: field.unit.label().into(),
         invalid: field.invalid,
         enabled: field.enabled,
-        limit: field.limit.as_str().into(),
+        limit: crate::texts::render(app, &field.limit).into(),
         unit_open: field.unit_open,
     };
     app.global::<Shell>().set_performance(PerformanceState {
         gpu: view.gpu,
         gpu_enabled: view.gpu_enabled,
-        backend: view.backend.into(),
+        backend: crate::texts::render(app, &view.backend).into(),
         host_cap: cap(&view.host_cap),
         vram_cap: cap(&view.vram_cap),
-        note: view.note.into(),
+        note: crate::texts::render(app, &view.note).into(),
     });
 }
 
@@ -2106,25 +2234,68 @@ fn performance_change(
     }
 }
 
+/// Pushes whether each Appearance list is open.
+fn push_appearance_lists(app: &AppWindow, controller: &AppController) {
+    let shell = app.global::<Shell>();
+    shell.set_appearance_menu_open(controller.appearance_menu_open());
+    shell.set_appearance_language_menu_open(controller.appearance_language_menu_open());
+}
+
 /// Rebuilds the Storage tab's whole view from the controller and pushes it
 /// into the window. The view is built under the controller lock and pushed
 /// after the guard drops.
 pub fn push_storage_view(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     let view = controller.lock().unwrap().storage_view();
-    let path = |row: StoragePath| StoragePathState {
-        path: row.path.into(),
-        missing: row.missing,
-        available: row.available,
+    let field = |row: &FolderRowView| FolderFieldState {
+        text: row.folder.clone().into(),
+        status: texts::render(app, &row.status).into(),
+        status_tone: row.tone.as_str().into(),
+        pending: row.pending,
+        reset: row.reset,
     };
     app.global::<Shell>().set_storage(StorageState {
-        settings_file: path(view.settings_file),
-        logs: path(view.logs),
-        crashes: path(view.crashes),
-        scratch: path(view.scratch),
+        settings: field(view.row(StorageFolder::Settings)),
+        logs: field(view.row(StorageFolder::Logs)),
+        crashes: field(view.row(StorageFolder::Crashes)),
+        working: field(view.row(StorageFolder::Working)),
         clear_enabled: view.clear_enabled,
-        status: view.status.into(),
+        status: texts::render(app, &view.status).into(),
         status_tone: view.status_tone.as_str().into(),
     });
+    let shell = app.global::<Shell>();
+    shell.set_folder_change_row(
+        view.dialog
+            .as_ref()
+            .map_or("", |dialog| match dialog.kind {
+                FolderDialogKind::Working => StorageFolder::Working.id(),
+                FolderDialogKind::Logs => StorageFolder::Logs.id(),
+                FolderDialogKind::Crashes => StorageFolder::Crashes.id(),
+                FolderDialogKind::SettingsMove | FolderDialogKind::SettingsExisting => {
+                    StorageFolder::Settings.id()
+                }
+            })
+            .into(),
+    );
+    if let Some(dialog) = view.dialog {
+        let body: Vec<String> = dialog
+            .body
+            .iter()
+            .map(|part| texts::render(app, part))
+            .collect();
+        shell.set_folder_change_existing(dialog.kind == FolderDialogKind::SettingsExisting);
+        shell.set_folder_change_context(dialog.context.into());
+        shell.set_folder_change_body(body.join("\n\n").into());
+        shell.set_folder_change_info(texts::render(app, &dialog.info).into());
+    }
+}
+
+/// Pushes the Storage tab's view after a folder input.
+fn push_storage_after_input(ctx: &Context) {
+    record_surface_input(InputSurface::Other);
+    if let Some(app) = ctx.app.upgrade() {
+        push_storage_view(&app, &ctx.controller);
+        direct_publication_scope(InputSurface::Other);
+    }
 }
 
 /// Rebuilds the About tab's update controls from the controller and pushes
@@ -2136,12 +2307,12 @@ pub fn push_update_controls_view(app: &AppWindow, controller: &Arc<Mutex<AppCont
             check_on_start: view.check_on_start,
             check_enabled: view.check_enabled,
             checking: view.checking,
-            status: view.status.into(),
+            status: texts::render(app, &view.status).into(),
             status_tone: view.status_tone.as_str().into(),
-            result_text: view.result_text.into(),
+            result_text: texts::render(app, &view.result_text).into(),
             skip_enabled: view.skip_enabled,
-            failure: view.failure.into(),
-            save_error: view.save_error.into(),
+            failure: texts::render(app, &view.failure).into(),
+            save_error: texts::render(app, &view.save_error).into(),
         });
 }
 
@@ -2191,6 +2362,15 @@ pub fn push_projects(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     // question is still pending.
     app.global::<Shell>()
         .set_question_open(controller.pending_question().is_some());
+    let merge = controller.merge_confirmation();
+    app.global::<Shell>().set_merge_open(merge.is_some());
+    if let Some(copy) = merge {
+        let word = |text: &Text| crate::texts::render(app, text);
+        app.global::<Shell>()
+            .set_merge_title(word(&copy.title).into());
+        app.global::<Shell>()
+            .set_merge_body(word(&copy.worded_body(word)).into());
+    }
     match controller
         .pending_close()
         .or_else(|| controller.pending_quit_copy())
@@ -2198,16 +2378,23 @@ pub fn push_projects(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
         .or_else(|| controller.pending_fuse_copy())
     {
         Some(copy) => {
+            let context = copy.worded_context(|name| crate::texts::render(app, name));
+            let words = |text| crate::texts::render(app, text).into();
             app.global::<Shell>()
-                .set_close_guard_title(copy.title.into());
+                .set_close_guard_title(words(&copy.title));
             app.global::<Shell>()
-                .set_close_guard_context(copy.context.into());
-            app.global::<Shell>().set_close_guard_body(copy.body.into());
-            app.global::<Shell>().set_close_guard_info(copy.info.into());
+                .set_close_guard_context(words(&context));
             app.global::<Shell>()
-                .set_close_guard_secondary_label(copy.secondary_label.into());
+                .set_close_guard_body(crate::texts::render_phrases(app, &copy.body).into());
             app.global::<Shell>()
-                .set_close_guard_confirm_label(copy.confirm_label.into());
+                .set_close_guard_secondary_label(words(&copy.secondary_label));
+            app.global::<Shell>()
+                .set_close_guard_confirm_label(words(&copy.confirm_label));
+            let tooltip = |key| crate::texts::button_tooltip(app, Some(key));
+            app.global::<Shell>()
+                .set_close_guard_secondary_tooltip(tooltip(copy.secondary_label.key));
+            app.global::<Shell>()
+                .set_close_guard_confirm_tooltip(tooltip(copy.confirm_label.key));
             app.global::<Shell>().set_close_guard_open(true);
         }
         None => app.global::<Shell>().set_close_guard_open(false),
@@ -2222,9 +2409,9 @@ pub fn push_projects(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     match controller.pending_checkpoint_delete_copy() {
         Some((context, body)) => {
             app.global::<Shell>()
-                .set_checkpoint_delete_context(context.into());
+                .set_checkpoint_delete_context(crate::texts::render_line(app, &context).into());
             app.global::<Shell>()
-                .set_checkpoint_delete_body(body.into());
+                .set_checkpoint_delete_body(optional_words(app, body.as_ref()));
             app.global::<Shell>().set_checkpoint_delete_open(true);
         }
         None => app.global::<Shell>().set_checkpoint_delete_open(false),
@@ -2238,8 +2425,6 @@ pub fn push_projects(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
     app.global::<Shell>()
         .set_composite_ready(controller.composite_ready());
     push_overlay_controls(app, &controller);
-    app.global::<Shell>()
-        .set_checkpoint_line(controller.checkpoint_panel_line().into());
     app.global::<Shell>()
         .set_plus_selected(controller.plus_selected());
     // The active tab may have changed with no `JobChanged`/poll event of its
@@ -2268,7 +2453,9 @@ fn push_tab_rows(app: &AppWindow, controller: &AppController) {
     let tabs: Vec<ProjectTabView> = rows
         .into_iter()
         .map(|t| ProjectTabView {
-            title: t.title.into(),
+            title: t
+                .title_key
+                .map_or_else(|| t.title.into(), |key| word(app, key)),
             unsaved: t.unsaved,
             selected: t.selected,
             run_mark_icon: t.run_mark_icon.into(),
@@ -2316,8 +2503,7 @@ thread_local! {
         const { RefCell::new(std::rc::Weak::new()) };
 }
 
-/// [`push_toast`] through the slot registered by the last call to it.
-/// Pushes the center's count line and its rows, newest first.
+/// Pushes the center's record count and its rows, newest first.
 fn push_notification_rows(app: &AppWindow, controller: &AppController) {
     let records = controller.notifications();
     let (selected, expanded) = controller.notification_selection();
@@ -2335,32 +2521,45 @@ fn push_notification_rows(app: &AppWindow, controller: &AppController) {
                     None => ("unacknowledged", String::new()),
                 },
             };
-            let message = n.message.as_str();
+            let mut message = crate::texts::render(app, &n.message);
+            if let Some(detail) = &n.detail {
+                message = format!("{message}\n{detail}");
+            }
             NotificationRowView {
                 id: i32::try_from(n.id).unwrap_or(i32::MAX),
                 kind: kind_word(n.kind).into(),
-                title: n.title.as_str().into(),
-                context: crate::notifications::context_line(n).into(),
+                title: crate::texts::render(app, &n.title).into(),
+                context: crate::texts::render_line(app, &crate::notifications::context_parts(n))
+                    .into(),
+                time: n.at.as_str().into(),
+                new: n.new,
                 message: message.into(),
                 selected: is_selected,
                 expanded: is_selected && expanded,
                 crash_state: crash_state.into(),
                 crash_error: crash_error.into(),
+                action: n.action.map_or("", |a| a.id()).into(),
             }
         })
         .collect();
-    let count_text = format!(
-        "{} notification{}",
-        records.len(),
-        if records.len() == 1 { "" } else { "s" }
-    );
     app.global::<Shell>()
-        .set_notification_count_text(count_text.into());
-    sync_rows(
-        app.global::<Shell>().get_notification_rows(),
-        rows,
-        |model| app.global::<Shell>().set_notification_rows(model),
-    );
+        .set_notification_count(i32::try_from(records.len()).unwrap_or(i32::MAX));
+    // Newer records go in at the top, so each row keeps its record and no
+    // row animates from another record's height.
+    let shown = app.global::<Shell>().get_notification_rows();
+    if let Some(model) = shown
+        .as_any()
+        .downcast_ref::<slint::VecModel<NotificationRowView>>()
+        && let Some(top) = model.row_data(0).map(|row| row.id)
+    {
+        let newer = rows.iter().take_while(|row| row.id > top).count();
+        for row in rows[..newer].iter().rev() {
+            model.insert(0, row.clone());
+        }
+    }
+    sync_rows(shown, rows, |model| {
+        app.global::<Shell>().set_notification_rows(model)
+    });
 }
 
 fn kind_word(kind: Kind) -> &'static str {
@@ -2390,31 +2589,39 @@ fn refresh_toast(app: &AppWindow, controller: &Arc<Mutex<AppController>>) {
         let now = Instant::now();
         controller.expire_toast(now);
         let banners = controller.take_native_notifications();
-        let shown = controller
-            .visible_toast()
-            .map(|n| (n.id, kind_word(n.kind), n.title.clone(), n.url.is_some()));
+        let shown = controller.visible_toast().map(|n| {
+            // The toast's button, as `FFToast.action` names it.
+            let action = match (n.action, &n.url, &n.crash) {
+                (Some(action), ..) => action.id(),
+                (None, Some(_), _) => "download",
+                (None, None, Some(_)) => "diagnostics",
+                (None, None, None) => "",
+            };
+            let context = crate::notifications::context_line(n);
+            (n.id, kind_word(n.kind), n.title.clone(), context, action)
+        });
         let wait = controller
             .toast_deadline()
             .map(|deadline| deadline.saturating_duration_since(now));
         (shown, wait, banners)
     };
     if !banners.is_empty() {
+        let banners = banners
+            .iter()
+            .map(|banner| crate::texts::render_banner(app, banner))
+            .collect();
         crate::native_notify::spawn(banners);
     }
     match shown {
-        Some((id, kind, title, has_page)) => {
+        Some((id, kind, title, context, action)) => {
             app.global::<Shell>()
                 .set_toast_id(i32::try_from(id).unwrap_or(i32::MAX));
             app.global::<Shell>().set_toast_kind(kind.into());
-            app.global::<Shell>().set_toast_title(title.into());
-            app.global::<Shell>().set_toast_link_label(
-                if has_page {
-                    "Open download page"
-                } else {
-                    "Open notification"
-                }
-                .into(),
-            );
+            app.global::<Shell>()
+                .set_toast_title(crate::texts::render(app, &title).into());
+            app.global::<Shell>()
+                .set_toast_context(crate::texts::render_line(app, &context).into());
+            app.global::<Shell>().set_toast_action(action.into());
             app.global::<Shell>().set_toast_open(true);
         }
         None => app.global::<Shell>().set_toast_open(false),
@@ -2463,17 +2670,24 @@ pub fn push_job(app: &AppWindow, view: &JobView) {
     app.global::<Shell>()
         .set_toolbar_run_state(view.toolbar_run_state.as_str().into());
     app.global::<Shell>()
-        .set_stage_word(view.stage_word.as_str().into());
+        .set_stage_word(texts::render(app, &view.stage_word).into());
     app.global::<Shell>()
-        .set_step_text(view.step_text.as_str().into());
+        .set_step_text(texts::render(app, &view.step_text).into());
     app.global::<Shell>().set_bar_fraction(view.fraction);
     app.global::<Shell>()
         .set_bar_tone(view.bar_tone.as_str().into());
     app.global::<Shell>().set_fuse_enabled(view.fuse_enabled);
     app.global::<Shell>()
-        .set_capture_error(view.capture_error.as_str().into());
+        .set_capture_error(optional_words(app, view.capture_error.as_ref()));
     app.global::<Shell>()
-        .set_capture_resume_reason(view.resume_reason.as_str().into());
+        .set_capture_resume_reason(optional_words(app, view.resume_reason.as_ref()));
+}
+
+/// `text` worded; empty without one.
+fn optional_words(app: &AppWindow, text: Option<&Text>) -> slint::SharedString {
+    text.map(|text| texts::render(app, text))
+        .unwrap_or_default()
+        .into()
 }
 
 /// The sharpness ramp from the theme's five colour tokens, darkest stop
@@ -2507,7 +2721,7 @@ fn push_stage_view_after_draw(
 #[derive(Default)]
 struct StageProps {
     label: String,
-    card: (&'static str, &'static str),
+    card: (String, &'static str),
     visible: bool,
     mosaic_fading: bool,
     source: slint::Image,
@@ -2532,7 +2746,7 @@ struct TileRect {
 macro_rules! apply_stage {
     ($target:expr, $props:expr, $($tile:ident)::+) => {{
         let (t, p) = (&$target, &$props);
-        t.set_stage_card_title(p.card.0.into());
+        t.set_stage_card_title(p.card.0.as_str().into());
         t.set_stage_card_body(p.card.1.into());
         t.set_stage_visible(p.visible);
         t.set_stage_mosaic_fading(p.mosaic_fading);
@@ -2565,15 +2779,15 @@ macro_rules! apply_stage {
 /// The live run's stage view, placed over the pane the way the composite
 /// itself is, so the stage image follows the shared zoom and pan; everything
 /// is empty while no run shows one.
-fn stage_props(controller: &AppController) -> StageProps {
+fn stage_props(app: &AppWindow, controller: &AppController) -> StageProps {
     let mut props = StageProps {
-        label: "Composite".to_string(),
+        label: texts::render(app, &Text::new(TextKey::PaneComposite)),
         ..StageProps::default()
     };
     match controller.stage_view(Instant::now()) {
         Some(job::StageView::Picture(stage)) => {
             if let Some(draw) = controller.plane_draw() {
-                props.label = truncate_pane_label(&stage.label);
+                props.label = truncate_pane_label(&texts::render(app, &stage.label));
                 let extent = stage.extent;
                 let (x, y, w, h) = draw.place((extent.x, extent.y, extent.width, extent.height));
                 // Whole-pixel edges keep the one-pixel grid lines crisp, and
@@ -2604,7 +2818,9 @@ fn stage_props(controller: &AppController) -> StageProps {
                 props.visible = true;
             }
         }
-        Some(job::StageView::Placeholder { title, body }) => props.card = (title, body),
+        Some(job::StageView::Placeholder { title, body }) => {
+            props.card = (texts::render(app, &Text::new(title)), body);
+        }
         None => {}
     }
     props
@@ -2614,7 +2830,7 @@ fn stage_props(controller: &AppController) -> StageProps {
 /// docked window and, while the Composite pane is detached, to its window.
 pub fn push_stage_view(app: &AppWindow, controller: &AppController) {
     let _push = measurement_scope("gui_stage_view_push");
-    let props = stage_props(controller);
+    let props = stage_props(app, controller);
     app.global::<Shell>()
         .set_composite_label(props.label.as_str().into());
     apply_stage!(app.global::<Shell>(), props, focusforge_ui::StageTile);
@@ -2999,7 +3215,7 @@ fn sync_image_rows(
                 || previous.chip != row.chip
                 || previous.name != row.name
                 || previous.time_text != row.time_text
-                || previous.capture_stamp != row.capture_stamp
+                || previous.position_text != row.position_text
                 || previous.excluded != row.excluded
                 || previous.unresolved != row.unresolved
                 || previous.selected != row.selected
@@ -3039,6 +3255,39 @@ fn retained_strings(
     }
 }
 
+/// `row` with its own words, label, choices and shown choice in the selected
+/// language, the parameter texts looked up by schema and id. A picker's
+/// choices are algorithm names.
+fn word_row(app: &AppWindow, row: &SettingsRow) -> SettingsRow {
+    let mut row = row.clone();
+    if let Some(words) = &row.words {
+        let words = texts::render(app, words);
+        if row.kind == RowKind::Error {
+            row.value_text = words;
+        } else {
+            row.label = words;
+        }
+    }
+    if row.kind == RowKind::Picker {
+        for (name, id) in row.choices.iter_mut().zip(&row.choice_ids) {
+            *name = texts::method_name(app, id, name).into();
+        }
+        row.value_text = texts::method_name(app, &row.selected, &row.value_text).into();
+    } else if !row.schema.is_empty() {
+        row.label = texts::param_label(app, &row.schema, &row.id, &row.label).into();
+        row.help = texts::param_help(app, &row.schema, &row.id, &row.help).into();
+        // A value text that names a choice reads like it.
+        let shown = row.choices.iter().position(|c| *c == row.value_text);
+        for (name, variant) in row.choices.iter_mut().zip(&row.choice_ids) {
+            *name = texts::choice_label(app, &row.schema, &row.id, variant, name).into();
+        }
+        if let Some(at) = shown {
+            row.value_text = row.choices[at].clone();
+        }
+    }
+    row
+}
+
 /// Pushes the settings panel's rows through `sync_rows`, reusing each live
 /// row's choice models while their strings are unchanged. The one place
 /// `ShellEvent::SettingsChanged` is performed; also called from
@@ -3055,16 +3304,23 @@ pub fn push_settings_panel(app: &AppWindow, controller: &AppController) {
         .enumerate()
         .map(|(i, row)| {
             let live = existing.row_data(i);
+            let row = word_row(app, row);
             GeneratedSettingsRow {
                 kind: row_kind_str(row.kind).into(),
                 section: row.section.clone().into(),
                 id: row.id.clone().into(),
                 label: row.label.clone().into(),
+                help: row.help.clone().into(),
                 value_text: row.value_text.clone().into(),
                 fraction: row.fraction,
                 choices: retained_strings(live.as_ref().map(|r| r.choices.clone()), &row.choices),
                 choice_ids: retained_strings(live.map(|r| r.choice_ids), &row.choice_ids),
                 selected: row.selected.clone().into(),
+                selected_index: row
+                    .choice_ids
+                    .iter()
+                    .position(|id| *id == row.selected)
+                    .unwrap_or_default() as i32,
                 menu_open: row.menu_open,
                 heading_state: heading_state_str(row.heading_state).into(),
                 top: row.top,
@@ -3097,7 +3353,7 @@ pub fn push_settings_scroll(app: &AppWindow, panel: &PanelModel) {
             .map(|r| r.section.as_str())
             .unwrap_or_default()
             .into(),
-        label: sticky.map(|r| r.label.as_str()).unwrap_or_default().into(),
+        label: optional_words(app, sticky.and_then(|r| r.words.as_ref())),
         provenance: sticky
             .map(|r| heading_state_str(r.heading_state))
             .unwrap_or("default")
@@ -3107,16 +3363,25 @@ pub fn push_settings_scroll(app: &AppWindow, panel: &PanelModel) {
 }
 
 /// Characters of a name the dock's name column holds: about 142 px in the
-/// list and large views, 88 px in the image list, at roughly 6 px a character.
+/// list and large views, 162 px in the image list, at roughly 6.5 px a
+/// character.
 fn image_row_name_max_chars(presentation: SourcePresentation) -> usize {
     match presentation {
         SourcePresentation::List | SourcePresentation::Large => 21,
-        SourcePresentation::ImageList => 13,
+        SourcePresentation::ImageList => 24,
     }
 }
 
 /// Characters of a name the Analytics row's 112 px name column holds.
 const ANALYTICS_NAME_MAX_CHARS: usize = 16;
+
+/// Shows the chosen window language and whether it still needs a restart.
+pub fn push_language_row(app: &AppWindow, controller: &AppController) {
+    let shell = app.global::<Shell>();
+    // The menu lists the languages in their declaration order.
+    shell.set_appearance_language_index(controller.language() as i32);
+    shell.set_appearance_language_restart(controller.language_restart_pending());
+}
 
 /// Pushes the `Images` panel's whole state -- [`push_settings_panel`]'s
 /// twin.
@@ -3129,6 +3394,7 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
     let visible_rows = controller.visible_image_rows(&panel);
     let published = controller.published_image_rows(&panel);
     let name_max = image_row_name_max_chars(controller.source_presentation());
+    let word = |text: Text| texts::render(app, &text);
     let mut native_previews = std::collections::HashSet::new();
     let mut native_preview_bytes = 0_u64;
     let rows: Vec<GeneratedImageRow> = published
@@ -3158,12 +3424,21 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
                     | crate::images::RowKind::FramesHeading => "heading",
                 }
                 .into(),
-                method: row.method.clone().into(),
-                strokes: row.strokes.clone().into(),
+                method: texts::method_name(
+                    app,
+                    &row.method,
+                    &crate::checkpoints::algorithm_label(&row.method),
+                ),
+                strokes: if row.strokes > 0 {
+                    let count = word(Text::new(TextKey::ImagesStrokes).count(row.strokes));
+                    format!("\u{b7} {count}").into()
+                } else {
+                    slint::SharedString::new()
+                },
                 badges: slint::ModelRc::new(slint::VecModel::from(
                     row.badges
                         .iter()
-                        .map(|badge| badge.as_str().into())
+                        .map(|&badge| word(Text::new(badge)).into())
                         .collect::<Vec<slint::SharedString>>(),
                 )),
                 collapsed: row.collapsed,
@@ -3172,10 +3447,22 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
                 height: row.height,
                 index: index as i32,
                 chip: slint::Color::from_rgb_u8(row.chip[0], row.chip[1], row.chip[2]),
-                name: if frame {
-                    truncate_tail(&row.name, name_max)
-                } else {
-                    row.name.clone()
+                name: match row.kind {
+                    crate::images::RowKind::Frame => truncate_tail(&row.name, name_max),
+                    crate::images::RowKind::Checkpoint => row.name.clone(),
+                    crate::images::RowKind::ResultsHeading => {
+                        word(Text::new(TextKey::ImagesResultsHeading))
+                    }
+                    crate::images::RowKind::FramesHeading => word(Text::new(TextKey::Frames)),
+                    crate::images::RowKind::Hidden => {
+                        let reasons: Vec<_> = row.reasons.iter().cloned().map(word).collect();
+                        let hidden = row.reasons.iter().map(|r| r.count as usize).sum();
+                        word(
+                            Text::new(TextKey::ImagesHidden)
+                                .value(reasons.join(", "))
+                                .count(hidden),
+                        )
+                    }
                 }
                 .into(),
                 full_name: if frame {
@@ -3185,7 +3472,14 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
                 }
                 .into(),
                 time_text: row.trailing_text.clone().into(),
-                capture_stamp: row.capture_stamp.clone().into(),
+                position_text: row
+                    .frame
+                    .map(|index| {
+                        let position = (index + 1).to_string();
+                        word(Text::new(TextKey::ImagesFramePosition).value(position))
+                    })
+                    .unwrap_or_default()
+                    .into(),
                 excluded: row.excluded,
                 unresolved: row.unresolved,
                 selected: row.selected,
@@ -3214,7 +3508,14 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
     app.global::<Shell>()
         .set_images_list_viewport_y(-controller.images_scroll_y_in(panel.content_height()));
     app.global::<Shell>()
-        .set_images_header_text(panel.header_text.into());
+        .set_images_header_count(panel.header_count.to_string().into());
+    app.global::<Shell>().set_images_header_note(
+        panel
+            .header_excluded
+            .map(|excluded| word(Text::new(TextKey::ImagesExcluded).count(excluded)))
+            .unwrap_or_default()
+            .into(),
+    );
     let sort = match controller.frame_sort() {
         Some(crate::images::FrameSort::Name) => "name",
         Some(crate::images::FrameSort::CaptureTime) => "capture-time",
@@ -3238,21 +3539,37 @@ pub fn push_images_panel(app: &AppWindow, controller: &AppController) {
 
     match controller.pending_frame_change() {
         Some(copy) => {
-            let secondary = copy.secondary_label();
-            let tertiary = copy.tertiary_label();
+            let words = |text: &Text| slint::SharedString::from(crate::texts::render(app, text));
             app.global::<Shell>().set_frame_warning_open(true);
             app.global::<Shell>()
-                .set_frame_warning_title(copy.title.into());
+                .set_frame_warning_title(words(&copy.title));
             app.global::<Shell>()
-                .set_frame_warning_body(copy.body.into());
+                .set_frame_warning_body(words(&copy.body));
             app.global::<Shell>()
-                .set_frame_warning_info(copy.info.into());
+                .set_frame_warning_secondary_label(optional_words(
+                    app,
+                    copy.secondary_label().as_ref(),
+                ));
             app.global::<Shell>()
-                .set_frame_warning_confirm_label(copy.confirm_label.into());
+                .set_frame_warning_tertiary_label(optional_words(
+                    app,
+                    copy.tertiary_label().as_ref(),
+                ));
             app.global::<Shell>()
-                .set_frame_warning_secondary_label(secondary.into());
+                .set_frame_warning_info(optional_words(app, copy.info.as_ref()));
             app.global::<Shell>()
-                .set_frame_warning_tertiary_label(tertiary.into());
+                .set_frame_warning_confirm_label(words(&copy.confirm_label));
+            let tooltip = |key| crate::texts::button_tooltip(app, key);
+            app.global::<Shell>()
+                .set_frame_warning_confirm_tooltip(tooltip(Some(copy.confirm_label.key)));
+            app.global::<Shell>()
+                .set_frame_warning_secondary_tooltip(tooltip(
+                    copy.secondary_label().map(|label| label.key),
+                ));
+            app.global::<Shell>()
+                .set_frame_warning_tertiary_tooltip(tooltip(
+                    copy.tertiary_label().map(|label| label.key),
+                ));
         }
         None => app.global::<Shell>().set_frame_warning_open(false),
     }
@@ -3312,8 +3629,14 @@ fn prune_source_preview_images() {
 pub fn push_checkpoint_panel(app: &AppWindow, controller: &mut AppController) {
     let _scope = measurement_scope("gui_checkpoint_rows");
     app.global::<Shell>()
+        .set_checkpoints_folded(controller.checkpoints_folded());
+    app.global::<Shell>()
         .set_checkpoint_export_enabled(controller.export_enabled());
+    app.global::<Shell>()
+        .set_can_save_checkpoint(controller.brush_toolbar_view().can_save_checkpoint);
     let panel = controller.checkpoints_panel();
+    app.global::<Shell>()
+        .set_checkpoint_count(i32::try_from(panel.row_count).unwrap_or(i32::MAX));
     let flash = controller.take_checkpoint_flash();
     // The fresh mark is part of a row's key: a row that loses it to a newer
     // row gets a new delegate, so its tint stops as the new row's starts.
@@ -3321,21 +3644,28 @@ pub fn push_checkpoint_panel(app: &AppWindow, controller: &mut AppController) {
         .entries
         .iter()
         .map(|entry| {
-            let id = entry.id.clone().or_else(|| entry.separator_label.clone());
+            let label = entry
+                .separator_label
+                .as_ref()
+                .map(|label| crate::texts::render(app, label));
+            let id = entry.id.clone().or_else(|| label.clone());
             let key = (id, entry.fresh);
             let row = GeneratedCheckpointEntry {
-                kind: if entry.separator_label.is_some() {
+                kind: if label.is_some() {
                     "separator".into()
                 } else {
                     "row".into()
                 },
-                label: entry.separator_label.clone().unwrap_or_default().into(),
-                algorithm: entry.algorithm.clone().into(),
+                label: label.unwrap_or_default().into(),
+                algorithm: crate::texts::render(app, &entry.algorithm).into(),
                 time_text: entry.time_text.clone().into(),
                 top: entry.top,
                 selected: entry.selected,
                 flash: flash.is_some() && entry.fresh == flash,
                 deletable: panel.row_count > 1,
+                chip: entry.colour.map_or_else(Default::default, |[r, g, b]| {
+                    slint::Color::from_rgb_u8(r, g, b)
+                }),
             };
             (key, row)
         })
@@ -3355,7 +3685,12 @@ pub fn push_checkpoint_panel(app: &AppWindow, controller: &mut AppController) {
     app.global::<Shell>()
         .set_checkpoint_sticky(sticky.map_or_else(CheckpointStickyView::default, |entry| {
             CheckpointStickyView {
-                label: entry.separator_label.clone().unwrap_or_default().into(),
+                label: entry
+                    .separator_label
+                    .as_ref()
+                    .map(|label| crate::texts::render(app, label))
+                    .unwrap_or_default()
+                    .into(),
                 y: entry.next_separator_top.map_or(0.0, |next| {
                     (next - scroll_y - crate::checkpoints::SEPARATOR_HEIGHT).min(0.0)
                 }),
@@ -3387,11 +3722,25 @@ pub fn push_editor_toolbar(app: &AppWindow, controller: &AppController) {
         .into_iter()
         .map(|chip| FunctionChipView {
             id: chip.id.to_string().into(),
-            label: chip.label.into(),
+            label: word(app, chip.label),
             icon: chip.icon.map(function_icon).unwrap_or_default(),
             show_dot: chip.dot_diameter.is_some(),
             dot_diameter: chip.dot_diameter.unwrap_or_default(),
-            value_text: chip.value_text.unwrap_or_default().into(),
+            dot_color: chip
+                .dot_color
+                .map_or_else(slint::Color::default, |[r, g, b]| {
+                    slint::Color::from_rgb_u8(r, g, b)
+                }),
+            value_text: match (chip.value_choice, chip.value_text) {
+                (Some((setting, variant)), Some(english)) => texts::choice_label(
+                    app,
+                    &param_texts::function(&chip.id.to_string()),
+                    setting,
+                    &variant,
+                    &english,
+                ),
+                (_, english) => english.unwrap_or_default().into(),
+            },
             active: chip.active,
             muted: chip.muted,
             open: chip.open,
@@ -3421,51 +3770,39 @@ fn push_function_search(app: &AppWindow, controller: &AppController) {
             .set_function_search_available(available);
         push_input_map_view(app, controller);
     }
-    app.global::<Shell>().set_function_search_key_caps(
-        Rc::new(slint::VecModel::from(
-            controller
-                .function_search_key_caps()
-                .into_iter()
-                .map(slint::SharedString::from)
-                .collect::<Vec<_>>(),
-        ))
-        .into(),
-    );
+    app.global::<Shell>()
+        .set_function_search_key_caps(caps_model(app, &controller.function_search_key_caps()));
     app.global::<Shell>()
         .set_function_search_open(controller.function_search_open());
     let groups = controller.function_search_groups();
     let query = controller.function_search_query().trim();
     let empty_text = if groups.is_empty() && !query.is_empty() {
-        format!("No tools match \u{201c}{query}\u{201d}")
+        let no_match = Text::new(TextKey::FunctionSearchNoMatch).value(query);
+        crate::texts::render(app, &no_match)
     } else {
         String::new()
     };
     app.global::<Shell>()
         .set_function_search_empty_text(empty_text.into());
-    app.global::<Shell>()
-        .set_function_search_footer_text(controller.function_search_footer().into());
+    app.global::<Shell>().set_function_search_footer_text(
+        crate::texts::render(app, &controller.function_search_footer()).into(),
+    );
     let groups = groups
         .into_iter()
         .map(|group| SearchGroupView {
-            label: group.label.to_uppercase().into(),
+            label: word(app, group.label),
             rows: Rc::new(slint::VecModel::from(
                 group
                     .rows
                     .into_iter()
                     .map(|row| SearchRowView {
                         id: row.id.to_string().into(),
-                        label: row.label.into(),
+                        label: word(app, row.label),
                         icon: row.icon.map(function_icon).unwrap_or_default(),
                         show_dot: row.dot_diameter.is_some(),
                         dot_diameter: row.dot_diameter.unwrap_or_default(),
-                        key_caps: Rc::new(slint::VecModel::from(
-                            row.key_caps
-                                .into_iter()
-                                .map(slint::SharedString::from)
-                                .collect::<Vec<_>>(),
-                        ))
-                        .into(),
-                        reason: row.reason.unwrap_or_default().into(),
+                        key_caps: caps_model(app, &row.key_caps),
+                        reason: row.reason.map(|key| word(app, key)).unwrap_or_default(),
                         muted: row.muted,
                         pinned: row.pinned,
                         pin_enabled: row.pin_enabled,
@@ -3493,33 +3830,45 @@ fn push_function_flyout(app: &AppWindow, controller: &AppController) {
     let Some(flyout) = flyout else {
         return;
     };
-    app.global::<Shell>().set_flyout_title(flyout.title.into());
-    let caps: Vec<slint::SharedString> = flyout.key_caps.into_iter().map(Into::into).collect();
     app.global::<Shell>()
-        .set_flyout_key_caps(Rc::new(slint::VecModel::from(caps)).into());
+        .set_flyout_title(word(app, flyout.title));
     app.global::<Shell>()
-        .set_flyout_how_to(flyout.how_to.unwrap_or_default().into());
+        .set_flyout_key_caps(caps_model(app, &flyout.key_caps));
     app.global::<Shell>()
-        .set_flyout_notice_reason(flyout.notice.unwrap_or_default().into());
+        .set_flyout_how_to(flyout.how_to.map(|key| word(app, key)).unwrap_or_default());
+    app.global::<Shell>()
+        .set_flyout_notice_reason(flyout.notice.map(|key| word(app, key)).unwrap_or_default());
     app.global::<Shell>().set_flyout_locked(flyout.locked);
+    let schema = flyout.schema;
     let rows = flyout
         .rows
         .into_iter()
-        .map(|row| GeneratedFlyoutRow {
-            kind: row.kind.into(),
-            id: row.id.into(),
-            label: row.label.into(),
-            value_text: row.value_text.into(),
-            fraction: row.fraction,
-            choices: Rc::new(slint::VecModel::from(
-                row.choices
-                    .into_iter()
-                    .map(slint::SharedString::from)
-                    .collect::<Vec<_>>(),
-            ))
-            .into(),
-            selected: row.selected.into(),
-            on: row.on,
+        .map(|row| {
+            let choices: Vec<slint::SharedString> = row
+                .choices
+                .iter()
+                .zip(&row.choice_ids)
+                .map(|(name, variant)| texts::choice_label(app, &schema, &row.id, variant, name))
+                .collect();
+            let chosen = row.choice_ids.iter().position(|v| *v == row.selected);
+            let value_text = match chosen {
+                Some(at) => choices[at].clone(),
+                None => row.value_text.into(),
+            };
+            let choice_ids: Vec<slint::SharedString> =
+                row.choice_ids.into_iter().map(Into::into).collect();
+            GeneratedFlyoutRow {
+                kind: row.kind.into(),
+                label: texts::param_label(app, &schema, &row.id, &row.label),
+                help: texts::param_help(app, &schema, &row.id, &row.help),
+                id: row.id.into(),
+                value_text,
+                fraction: row.fraction,
+                choices: slint::ModelRc::new(slint::VecModel::from(choices)),
+                choice_ids: slint::ModelRc::new(slint::VecModel::from(choice_ids)),
+                selected: row.selected.into(),
+                on: row.on,
+            }
         })
         .collect();
     sync_rows(app.global::<Shell>().get_flyout_rows(), rows, |model| {
@@ -3532,15 +3881,24 @@ fn push_function_flyout(app: &AppWindow, controller: &AppController) {
 fn push_overlay_controls(app: &AppWindow, controller: &AppController) {
     let overlay = controller.overlay_view();
     app.global::<Shell>()
-        .set_overlay_mode_label(overlay.mode_label.into());
+        .set_overlay_mode_label(word(app, overlay.mode.label()));
+    app.global::<Shell>()
+        .set_overlay_mode_id(overlay.mode.id().into());
     app.global::<Shell>()
         .set_overlay_mode_menu_open(overlay.menu_open);
     sync_rows(
         app.global::<Shell>().get_overlay_mode_choices(),
         OverlayMode::ALL
-            .map(|mode| slint::SharedString::from(mode.label()))
+            .map(|mode| word(app, mode.label()))
             .to_vec(),
         |model| app.global::<Shell>().set_overlay_mode_choices(model),
+    );
+    sync_rows(
+        app.global::<Shell>().get_overlay_mode_ids(),
+        OverlayMode::ALL
+            .map(|mode| slint::SharedString::from(mode.id()))
+            .to_vec(),
+        |model| app.global::<Shell>().set_overlay_mode_ids(model),
     );
     app.global::<Shell>()
         .set_overlay_available(controller.overlay_available());
@@ -3593,8 +3951,9 @@ fn push_brush_cursor(app: &AppWindow, controller: &AppController) {
 fn push_divergence(app: &AppWindow, controller: &AppController) {
     match controller.pending_divergence() {
         Some(names) => {
-            app.global::<Shell>()
-                .set_divergence_body(job::divergence_body(names).into());
+            app.global::<Shell>().set_divergence_body(
+                crate::texts::render(app, &job::divergence_body(names)).into(),
+            );
             app.global::<Shell>().set_divergence_open(true);
         }
         None => app.global::<Shell>().set_divergence_open(false),
@@ -3634,7 +3993,7 @@ fn thumbnail_image(thumbnail: Option<&Arc<Thumbnail>>, cached: &PictureCache) ->
     slint::Image::from_rgba8(buffer)
 }
 
-/// Pushes the Live stack tab's settings, its NEXT RUN rows and the toolbar's
+/// Pushes the Live stack tab's settings, its Next run rows and the toolbar's
 /// frame count.
 pub fn push_live_stack(app: &AppWindow, controller: &AppController) {
     push_rig(app, controller);
@@ -3654,28 +4013,28 @@ pub fn push_live_stack(app: &AppWindow, controller: &AppController) {
         .iter()
         .map(|(id, field)| LiveTimingRow {
             id: id.as_str().into(),
-            label: field.label.as_str().into(),
+            label: texts::param_label(app, param_texts::CAPTURE_SEQUENCER, id, &field.label),
             text: field.text.as_str().into(),
-            error: field.error.as_str().into(),
+            error: optional_words(app, field.error.as_ref()),
         })
         .collect();
     let summary: Vec<RunSummaryRow> = view
         .summary
         .iter()
         .map(|(label, value)| RunSummaryRow {
-            label: label.as_str().into(),
-            value: value.as_str().into(),
+            label: texts::render(app, label).into(),
+            value: texts::render(app, value).into(),
             ..RunSummaryRow::default()
         })
         .collect();
     app.global::<Shell>().set_live_info(LiveInfo {
         position: view.info.position.as_str().into(),
-        chip: view.info.chip.into(),
+        chip: optional_words(app, view.info.chip.as_ref()),
         connected: view.info.connected,
         frames: view.info.frames.as_str().into(),
         duration: view.info.duration.as_str().into(),
         depth_range: view.info.depth_range.as_str().into(),
-        plan_error: view.info.plan_error.as_str().into(),
+        plan_error: optional_words(app, view.info.plan_error.as_ref()),
     });
     // The rows are updated in place: a fresh model would drop the focused field.
     let shown = app.global::<Shell>().get_live_settings();
@@ -3683,21 +4042,21 @@ pub fn push_live_stack(app: &AppWindow, controller: &AppController) {
         start: range(&view.start),
         end: range(&view.end),
         step: range(&view.step),
-        step_caption: view.step_caption.as_str().into(),
+        step_caption: optional_words(app, view.step_caption.as_ref()),
         find_range: LiveFindRange {
             available: view.find_range.available,
-            refusal: view.find_range.refusal.as_str().into(),
+            refusal: optional_words(app, view.find_range.refusal.as_ref()),
             open: view.find_range.open,
             state: view.find_range.state.into(),
             from: range(&view.find_range.from),
             to: range(&view.find_range.to),
             step: range(&view.find_range.step),
             search_enabled: view.find_range.search_enabled,
-            swept: view.find_range.swept.as_str().into(),
+            swept: optional_words(app, view.find_range.swept.as_ref()),
             fraction: view.find_range.fraction,
-            subject: view.find_range.subject.as_str().into(),
+            subject: optional_words(app, view.find_range.subject.as_ref()),
             proposal: view.find_range.proposal.as_str().into(),
-            error: view.find_range.error.as_str().into(),
+            error: optional_words(app, view.find_range.error.as_ref()),
         },
         turntable: view
             .turntable
@@ -3708,24 +4067,34 @@ pub fn push_live_stack(app: &AppWindow, controller: &AppController) {
                         .get(index)
                         .map_or_else(LiveTurntableField::default, |f| LiveTurntableField {
                             id: f.id.as_str().into(),
-                            label: f.label.as_str().into(),
+                            label: texts::param_label(
+                                app,
+                                param_texts::CAPTURE_SECOND_AXIS,
+                                &f.id,
+                                &f.label,
+                            ),
                             text: f.text.as_str().into(),
                             invalid: f.invalid,
                         })
                 };
                 LiveTurntable {
                     shown: true,
-                    caption: t.caption.as_str().into(),
+                    caption: texts::render(app, &t.caption).into(),
                     unit: t.unit.as_str().into(),
                     start: field(0),
                     step: field(1),
                     count: field(2),
                     stacks_at: t.stacks_at.as_str().into(),
-                    error: t.error.as_str().into(),
+                    error: optional_words(app, t.error.as_ref()),
                 }
             }),
         timing: synced(shown.timing, timing),
-        reshoot_label: view.reshoot_label.as_str().into(),
+        reshoot_label: texts::param_label(
+            app,
+            param_texts::CAPTURE_RESHOOT,
+            &RESHOOT_PARAMS[0].id,
+            &view.reshoot_label,
+        ),
         reshoot_text: view.reshoot_passes.to_string().into(),
         reshoot_can_decrement: view.reshoot_can_decrement,
         reshoot_can_increment: view.reshoot_can_increment,
@@ -3733,7 +4102,7 @@ pub fn push_live_stack(app: &AppWindow, controller: &AppController) {
         output_folder: view.output_folder.as_str().into(),
         output_folder_invalid: view.output_folder_refusal.is_some(),
         output_folder_note: if view.output_folder_missing {
-            "Created at start".into()
+            word(app, TextKey::CreatedAtStart)
         } else {
             slint::SharedString::new()
         },
@@ -3752,38 +4121,36 @@ fn push_live_run_card(app: &AppWindow, controller: &AppController) {
     if card.positions.len() != shown.positions.row_count() {
         app.global::<Shell>().set_live_run_positions_viewport_y(0.0);
     }
-    let paragraphs = |texts: Vec<String>| -> Vec<RunSummaryLine> {
-        let muted = |text: String| RunSummaryLine {
-            text: text.into(),
+    let words = |text: &Text| -> slint::SharedString { texts::render(app, text).into() };
+    let paragraphs = |texts: Vec<Text>| -> Vec<RunSummaryLine> {
+        let muted = |text: &Text| RunSummaryLine {
+            text: words(text),
             muted: true,
         };
-        texts.into_iter().map(muted).collect()
+        texts.iter().map(muted).collect()
     };
     let rows: Vec<RunSummaryGap> = card
         .rows
         .into_iter()
         .map(|row| match row {
             CardRow::Heading(heading) | CardRow::Note(heading) => RunSummaryGap {
-                heading: heading.into(),
+                heading: words(&heading),
                 ..RunSummaryGap::default()
             },
             CardRow::Gap { flag, range } => RunSummaryGap {
                 tag: gap_tag(flag),
-                range: range.into(),
+                range: words(&range),
                 ..RunSummaryGap::default()
             },
         })
         .collect();
     app.global::<Shell>().set_live_run_card(LiveRunCard {
-        heading: card.heading.into(),
+        heading: optional_words(app, card.heading.as_ref()),
         status_icon: card.icon.into(),
-        title: card.title.into(),
+        title: optional_words(app, card.title.as_ref()),
         quiet_title: card.progress,
         lines: synced(shown.lines, paragraphs(card.lines)),
-        positions: synced(
-            shown.positions,
-            card.positions.into_iter().map(Into::into).collect(),
-        ),
+        positions: synced(shown.positions, card.positions.iter().map(words).collect()),
         gaps: synced(shown.gaps, rows),
         gap_lines_shown: card.rows_shown as i32,
         closing_lines: synced(shown.closing_lines, paragraphs(card.closing)),
@@ -3809,24 +4176,26 @@ fn push_live_frames(app: &AppWindow, controller: &AppController) {
         app.global::<Shell>().set_live_frames_viewport_y(0.0);
         app.global::<Shell>().set_live_frames_at_end(true);
     }
-    let grey = job::source_color(job::NO_SOURCE, 0);
     let color = |[red, green, blue]: [u8; 3]| slint::Color::from_rgb_u8(red, green, blue);
     let name_max = image_row_name_max_chars(SourcePresentation::List);
     let rows: Vec<GeneratedImageRow> = list
         .rows
         .iter()
         .enumerate()
-        .map(|(index, row)| GeneratedImageRow {
-            kind: "frame".into(),
-            index: index as i32,
-            top: index as f32 * ROW_HEIGHT,
-            height: ROW_HEIGHT,
-            chip: color(grey),
-            name: truncate_tail(&row.name, name_max).into(),
-            full_name: row.name.as_str().into(),
-            time_text: row.rail.as_str().into(),
-            warning: row.warning.as_str().into(),
-            ..GeneratedImageRow::default()
+        .map(|(index, row)| {
+            let name = texts::render(app, &row.name);
+            GeneratedImageRow {
+                kind: "frame".into(),
+                index: index as i32,
+                top: index as f32 * LIVE_ROW_HEIGHT,
+                height: LIVE_ROW_HEIGHT,
+                chip: color(row.color),
+                name: truncate_tail(&name, name_max).into(),
+                full_name: name.into(),
+                time_text: row.rail.as_str().into(),
+                warning: optional_words(app, row.warning.as_ref()),
+                ..GeneratedImageRow::default()
+            }
         })
         .collect();
     let flags: Vec<slint::ModelRc<GapTag>> = list
@@ -3838,28 +4207,30 @@ fn push_live_frames(app: &AppWindow, controller: &AppController) {
         })
         .collect();
     app.global::<Shell>()
-        .set_live_frames_content_height(rows.len() as f32 * ROW_HEIGHT);
+        .set_live_frames_content_height(rows.len() as f32 * LIVE_ROW_HEIGHT);
     app.global::<Shell>()
         .set_live_frames(synced(app.global::<Shell>().get_live_frames(), rows));
     app.global::<Shell>()
         .set_live_frame_flags(Rc::new(slint::VecModel::from(flags)).into());
     app.global::<Shell>()
-        .set_live_frames_header(list.header.into());
-    app.global::<Shell>().set_live_frames_note(list.note.into());
+        .set_live_frames_count(texts::render(app, &list.count).into());
+    app.global::<Shell>()
+        .set_live_frames_note(optional_words(app, list.note.as_ref()));
 }
 
 /// Pushes the Live stack tab's jog bar and the rail message beside it.
 fn push_jog_bar(app: &AppWindow, controller: &AppController) {
     let view = controller.jog_bar_view();
     let (message, tone) = view.message();
-    app.global::<Shell>().set_rail_message(message.into());
+    app.global::<Shell>()
+        .set_rail_message(optional_words(app, message));
     app.global::<Shell>().set_rail_tone(tone.into());
     app.global::<Shell>().set_jog_bar(JogBarView {
         idle: view.idle,
         sweeping: view.sweeping,
         moving: view.moving,
-        coarse_label: view.coarse_label.as_str().into(),
-        fine_label: view.fine_label.as_str().into(),
+        coarse_label: optional_words(app, view.coarse_label.as_ref()),
+        fine_label: optional_words(app, view.fine_label.as_ref()),
         fine: view.fine,
         goto_mode: view.goto_mode,
         goto_available: view.goto_available,
@@ -3886,16 +4257,16 @@ fn push_rig(app: &AppWindow, controller: &AppController) {
         .collect();
     app.global::<Shell>().set_rig(RigView {
         dot: view.dot.into(),
-        name: view.name.as_str().into(),
-        status: view.status.as_str().into(),
+        name: texts::render(app, &view.name).into(),
+        status: texts::render(app, &view.status).into(),
         failed: view.failed,
-        action: view.action.into(),
+        action: texts::render(app, &view.action).into(),
         action_enabled: view.action_enabled,
         menu_open: controller.rig_menu_open(),
         chosen: view.chosen,
         connected: view.connected,
         backend: view.backend.as_str().into(),
-        error_title: view.error_title.as_str().into(),
+        error_title: texts::render(app, &view.error_title).into(),
         error_message: view.error_message.as_str().into(),
         profiles: Rc::new(slint::VecModel::from(profiles)).into(),
         test_enabled: view.test_enabled,
@@ -3911,8 +4282,8 @@ fn push_rig(app: &AppWindow, controller: &AppController) {
         .into_iter()
         .map(|row| TestStepView {
             state: row.state.into(),
-            name: row.name.into(),
-            detail: row.detail.into(),
+            name: texts::render(app, &row.name).into(),
+            detail: texts::render(app, &row.detail).into(),
         })
         .collect();
     app.global::<Shell>().set_rig_test(RigTestView {
@@ -3920,7 +4291,7 @@ fn push_rig(app: &AppWindow, controller: &AppController) {
         running: test.is_some_and(crate::rig::TestRun::running),
         steps: Rc::new(slint::VecModel::from(steps)).into(),
         outcome: test
-            .map(crate::rig::TestRun::outcome_text)
+            .map(|test| texts::render(app, &test.verdict()))
             .unwrap_or_default()
             .into(),
         outcome_tone: test.map_or("", crate::rig::TestRun::outcome_tone).into(),
@@ -3944,7 +4315,10 @@ fn push_live_panes(app: &AppWindow, controller: &AppController) {
     app.global::<Shell>()
         .set_live_composite_ready(controller.live_planes().is_some());
     app.global::<Shell>()
-        .set_live_preview_reason(controller.live_preview_reason().unwrap_or_default().into());
+        .set_live_preview_reason(optional_words(
+            app,
+            controller.live_preview_reason().as_ref(),
+        ));
     app.global::<Shell>()
         .set_live_preview_stopped(controller.live_preview_stopped());
     app.global::<Shell>()
@@ -3961,6 +4335,11 @@ fn push_live_panes(app: &AppWindow, controller: &AppController) {
 
 /// Sets `marks` on both windows; each shows them while it holds the Composite.
 fn push_gap_marks(app: &AppWindow, marks: &live_stack::GapMarks) {
+    let words: Vec<slint::SharedString> = marks
+        .labels
+        .iter()
+        .map(|label| texts::render(app, &label.words).into())
+        .collect();
     macro_rules! set {
         ($window:expr, $($module:ident)::+) => {{
             let cell = |mark: &live_stack::GapCell| {
@@ -3977,11 +4356,12 @@ fn push_gap_marks(app: &AppWindow, marks: &live_stack::GapMarks) {
             let labels: Vec<_> = marks
                 .labels
                 .iter()
-                .map(|label| $($module)::+::GapLabelMark {
+                .zip(&words)
+                .map(|(label, text)| $($module)::+::GapLabelMark {
                     anchor: cell(&label.anchor),
                     top: label.top,
                     number: label.number.to_string().into(),
-                    text: label.words.as_str().into(),
+                    text: text.clone(),
                 })
                 .collect();
             $window.set_live_gap_cells(Rc::new(slint::VecModel::from(cells)).into());
@@ -3999,7 +4379,10 @@ fn push_gap_marks(app: &AppWindow, marks: &live_stack::GapMarks) {
 /// Pushes the Rig settings overlay over the chosen profile's connection.
 fn push_rig_editor(app: &AppWindow, controller: &AppController, rig: &crate::rig::RigHeaderView) {
     app.global::<Shell>()
-        .set_start_capture_reason(controller.start_capture_reason().unwrap_or_default().into());
+        .set_start_capture_reason(optional_words(
+            app,
+            controller.start_capture_reason().as_ref(),
+        ));
     push_device_choice(app, controller);
     let Some(editor) = controller.rig().editor() else {
         app.global::<Shell>()
@@ -4009,6 +4392,8 @@ fn push_rig_editor(app: &AppWindow, controller: &AppController, rig: &crate::rig
     let model = |items: Vec<slint::SharedString>| -> slint::ModelRc<slint::SharedString> {
         Rc::new(slint::VecModel::from(items)).into()
     };
+    let word = |text: &Text| slint::SharedString::from(texts::render(app, text));
+    let keyed = |key| word(&Text::new(key));
     // The rows are updated in place: a fresh model would drop the focused field.
     let shown = app.global::<Shell>().get_rig_editor();
     let columns: Vec<RigColumnView> = Column::ALL
@@ -4023,29 +4408,36 @@ fn push_rig_editor(app: &AppWindow, controller: &AppController, rig: &crate::rig
                 .into_iter()
                 .map(|field| {
                     let heading = if group == Some(field.group) {
-                        String::new()
+                        slint::SharedString::new()
                     } else {
-                        editor.heading(column, field.group)
+                        word(&editor.heading(column, field.group))
                     };
                     group = Some(field.group);
+                    let schema = editor.schema_of(column, field);
+                    let english = field.english_label();
+                    let (label, unit) = split_unit(
+                        &texts::param_label(app, &schema, field.id(), english),
+                        english,
+                    );
                     let segments = field.segments();
                     let session = controller.rig();
                     let auto = field.auto() == Some(true);
                     let searching = session.device_searching(column, field.id());
-                    let (note, note_failed) =
-                        session.device_line(column, field.id()).unwrap_or_default();
+                    let (note, note_failed) = session
+                        .device_line(column, field.id())
+                        .map(|(note, failed)| (word(&note), failed))
+                        .unwrap_or_default();
                     RigFieldView {
                         id: field.id().into(),
-                        heading: heading.into(),
-                        label: field.label.as_str().into(),
-                        unit: field.unit.as_str().into(),
+                        heading,
+                        label: label.into(),
+                        unit: unit.into(),
                         text: if auto {
-                            field.automatic_text()
+                            word(&field.automatic_text())
                         } else {
-                            field.text.clone()
-                        }
-                        .into(),
-                        error: field.error.as_deref().unwrap_or_default().into(),
+                            field.text.as_str().into()
+                        },
+                        error: optional_words(app, field.error.as_ref()),
                         required: field.required(),
                         control: match field.control() {
                             Control::Segmented => "enum",
@@ -4053,19 +4445,24 @@ fn push_rig_editor(app: &AppWindow, controller: &AppController, rig: &crate::rig
                             Control::Field => "field",
                         }
                         .into(),
-                        selected: segments
-                            .iter()
-                            .find(|(id, _)| *id == field.text)
-                            .map(|(_, label)| label.as_str())
-                            .unwrap_or_default()
-                            .into(),
-                        segments: model(segments.iter().map(|(_, l)| l.as_str().into()).collect()),
+                        selected: field.text.as_str().into(),
+                        segments: model(
+                            segments
+                                .iter()
+                                .map(|(id, english)| {
+                                    texts::choice_label(app, &schema, field.id(), id, english)
+                                })
+                                .collect(),
+                        ),
+                        segment_ids: model(
+                            segments.iter().map(|(id, _)| id.as_str().into()).collect(),
+                        ),
                         on: field.text == "true",
                         removable: field.removable,
                         folder: field.folder(),
                         has_auto: field.auto().is_some(),
                         auto,
-                        note: note.into(),
+                        note,
                         note_failed,
                         search: field.searchable() && !auto,
                         search_enabled: searching
@@ -4089,12 +4486,11 @@ fn push_rig_editor(app: &AppWindow, controller: &AppController, rig: &crate::rig
                 || editor.fields(column).iter().any(|field| field.missing());
             RigColumnView {
                 name: column.field().into(),
-                title: match column {
-                    Column::Rail => "Rail",
-                    Column::Trigger => "Trigger",
-                    Column::Frames => "Frames",
-                }
-                .into(),
+                title: keyed(match column {
+                    Column::Rail => TextKey::Rail,
+                    Column::Trigger => TextKey::Trigger,
+                    Column::Frames => TextKey::RigEditorFrames,
+                }),
                 number: (i + 1).to_string().into(),
                 badge: match (enabled, missing) {
                     (false, _) => "waiting",
@@ -4104,14 +4500,24 @@ fn push_rig_editor(app: &AppWindow, controller: &AppController, rig: &crate::rig
                 .into(),
                 enabled,
                 kind: editor.kind(column).unwrap_or_default().into(),
-                kind_label: editor.kind_name(column).into(),
-                choices: model(kinds.iter().map(|(_, name)| name.as_str().into()).collect()),
-                choice_ids: model(kinds.iter().map(|(id, _)| id.as_str().into()).collect()),
-                error: editor.kind_error(column).unwrap_or_default().into(),
-                linked_note: if column == Column::Frames && editor.linked() {
-                    "Same settings as the Trigger.".into()
+                kind_label: word(&editor.kind_name(column)),
+                placeholder: if column == Column::Rail && editor.kind(column).is_none() {
+                    keyed(TextKey::RigChooseRail)
                 } else {
                     "".into()
+                },
+                choices: model(kinds.iter().map(|(_, name)| word(name)).collect()),
+                choice_ids: model(kinds.iter().map(|(id, _)| id.as_str().into()).collect()),
+                error: optional_words(app, editor.kind_error(column)),
+                linked_note: if column == Column::Frames && editor.linked() {
+                    keyed(TextKey::RigSameAsTrigger)
+                } else {
+                    "".into()
+                },
+                hint: match (enabled, column) {
+                    (true, _) | (false, Column::Rail) => "".into(),
+                    (false, Column::Trigger) => keyed(TextKey::RigTriggerHint),
+                    (false, Column::Frames) => keyed(TextKey::RigFramesHint),
                 },
                 takes_rows: editor.takes_rows(column),
                 fields: synced(before.fields, fields),
@@ -4124,27 +4530,26 @@ fn push_rig_editor(app: &AppWindow, controller: &AppController, rig: &crate::rig
         controller.rig().save_refusal(),
         editor.fill_in(),
     ) {
-        (Some(error), ..) => (error, true),
-        (None, Some(refusal), _) => (refusal, false),
-        (None, None, fill_in) => (fill_in.unwrap_or_default(), false),
+        (Some(error), ..) => (word(&error), true),
+        (None, Some(refusal), _) => (word(&refusal), false),
+        (None, None, fill_in) => (optional_words(app, fill_in.as_ref()), false),
     };
     app.global::<Shell>().set_rig_editor(RigEditorView {
         open: true,
         new: editor.is_new(),
-        title: if editor.is_new() {
-            "New profile"
+        title: keyed(if editor.is_new() {
+            TextKey::RigNewProfile
         } else {
-            "Edit profile"
-        }
-        .into(),
+            TextKey::RigEditProfile
+        }),
         name: editor.name.as_str().into(),
-        name_error: editor.name_error.as_deref().unwrap_or_default().into(),
+        name_error: optional_words(app, editor.name_error.as_ref()),
         test_enabled: rig.test_enabled,
         columns: synced(shown.columns, columns),
         open_menu: controller.rig_settings_menu().into(),
         can_save: controller.rig().editor_can_save(),
         delete_enabled: !rig.locked,
-        footer: footer.into(),
+        footer,
         footer_failed,
         delete_asked: controller.rig_delete_asked(),
     });
@@ -4166,9 +4571,12 @@ fn columns(rows: &[(String, String, String)]) -> [slint::ModelRc<slint::SharedSt
 /// Pushes the "Choose a device" dialog over a pressed search's answer.
 fn push_device_choice(app: &AppWindow, controller: &AppController) {
     let choice = controller.rig().device_choice();
-    let rows = choice
+    let rows: Vec<(String, String, String)> = choice
         .map(crate::rig::DeviceChoice::rows)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(title, key, note)| (title, key, texts::render(app, &note)))
+        .collect();
     let [titles, keys, notes] = columns(&rows);
     app.global::<Shell>().set_device_choice_titles(titles);
     app.global::<Shell>().set_device_choice_keys(keys);
@@ -4248,12 +4656,51 @@ fn settle_rig_input(app_weak: &slint::Weak<AppWindow>, controller: &Arc<Mutex<Ap
 /// Pushes the step calculator's open flag, entries and read-outs.
 pub fn push_calculator(app: &AppWindow, controller: &AppController) {
     let _scope = measurement_scope("gui_calculator");
+    // Every parameter label and choice of `view` in the selected language. A
+    // caption drops its unit after the lookup.
+    let word_calculator = |app: &AppWindow, mut view: crate::calculator::CalculatorView| {
+        for (field, key) in view.fields.iter_mut().zip(&view.field_params) {
+            if let (Some(field), Some((schema, id))) = (field, key) {
+                field.label = texts::param_label(app, schema, id, &field.label).into();
+                field.help = texts::param_help(app, schema, id, &field.help).into();
+            }
+        }
+        for ((shown, _), (schema, id)) in view.entered.iter_mut().zip(&view.entered_params) {
+            *shown = crate::calculator::caption(&texts::param_label(app, schema, id, shown));
+        }
+        let schema = param_texts::STEP_PLAN;
+        // With a lens, the first calculated cell is the aperture the plan
+        // derives.
+        if !view.objective
+            && let Some((na, _)) = view.calculated.first_mut()
+        {
+            let english = texts::render(app, na);
+            let worded = texts::param_label(app, schema, "na", &english);
+            *na = Text::plain(crate::calculator::caption(&worded));
+        }
+        // The optics value is the first entered cell.
+        if let Some((_, value)) = view.entered.first_mut() {
+            *value = if view.objective {
+                texts::render(app, &Text::new(TextKey::OpticsObjectiveValue))
+            } else {
+                texts::param_label(app, schema, "aperture", value).into()
+            };
+        }
+        view.optics_help = texts::param_help(app, schema, "optics", &view.optics_help).into();
+        for (name, variant) in view.optics_labels.iter_mut().zip(&view.optics_ids) {
+            *name = texts::choice_label(app, schema, "optics", variant, name).into();
+        }
+        view
+    };
     // Opening emits `CalculatorChanged`, which pushes the whole view, so a
     // closed calculator needs nothing beyond its open flag.
     let open = controller.calculator_open();
     app.global::<Shell>().set_calculator_open(open);
     app.global::<Shell>()
-        .set_start_capture_reason(controller.start_capture_reason().unwrap_or_default().into());
+        .set_start_capture_reason(optional_words(
+            app,
+            controller.start_capture_reason().as_ref(),
+        ));
     push_live_stack(app, controller);
     // The tab's run state follows the rig and its inputs too: a range edit
     // turns the stage word, a profile change drops an ended run and its badge.
@@ -4264,7 +4711,7 @@ pub fn push_calculator(app: &AppWindow, controller: &AppController) {
     if !open {
         return;
     }
-    let view = controller.calculator_view();
+    let view = word_calculator(app, controller.calculator_view());
     let cells = |pairs: Vec<(String, String)>| -> Vec<SummaryCell> {
         pairs
             .into_iter()
@@ -4280,8 +4727,9 @@ pub fn push_calculator(app: &AppWindow, controller: &AppController) {
         .map(|field| match field {
             Some(field) => CalculatorFieldView {
                 label: field.label.into(),
+                help: field.help.into(),
                 text: field.text.into(),
-                error: field.error.into(),
+                error: optional_words(app, field.error.as_ref()),
                 shown: true,
             },
             None => CalculatorFieldView::default(),
@@ -4290,10 +4738,15 @@ pub fn push_calculator(app: &AppWindow, controller: &AppController) {
     app.global::<Shell>()
         .set_calculator_objective(view.objective);
     let labels: Vec<slint::SharedString> = view.optics_labels.into_iter().map(Into::into).collect();
+    let ids: Vec<slint::SharedString> = view.optics_ids.into_iter().map(Into::into).collect();
     let updates = sync_rows(
         app.global::<Shell>().get_calculator_optics_labels(),
         labels,
         |model| app.global::<Shell>().set_calculator_optics_labels(model),
+    ) + sync_rows(
+        app.global::<Shell>().get_calculator_optics_ids(),
+        ids,
+        |model| app.global::<Shell>().set_calculator_optics_ids(model),
     ) + sync_rows(
         app.global::<Shell>().get_calculator_fields(),
         fields,
@@ -4304,12 +4757,19 @@ pub fn push_calculator(app: &AppWindow, controller: &AppController) {
         |model| app.global::<Shell>().set_calculator_entered(model),
     ) + sync_rows(
         app.global::<Shell>().get_calculator_calculated(),
-        cells(view.calculated),
+        cells(
+            view.calculated
+                .into_iter()
+                .map(|(caption, value)| (crate::texts::render(app, &caption), value))
+                .collect(),
+        ),
         |model| app.global::<Shell>().set_calculator_calculated(model),
     );
     record_timing(TimingCounter::RowUpdates, updates as u64);
     app.global::<Shell>()
         .set_calculator_optics_selected(view.optics_selected.into());
+    app.global::<Shell>()
+        .set_calculator_optics_help(view.optics_help.into());
     app.global::<Shell>().set_calculator_step(view.step.into());
     app.global::<Shell>()
         .set_calculator_depth_of_field(view.depth_of_field.into());
@@ -4366,7 +4826,12 @@ pub fn push_analytics(app: &AppWindow, controller: &AppController) {
                 has_data: segment.has_data,
                 dimmed: segment.dimmed,
                 percent: segment.percent.as_str().into(),
-                tooltip: segment.tooltip.as_str().into(),
+                tooltip: segment
+                    .tooltip
+                    .each_ref()
+                    .map(|line| crate::texts::render(app, line))
+                    .join("\n")
+                    .into(),
             })
             .collect()
     };
@@ -4375,16 +4840,19 @@ pub fn push_analytics(app: &AppWindow, controller: &AppController) {
             .enumerate()
             .map(|(i, row)| {
                 let name = truncate_tail(&row.name, ANALYTICS_NAME_MAX_CHARS);
-                format!("Image {} · {name}", i + 1).into()
+                let text = Text::new(TextKey::AnalyticsImage)
+                    .value((i + 1).to_string())
+                    .value(name);
+                crate::texts::render(app, &text).into()
             })
             .collect()
     };
-    let mut proposal = "";
+    let mut proposal = String::new();
     let (state, rows, segments, tooltips, error) = match controller.analytics_view() {
         AnalyticsView::Waiting => ("waiting", Vec::new(), Vec::new(), Vec::new(), ""),
         AnalyticsView::NoSweep => ("no-sweep", Vec::new(), Vec::new(), Vec::new(), ""),
         AnalyticsView::Capture(rows, line) => {
-            proposal = line;
+            proposal = crate::texts::render(app, line);
             ("capture", row_views(rows), Vec::new(), Vec::new(), "")
         }
         AnalyticsView::Counting(rows) => (
@@ -4457,9 +4925,13 @@ pub fn push_projects_overlay(app: &AppWindow, controller: &AppController) {
     app.global::<Shell>()
         .set_projects_save_enabled(controller.save_enabled());
     app.global::<Shell>()
-        .set_gallery_heading(controller.gallery_heading().into());
+        .set_gallery_heading(texts::render(app, &controller.gallery_heading()).into());
     app.global::<Shell>()
         .set_gallery_count_text(controller.gallery_count_text().into());
+    app.global::<Shell>()
+        .set_gallery_note(optional_words(app, controller.gallery_note().as_ref()));
+    app.global::<Shell>()
+        .set_gallery_notice(optional_words(app, controller.split_notice()));
     let cached = PICTURES.take();
     let mut pictures = PictureCache::new();
     let cards: Vec<GeneratedProjectCard> = controller
@@ -4478,11 +4950,14 @@ pub fn push_projects_overlay(app: &AppWindow, controller: &AppController) {
                 fusing: c.fusing,
                 fusing_fraction: c.fusing_fraction,
                 project_name: c.project_name.into(),
-                meta_text: c.meta_text.into(),
-                headline: c.headline.into(),
-                stage: c.stage.into(),
-                reason: c.reason.into(),
-                action_label: c.action_label.into(),
+                meta_text: texts::render_line(app, &c.meta_text).into(),
+                badge_text: c.badge.into(),
+                badge_unsure: c.unsure,
+                time_span: c.time_span.into(),
+                headline: optional_words(app, c.headline.as_ref()),
+                stage: optional_words(app, c.stage.as_ref()),
+                reason: optional_words(app, c.reason.as_ref()),
+                action_label: optional_words(app, c.action_label.as_ref()),
                 has_picture: c.picture.is_some(),
                 picture,
                 x: c.x,
@@ -4499,6 +4974,14 @@ pub fn push_projects_overlay(app: &AppWindow, controller: &AppController) {
         .set_gallery_content_height(controller.gallery_content_height_px());
     app.global::<Shell>()
         .set_gallery_scroll_y(controller.gallery_scroll_y());
+    let card_index = |card: Option<usize>| card.map_or(-1, |i| i as i32);
+    app.global::<Shell>()
+        .set_gallery_dragged_card(card_index(controller.dragged_card()));
+    app.global::<Shell>()
+        .set_gallery_drop_target(card_index(controller.drop_target()));
+    let (x, y) = controller.card_drag_offset();
+    app.global::<Shell>().set_gallery_drag_offset_x(x);
+    app.global::<Shell>().set_gallery_drag_offset_y(y);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4510,7 +4993,7 @@ pub fn push_projects_overlay(app: &AppWindow, controller: &AppController) {
         .map(|r| GeneratedRecentRow {
             name: r.name.into(),
             folder: r.folder.into(),
-            date_text: r.date_text.into(),
+            date_text: crate::texts::render(app, &r.date_text).into(),
         })
         .collect();
     let updates = sync_rows(app.global::<Shell>().get_recent_rows(), recent, |model| {
@@ -4522,10 +5005,14 @@ pub fn push_projects_overlay(app: &AppWindow, controller: &AppController) {
 /// Pushes a raised [`GroupingQuestion`] into `app`'s dialog properties.
 fn push_question(app: &AppWindow, question: &GroupingQuestion) {
     app.global::<Shell>().set_question_open(true);
-    app.global::<Shell>()
-        .set_question_body(grouping_body(&question.stack_sizes).into());
+    let body = grouping_body(&question.stack_sizes, &question.kinds)
+        .map(|line| crate::texts::render(app, &line))
+        .join("\n");
+    app.global::<Shell>().set_question_body(body.into());
     app.global::<Shell>()
         .set_question_project_count(question.project_count as i32);
+    app.global::<Shell>()
+        .set_question_mixed_kinds(question.mixed_kinds);
 }
 
 /// The key text Slint gives a pressed winit key, for the keys the input table
@@ -4746,6 +5233,20 @@ fn chosen_path(answer: DialogAnswer) -> Option<PathBuf> {
     answer?.into_iter().next()
 }
 
+/// Opens `request`'s dialog, worded in `app`'s language. `false`, and nothing
+/// opens, without a window or while another dialog is open.
+fn open_dialog(
+    app: &slint::Weak<AppWindow>,
+    request: DialogRequest,
+    answer: impl FnOnce(DialogAnswer) + 'static,
+) -> bool {
+    let Some(app) = app.upgrade() else {
+        return false;
+    };
+    let words = texts::render_dialog(&app, &request);
+    picker::request(request, words, answer)
+}
+
 /// Opens the dialog `request` names and opens everything it answers with
 /// (one folder or project, or a whole file selection), repainting when the
 /// load settles. The projects overlay closes once the load lands on a real
@@ -4759,7 +5260,7 @@ fn open_from_picker(
 ) {
     let (controller, canvas) = (controller.clone(), canvas.clone());
     let (app_weak, load_timer) = (app_weak.clone(), load_timer.clone());
-    picker::request(request, move |answer| {
+    open_dialog(&app_weak.clone(), request, move |answer| {
         let Some(paths) = answer else {
             return;
         };
@@ -4778,10 +5279,11 @@ fn open_from_picker(
 /// checks for itself that the question it answers is still open.
 fn locate_from_picker(
     controller: &Arc<Mutex<AppController>>,
+    app: &slint::Weak<AppWindow>,
     locate: impl FnOnce(&mut AppController, PathBuf) + 'static,
 ) {
     let controller = controller.clone();
-    picker::request(DialogRequest::Entry, move |answer| {
+    open_dialog(app, DialogRequest::Entry, move |answer| {
         if let Some(folder) = chosen_path(answer) {
             locate(&mut controller.lock().unwrap(), folder);
         }
@@ -4838,11 +5340,15 @@ fn save_project(
 /// Hands `then` the tab `ask` names and where it saves: an opened tab's own
 /// file at once, a never-saved tab's whatever the save dialog answers (the
 /// dialog runs with the controller unlocked).
-fn ask_save(ask: SaveAsk, then: impl FnOnce(u64, Option<PathBuf>) + 'static) {
+fn ask_save(
+    app: &slint::Weak<AppWindow>,
+    ask: SaveAsk,
+    then: impl FnOnce(u64, Option<PathBuf>) + 'static,
+) {
     match ask {
         SaveAsk::Write(id, path) => then(id, Some(path)),
         SaveAsk::Ask(id, proposed) => {
-            picker::request(DialogRequest::SaveProject(proposed), move |answer| {
+            open_dialog(app, DialogRequest::SaveProject(proposed), move |answer| {
                 then(id, chosen_path(answer))
             });
         }
@@ -4859,6 +5365,7 @@ fn save_active_project(
     let ask = controller.lock().unwrap().save_active_request();
     let (controller, canvas) = (controller.clone(), canvas.clone());
     let (app_weak, toast_timer) = (app_weak.clone(), toast_timer.clone());
+    let window = app_weak.clone();
     let finish = move |chosen: Option<(u64, PathBuf)>| {
         save_project(&controller, &canvas, &app_weak, &toast_timer, |c| {
             if let Some((id, path)) = chosen {
@@ -4867,7 +5374,9 @@ fn save_active_project(
         })
     };
     match ask {
-        Some(ask) => ask_save(ask, move |id, path| finish(path.map(|path| (id, path)))),
+        Some(ask) => ask_save(&window, ask, move |id, path| {
+            finish(path.map(|path| (id, path)))
+        }),
         None => finish(None),
     }
 }
@@ -4914,7 +5423,7 @@ impl GuardSave {
             .close_guard_secondary_request();
         match request {
             GuardSecondary::Done(_) => self.run(|_| {}),
-            GuardSecondary::Close(ask) => ask_save(ask, move |id, path| {
+            GuardSecondary::Close(ask) => ask_save(&self.app_weak.clone(), ask, move |id, path| {
                 self.run(|c| {
                     c.save_and_close_chosen(id, path);
                 })
@@ -4939,7 +5448,8 @@ impl GuardSave {
             });
             return;
         };
-        picker::request(
+        open_dialog(
+            &self.app_weak.clone(),
             DialogRequest::SaveProject(proposed),
             move |answer| match chosen_path(answer) {
                 Some(path) => {
@@ -5010,6 +5520,14 @@ pub fn install(
             theme.get_text_primary(),
         ])
     });
+    controller.lock().unwrap().set_function_search_words(
+        FunctionId::ALL
+            .map(|id| {
+                let name = Text::new(id.entry().label);
+                (id, crate::texts::render(app, &name))
+            })
+            .to_vec(),
+    );
     let job_timer: Rc<RefCell<Option<slint::Timer>>> = Rc::new(RefCell::new(None));
     let load_timer: Rc<RefCell<Option<slint::Timer>>> = Rc::new(RefCell::new(None));
     let preview_timer = Rc::new(slint::Timer::default());
@@ -5039,23 +5557,6 @@ pub fn install(
             tracing::warn!("could not open {url} in the browser: {err}");
         }
     }));
-    controller
-        .lock()
-        .unwrap()
-        .set_folder_opener(Arc::new(|folder| {
-            let program = if cfg!(windows) {
-                "explorer"
-            } else if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            };
-            match std::process::Command::new(program).arg(folder).spawn() {
-                // Reaped off the UI thread; the file manager outlives it.
-                Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-                Err(err) => tracing::warn!("could not open {}: {err}", folder.display()),
-            }
-        }));
 
     {
         let app_weak = app.as_weak();
@@ -5159,10 +5660,10 @@ pub fn install(
     });
     forward!(shell.on_dock_tab_selected, ctx, move |tab| {
         record_surface_input(InputSurface::Other);
-        let tab = if tab.as_str() == "settings" {
-            DockTab::Settings
-        } else {
-            DockTab::Images
+        let tab = match tab.as_str() {
+            "settings" => DockTab::Settings,
+            "images" => DockTab::Images,
+            _ => return,
         };
         ctx.lock().select_dock_tab(tab);
     });
@@ -5177,13 +5678,14 @@ pub fn install(
         // re-attempting the export once it settles
         // (`AppController::settle_locate`).
         if ctx.lock().export_stage() == "refused" {
-            locate_from_picker(&ctx.controller, |c, folder| {
+            locate_from_picker(&ctx.controller, &ctx.app, |c, folder| {
                 c.export_locate_frames(folder);
             });
             return;
         }
         let request = ctx.lock().export_destination_request();
         let ctx = ctx.clone();
+        let window = ctx.app.clone();
         let finish = move |chosen: Option<(u64, job::ExportFormat, PathBuf)>| {
             if let Some((tab_id, format, path)) = chosen {
                 ctx.lock().export_destination_chosen(tab_id, format, path);
@@ -5194,7 +5696,8 @@ pub fn install(
         };
         match request {
             Some((tab_id, format, proposed)) => {
-                picker::request(DialogRequest::SaveImage(proposed, format), move |answer| {
+                let request = DialogRequest::SaveImage(proposed, format);
+                open_dialog(&window, request, move |answer| {
                     finish(chosen_path(answer).map(|path| (tab_id, format, path)))
                 });
             }
@@ -5223,11 +5726,6 @@ pub fn install(
     forward!(shell.on_export_quality_changed, ctx, move |fraction| {
         export_edit(&ctx.app, &ctx.controller, |c| {
             c.export_set_quality_fraction(fraction)
-        })
-    });
-    forward!(shell.on_export_chroma_chosen, ctx, move |id, label| {
-        export_edit(&ctx.app, &ctx.controller, |c| {
-            c.export_choose_label(&id, &label)
         })
     });
     forward!(shell.on_export_metadata_toggled, ctx, move || export_edit(
@@ -5286,7 +5784,7 @@ pub fn install(
     forward!(
         shell.on_flyout_choice_selected,
         ctx,
-        move |setting, label| { ctx.lock().flyout_choice_selected(&setting, &label) }
+        move |setting, variant| { ctx.lock().flyout_choice_selected(&setting, &variant) }
     );
     forward!(shell.on_flyout_setting_toggled, ctx, move |setting| ctx
         .lock()
@@ -5295,8 +5793,8 @@ pub fn install(
     // next repaint blends in, so they go through `dispatch`.
     forward!(shell.on_overlay_mode_menu_toggled, ctx, move || ctx
         .dispatch(AppController::toggle_overlay_mode_menu));
-    forward!(shell.on_overlay_mode_chosen, ctx, move |label| {
-        ctx.dispatch(|controller| controller.choose_overlay_mode(&label));
+    forward!(shell.on_overlay_mode_chosen, ctx, move |id| {
+        ctx.dispatch(|controller| controller.choose_overlay_mode(&id));
     });
     forward!(shell.on_overlay_toggled, ctx, move |on| {
         ctx.dispatch(|controller| {
@@ -5566,30 +6064,33 @@ pub fn install(
         shell.on_notification_diagnostics_requested,
         ctx,
         move |id| {
-            record_settings_input();
-            let (open, section) = {
-                let mut controller = ctx.lock();
-                let open = controller.crash_diagnostics(u64::try_from(id).unwrap_or_default());
-                (open, controller.settings_section())
-            };
-            if let Some(app) = ctx.app.upgrade() {
-                app.global::<Shell>().set_settings_open(open);
-                app.global::<Shell>()
-                    .set_settings_section(section.slug().into());
-                push_performance_view(&app, &ctx.controller);
-                push_storage_view(&app, &ctx.controller);
-                refresh_toast(&app, &ctx.controller);
-                direct_publication_scope(InputSurface::Settings);
-                repaint(&app, &ctx.controller, &ctx.canvas);
-            }
+            open_settings_from_notification(&ctx, |c| {
+                c.crash_diagnostics(u64::try_from(id).unwrap_or_default())
+            });
         }
     );
+    forward!(shell.on_notification_storage_requested, ctx, move |id| {
+        open_settings_from_notification(&ctx, |c| {
+            c.open_storage_settings(u64::try_from(id).unwrap_or_default())
+        });
+    });
     forward!(shell.on_toast_activated, ctx, move |id| {
         ctx.lock()
-            .activate_toast(u64::try_from(id).unwrap_or_default());
+            .open_center_at(u64::try_from(id).unwrap_or_default());
         if let Some(app) = ctx.app.upgrade() {
             refresh_toast(&app, &ctx.controller);
             push_projects_overlay(&app, &ctx.lock());
+            push_calculator(&app, &ctx.lock());
+            push_analytics(&app, &ctx.lock());
+        }
+    });
+    forward!(shell.on_toast_action_activated, ctx, move |id| {
+        let id = u64::try_from(id).unwrap_or_default();
+        let opened_settings = ctx.lock().run_toast_action(id);
+        if opened_settings {
+            open_settings_from_notification(&ctx, |c| c.settings_open());
+        } else if let Some(app) = ctx.app.upgrade() {
+            refresh_toast(&app, &ctx.controller);
         }
     });
     forward!(shell.on_toast_hold_changed, ctx, move |held| {
@@ -5619,11 +6120,55 @@ pub fn install(
         record_settings_input();
         let open = ctx.lock().close_settings();
         if let Some(app) = ctx.app.upgrade() {
+            push_input_map_view(&app, &ctx.lock());
+            push_appearance_lists(&app, &ctx.lock());
             app.global::<Shell>().set_settings_open(open);
             direct_publication_scope(InputSurface::Settings);
             repaint(&app, &ctx.controller, &ctx.canvas);
         }
     });
+    forward!(shell.on_shortcut_row_clicked, ctx, move |binding| {
+        record_settings_input();
+        let Ok(binding) = usize::try_from(binding) else {
+            return;
+        };
+        ctx.lock().start_listening(binding);
+        if let Some(app) = ctx.app.upgrade() {
+            push_input_map_view(&app, &ctx.lock());
+        }
+    });
+    forward!(shell.on_shortcut_applied, ctx, move || {
+        record_settings_input();
+        ctx.lock().apply_shortcut();
+        if let Some(app) = ctx.app.upgrade() {
+            push_input_map_view(&app, &ctx.lock());
+        }
+    });
+    forward!(shell.on_shortcut_cancelled, ctx, move || {
+        record_settings_input();
+        ctx.lock().cancel_listening();
+        if let Some(app) = ctx.app.upgrade() {
+            push_input_map_view(&app, &ctx.lock());
+        }
+    });
+    forward!(
+        shell.on_shortcut_key_pressed,
+        ctx,
+        move |text, ctrl, shift, alt| {
+            record_settings_input();
+            let mods = Modifiers {
+                ctrl,
+                shift,
+                alt,
+                space: false,
+            };
+            let taken = ctx.lock().shortcut_key(text.as_str(), mods);
+            if let Some(app) = ctx.app.upgrade() {
+                push_input_map_view(&app, &ctx.lock());
+            }
+            taken
+        }
+    );
     forward!(shell.on_settings_section_selected, ctx, move |section| {
         record_settings_input();
         let Some(parsed) = SettingsSection::from_slug(section.as_str()) else {
@@ -5631,7 +6176,9 @@ pub fn install(
         };
         ctx.lock().select_settings_section(parsed);
         if let Some(app) = ctx.app.upgrade() {
+            push_input_map_view(&app, &ctx.lock());
             app.global::<Shell>().set_input_map_viewport_y(0.0);
+            push_appearance_lists(&app, &ctx.lock());
             app.global::<Shell>()
                 .set_settings_section(parsed.slug().into());
             push_performance_view(&app, &ctx.controller);
@@ -5651,14 +6198,14 @@ pub fn install(
             let save_error = {
                 let mut state = ctx.lock();
                 state.set_source_presentation(presentation);
-                state.appearance_save_error().map(str::to_owned)
+                state.appearance_save_error().cloned()
             };
             if let Some(app) = ctx.app.upgrade() {
                 app.global::<Shell>()
                     .set_appearance_presentation(presentation.slug().into());
-                app.global::<Shell>().set_appearance_menu_open(false);
+                push_appearance_lists(&app, &ctx.lock());
                 app.global::<Shell>()
-                    .set_appearance_save_error(save_error.unwrap_or_default().into());
+                    .set_appearance_save_error(optional_words(&app, save_error.as_ref()));
                 push_images_panel(&app, &ctx.lock());
                 repaint(&app, &ctx.controller, &ctx.canvas);
             }
@@ -5668,13 +6215,13 @@ pub fn install(
         let save_error = {
             let mut state = ctx.lock();
             state.set_reduce_motion(on);
-            state.appearance_save_error().map(str::to_owned)
+            state.appearance_save_error().cloned()
         };
         if let Some(app) = ctx.app.upgrade() {
             app.global::<Shell>().set_appearance_reduce_motion(on);
             app.global::<Theme>().set_reduce_motion(on);
             app.global::<Shell>()
-                .set_appearance_save_error(save_error.unwrap_or_default().into());
+                .set_appearance_save_error(optional_words(&app, save_error.as_ref()));
         }
         COMPARISON_WINDOW.with(|slot| {
             if let Some(window) = slot.borrow().as_ref() {
@@ -5683,14 +6230,82 @@ pub fn install(
         });
     });
     forward!(shell.on_appearance_menu_toggled, ctx, move || {
+        ctx.lock().toggle_appearance_menu();
         if let Some(app) = ctx.app.upgrade() {
-            app.global::<Shell>()
-                .set_appearance_menu_open(!app.global::<Shell>().get_appearance_menu_open());
+            push_appearance_lists(&app, &ctx.lock());
         }
     });
-    forward!(shell.on_storage_open_requested, ctx, move |row| ctx
-        .lock()
-        .open_storage_folder(&row));
+    forward!(shell.on_appearance_language_selected, ctx, move |choice| {
+        let Some(language) = crate::window_language::Language::from_slug(choice.as_str()) else {
+            return;
+        };
+        let save_error = {
+            let mut state = ctx.lock();
+            state.set_language(language);
+            state.appearance_save_error().cloned()
+        };
+        if let Some(app) = ctx.app.upgrade() {
+            push_language_row(&app, &ctx.lock());
+            push_appearance_lists(&app, &ctx.lock());
+            app.global::<Shell>()
+                .set_appearance_save_error(optional_words(&app, save_error.as_ref()));
+        }
+    });
+    forward!(shell.on_appearance_language_menu_toggled, ctx, move || {
+        ctx.lock().toggle_appearance_language_menu();
+        if let Some(app) = ctx.app.upgrade() {
+            push_appearance_lists(&app, &ctx.lock());
+        }
+    });
+    forward!(shell.on_storage_folder_edited, ctx, move |row, text| {
+        if let Some(row) = StorageFolder::from_id(&row) {
+            ctx.lock().edit_folder(row, &text);
+        }
+    });
+    forward!(shell.on_storage_folder_committed, ctx, move |row| {
+        if let Some(row) = StorageFolder::from_id(&row) {
+            ctx.lock().commit_folder(row);
+            push_storage_after_input(&ctx);
+        }
+    });
+    forward!(shell.on_storage_folder_undo_requested, ctx, move |row| {
+        if let Some(row) = StorageFolder::from_id(&row) {
+            ctx.lock().undo_folder(row);
+            push_storage_after_input(&ctx);
+        }
+    });
+    forward!(shell.on_storage_folder_choose_requested, ctx, move |row| {
+        let Some(row) = StorageFolder::from_id(&row) else {
+            return;
+        };
+        let start = ctx.lock().folder_picker_start(row);
+        let ctx = ctx.clone();
+        let window = ctx.app.clone();
+        open_dialog(&window, DialogRequest::FolderAt(start), move |answer| {
+            if let Some(folder) = chosen_path(answer) {
+                ctx.lock().choose_folder(row, folder);
+                push_storage_after_input(&ctx);
+            }
+        });
+    });
+    forward!(shell.on_folder_change_kept, ctx, move |row| {
+        if let Some(row) = StorageFolder::from_id(&row) {
+            ctx.lock().confirm_folder(row, false);
+            push_storage_after_input(&ctx);
+        }
+    });
+    forward!(shell.on_folder_change_deleted, ctx, move |row| {
+        if let Some(row) = StorageFolder::from_id(&row) {
+            ctx.lock().confirm_folder(row, true);
+            push_storage_after_input(&ctx);
+        }
+    });
+    forward!(shell.on_folder_change_cancelled, ctx, move |row| {
+        if let Some(row) = StorageFolder::from_id(&row) {
+            ctx.lock().cancel_folder(row);
+            push_storage_after_input(&ctx);
+        }
+    });
     forward!(shell.on_storage_clear_requested, ctx, move || {
         record_surface_input(InputSurface::Other);
         ctx.lock().clear_stage_cache();
@@ -5728,6 +6343,10 @@ pub fn install(
         record_surface_input(InputSurface::Other);
         ctx.lock().open_update_page();
     });
+    forward!(shell.on_source_page_requested, ctx, move || {
+        record_surface_input(InputSurface::Other);
+        ctx.lock().open_source_page();
+    });
     forward!(shell.on_performance_gpu_toggled, ctx, move |on| {
         record_surface_input(InputSurface::Other);
         ctx.lock().set_gpu_fusion(on);
@@ -5761,8 +6380,11 @@ pub fn install(
     forward!(shell.on_performance_vram_unit_selected, ctx, move |unit| {
         performance_change(&ctx.app, &ctx.controller, |c| c.set_vram_cap_unit(&unit))
     });
-    forward!(shell.on_performance_unit_dismissed, ctx, move || {
-        performance_change(&ctx.app, &ctx.controller, |c| c.close_unit_lists())
+    forward!(shell.on_settings_lists_dismissed, ctx, move || {
+        performance_change(&ctx.app, &ctx.controller, |c| c.close_settings_lists());
+        if let Some(app) = ctx.app.upgrade() {
+            push_appearance_lists(&app, &ctx.lock());
+        }
     });
     forward!(
         shell.on_diagnostics_minidumps_toggled,
@@ -5788,6 +6410,21 @@ pub fn install(
             push_diagnostics_destination(&app, &ctx.controller);
             direct_publication_scope(InputSurface::Other);
         }
+    });
+    forward!(shell.on_diagnostics_folder_requested, ctx, move || {
+        record_surface_input(InputSurface::Other);
+        let start = ctx.lock().diagnostics_folder_start();
+        let ctx = ctx.clone();
+        let window = ctx.app.clone();
+        open_dialog(&window, DialogRequest::FolderAt(start), move |answer| {
+            if let Some(folder) = chosen_path(answer) {
+                let _ = ctx.lock().choose_diagnostics_folder(folder);
+                if let Some(app) = ctx.app.upgrade() {
+                    push_diagnostics_destination(&app, &ctx.controller);
+                    direct_publication_scope(InputSurface::Other);
+                }
+            }
+        });
     });
     forward!(
         shell.on_input_map_scrollbar_pointer,
@@ -5989,7 +6626,8 @@ pub fn install(
             return;
         };
         let ctx = ctx.clone();
-        picker::request(DialogRequest::FolderAt(folder), move |answer| {
+        let window = ctx.app.clone();
+        open_dialog(&window, DialogRequest::FolderAt(folder), move |answer| {
             if let Some(folder) = chosen_path(answer) {
                 ctx.lock().live_set_output_folder(folder);
             }
@@ -6103,17 +6741,7 @@ pub fn install(
         let edit = rig_edit.clone();
         move |column, id, text| {
             edit(&mut |c| {
-                edit_column(c, &column, |e, column| {
-                    let segmented = e
-                        .fields(column)
-                        .iter()
-                        .any(|f| f.id() == id.as_str() && f.control() == Control::Segmented);
-                    if segmented {
-                        e.choose_segment(column, &id, &text);
-                    } else {
-                        e.edit_field(column, &id, &text);
-                    }
-                });
+                edit_column(c, &column, |e, column| e.edit_field(column, &id, &text));
             });
         }
     });
@@ -6139,7 +6767,7 @@ pub fn install(
                 return;
             };
             let edit = edit.clone();
-            picker::request(DialogRequest::FolderAt(start), move |answer| {
+            open_dialog(&ctx.app, DialogRequest::FolderAt(start), move |answer| {
                 if let Some(folder) = chosen_path(answer) {
                     edit(&mut |c| {
                         c.edit_rig_settings(|e| e.choose_folder(column, &id, &folder));
@@ -6199,7 +6827,7 @@ pub fn install(
     forward!(shell.on_rig_profile_chosen, ctx, move |name| {
         ctx.dispatch(|controller| {
             if let Err(err) = controller.select_rig_profile(&name) {
-                tracing::warn!("capture profile {name}: {err}");
+                tracing::warn!("capture profile {name}: {err:?}");
             }
         });
         settle_rig_input(&ctx.app, &ctx.controller);
@@ -6310,23 +6938,23 @@ pub fn install(
                     DialogRequest::Entry,
                 ),
                 Some(RefusalAction::LocateTab(id)) => {
-                    locate_from_picker(&ctx.controller, move |c, folder| {
+                    locate_from_picker(&ctx.controller, &ctx.app, move |c, folder| {
                         c.locate_frames(LocateTarget::Tab(id), folder);
                     });
                 }
-                Some(RefusalAction::Close) | None => {}
+                Some(RefusalAction::Close | RefusalAction::Acknowledge) | None => {}
             }
         }
     });
     forward!(shell.on_mismatch_open_anyway, ctx, move || {
-        ctx.lock().open_anyway();
+        ctx.dispatch(AppController::open_anyway);
         if let Some(app) = ctx.app.upgrade() {
             push_projects(&app, &ctx.controller);
             push_project_dialogs(&app, &ctx.lock());
         }
     });
     forward!(shell.on_mismatch_locate_frames, ctx, move || {
-        locate_from_picker(&ctx.controller, |c, folder| {
+        locate_from_picker(&ctx.controller, &ctx.app, |c, folder| {
             c.locate_frames(LocateTarget::Mismatch, folder);
         })
     });
@@ -6337,7 +6965,7 @@ pub fn install(
         }
     });
     forward!(shell.on_sources_missing_locate_frames, ctx, move || {
-        locate_from_picker(&ctx.controller, |c, folder| {
+        locate_from_picker(&ctx.controller, &ctx.app, |c, folder| {
             c.locate_sources_notice(folder);
         })
     });
@@ -6505,6 +7133,10 @@ pub fn install(
         ctx.dispatch(|c| c.select_checkpoint_row(i as usize))
     });
 
+    forward!(shell.on_checkpoints_fold_toggled, ctx, move || {
+        ctx.dispatch(|c| c.toggle_checkpoints_folded())
+    });
+
     forward!(shell.on_checkpoint_delete_requested, ctx, move |i| {
         ctx.dispatch(|c| c.request_checkpoint_delete(i as usize))
     });
@@ -6522,7 +7154,8 @@ pub fn install(
             record_images_input();
             let tab_id = active_tab_id(&ctx.controller);
             let (ctx, toast_timer) = (ctx.clone(), toast_timer.clone());
-            picker::request(DialogRequest::Frames, move |answer| {
+            let window = ctx.app.clone();
+            open_dialog(&window, DialogRequest::Frames, move |answer| {
                 // The frames belong to the tab that asked for them.
                 let Some(paths) = answer.filter(|_| active_tab_id(&ctx.controller) == tab_id)
                 else {
@@ -6651,6 +7284,27 @@ pub fn install(
     forward!(shell.on_rail_close_confirmed, ctx, move || {
         ctx.dispatch_gallery(AppController::rail_close_confirmed);
     });
+    forward!(shell.on_merge_cancelled, ctx, move || {
+        ctx.dispatch_gallery(AppController::cancel_merge);
+    });
+    shell.on_merge_confirmed({
+        let ctx = ctx.clone();
+        let job_timer = job_timer.clone();
+        let toast_timer = toast_timer.clone();
+        move || {
+            ctx.dispatch_gallery(|controller| {
+                // The scan reports back through `ImportReady`.
+                controller.confirm_merge();
+            });
+            poll_if_work_pending(
+                &ctx.app,
+                &ctx.controller,
+                &ctx.canvas,
+                &job_timer,
+                &toast_timer,
+            );
+        }
+    });
     forward!(shell.on_close_guard_cancelled, ctx, move || {
         ctx.dispatch_gallery(|controller| {
             controller.close_guard_cancelled();
@@ -6696,9 +7350,9 @@ pub fn install(
             controller.toggle_calculator();
         });
     });
-    forward!(shell.on_calculator_optics_chosen, ctx, move |label| {
+    forward!(shell.on_calculator_optics_chosen, ctx, move |variant| {
         ctx.dispatch_gallery(|controller| {
-            controller.calculator_set_optics(label.as_str());
+            controller.calculator_set_optics(variant.as_str());
         });
     });
     forward!(shell.on_calculator_field_edited, ctx, move |slot, text| {
@@ -6786,6 +7440,15 @@ pub fn install(
             controller.request_close(i as usize);
         })
     });
+    forward!(
+        shell.on_projects_card_drag_pointer,
+        ctx,
+        move |i, kind, x, y| {
+            ctx.dispatch_gallery(|controller| {
+                controller.card_drag_pointer(i as usize, pointer_kind(kind), x, y);
+            })
+        }
+    );
     // `Run again` re-runs that one card's own kept request off the worker
     // thread the same way `fuse-requested`/`retry-requested` do; `Locate
     // frames…` needs the folder picker, which only this event-loop-thread
@@ -6802,7 +7465,7 @@ pub fn install(
                     record_gallery_input();
                     let tab_id = ctx.lock().tab_id_at(i);
                     if let Some(tab_id) = tab_id {
-                        locate_from_picker(&ctx.controller, move |c, folder| {
+                        locate_from_picker(&ctx.controller, &ctx.app, move |c, folder| {
                             c.locate_frames(LocateTarget::Tab(tab_id), folder);
                         });
                     }
@@ -6967,7 +7630,11 @@ pub fn settle_source_previews(app: &AppWindow, controller: &Arc<Mutex<AppControl
 
 /// Pushes Resume's list of unfinished runs.
 fn push_resume_list(app: &AppWindow, controller: &AppController) {
-    let rows = controller.resume_list();
+    let rows: Vec<(String, String, String)> = controller
+        .resume_list()
+        .into_iter()
+        .map(|(when, key, progress)| (when, key, texts::render(app, &progress)))
+        .collect();
     let [titles, keys, notes] = columns(&rows);
     app.global::<Shell>().set_resume_list_titles(titles);
     app.global::<Shell>().set_resume_list_keys(keys);
@@ -6982,35 +7649,47 @@ fn push_resume_list(app: &AppWindow, controller: &AppController) {
 /// own state -- every place any of the three can newly show or close.
 fn push_project_dialogs(app: &AppWindow, controller: &AppController) {
     match controller.mismatch_copy() {
-        Some((_, body, file_name)) => {
+        Some((body, file_name)) => {
             app.global::<Shell>().set_mismatch_context(file_name.into());
-            app.global::<Shell>().set_mismatch_body(body.into());
+            app.global::<Shell>()
+                .set_mismatch_body(crate::texts::render(app, &body).into());
             app.global::<Shell>().set_mismatch_open(true);
         }
         None => app.global::<Shell>().set_mismatch_open(false),
     }
     match controller.sources_notice() {
-        Some((_, body, file_name)) => {
+        Some((body, file_name)) => {
             app.global::<Shell>()
                 .set_sources_missing_context(file_name.into());
-            app.global::<Shell>().set_sources_missing_body(body.into());
+            app.global::<Shell>()
+                .set_sources_missing_body(crate::texts::render(app, &body).into());
             app.global::<Shell>().set_sources_missing_open(true);
         }
         None => app.global::<Shell>().set_sources_missing_open(false),
     }
     app.global::<Shell>()
-        .set_refusal_title(controller.refusal_title().unwrap_or_default().into());
+        .set_refusal_title(optional_words(app, controller.refusal_title()));
     app.global::<Shell>()
-        .set_refusal_body(controller.last_refusal().unwrap_or_default().into());
+        .set_refusal_body(optional_words(app, controller.last_refusal()));
     let (dismiss, confirm) = match controller.refusal_action() {
-        Some(RefusalAction::PickFolder) => ("Cancel", "Choose another folder…"),
-        Some(RefusalAction::LocateTab(_)) => ("Cancel", "Find frames…"),
-        Some(RefusalAction::Close) | None => ("Close", ""),
+        Some(RefusalAction::PickFolder) => {
+            (TextKey::RefusalCancel, Some(TextKey::RefusalChooseFolder))
+        }
+        Some(RefusalAction::LocateTab(_)) => (TextKey::RefusalCancel, Some(TextKey::FindFrames)),
+        Some(RefusalAction::Close) | None => (TextKey::RefusalClose, None),
+        Some(RefusalAction::Acknowledge) => (TextKey::RefusalOk, None),
     };
+    let word = |key| crate::texts::render(app, &Text::new(key));
     app.global::<Shell>()
-        .set_refusal_dismiss_label(dismiss.into());
+        .set_refusal_dismiss_label(word(dismiss).into());
     app.global::<Shell>()
-        .set_refusal_confirm_label(confirm.into());
+        .set_refusal_confirm_label(confirm.map(word).unwrap_or_default().into());
+    app.global::<Shell>()
+        .set_refusal_dismiss_tooltip(crate::texts::button_tooltip(app, Some(dismiss)));
+    app.global::<Shell>()
+        .set_refusal_confirm_tooltip(crate::texts::button_tooltip(app, confirm));
+    app.global::<Shell>()
+        .set_refusal_closable(controller.refusal_action() == Some(RefusalAction::Acknowledge));
 }
 
 /// Pushes the export modal's own state -- every place it can newly open,
@@ -7020,7 +7699,7 @@ pub fn push_export_dialog(app: &AppWindow, controller: &AppController) {
     app.global::<Shell>()
         .set_export_open(controller.export_open());
     app.global::<Shell>()
-        .set_export_context(controller.export_copy().unwrap_or_default().into());
+        .set_export_context(optional_words(app, controller.export_copy()));
     app.global::<Shell>()
         .set_export_stage(controller.export_stage().into());
     app.global::<Shell>()
@@ -7028,7 +7707,7 @@ pub fn push_export_dialog(app: &AppWindow, controller: &AppController) {
     let lines: Vec<slint::SharedString> = controller
         .export_refusal_lines()
         .iter()
-        .map(|line| line.as_str().into())
+        .map(|line| crate::texts::render(app, line).into())
         .collect();
     app.global::<Shell>()
         .set_export_refusal_lines(slint::ModelRc::new(slint::VecModel::from(lines)));
@@ -7061,9 +7740,20 @@ pub fn push_export_view(app: &AppWindow, view: &crate::export_settings::ExportVi
     app.global::<Shell>()
         .set_export_format_selected(view.selected.as_str().into());
     app.global::<Shell>()
-        .set_export_settings_heading(view.heading.as_str().into());
+        .set_export_settings_heading(crate::texts::render(app, &view.heading).into());
     app.global::<Shell>()
-        .set_export_settings_note(view.note.as_str().into());
+        .set_export_settings_note(crate::texts::render(app, &view.note).into());
+    let labels: Vec<String> = view
+        .labels
+        .iter()
+        .map(|(schema, id, english)| {
+            crate::texts::param_label(app, schema, id, english).to_string()
+        })
+        .collect();
+    app.global::<Shell>().set_export_labels(retained_strings(
+        Some(app.global::<Shell>().get_export_labels()),
+        &labels,
+    ));
     let existing = app.global::<Shell>().get_export_rows();
     let rows: Vec<ExportRowView> = view
         .rows
@@ -7071,9 +7761,11 @@ pub fn push_export_view(app: &AppWindow, view: &crate::export_settings::ExportVi
         .enumerate()
         .map(|(i, row)| {
             let live = existing.row_data(i);
+            let row = word_row(app, row);
             ExportRowView {
                 id: row.id.as_str().into(),
                 label: row.label.as_str().into(),
+                help: row.help.as_str().into(),
                 value_text: row.value_text.as_str().into(),
                 fraction: row.fraction,
                 choices: retained_strings(live.as_ref().map(|r| r.choices.clone()), &row.choices),
@@ -7195,9 +7887,6 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
             controller.lock().unwrap().finish_check_now(outcome);
             push_update_controls_view(app, controller);
         }
-        // The three entry-path events. `EntryRefused`'s
-        // message is already rendered by `AppController::refuse`, never
-        // formatted here.
         ShellEvent::ProjectsChanged => {
             push_projects(app, controller);
             push_project_dialogs(app, &controller.lock().unwrap());
@@ -7207,7 +7896,7 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
         ShellEvent::TabScrollChanged => push_tab_scroll(app, &controller.lock().unwrap()),
         ShellEvent::QuestionRaised(question) => push_question(app, &question),
         ShellEvent::MismatchRaised => push_project_dialogs(app, &controller.lock().unwrap()),
-        ShellEvent::EntryRefused(_) => {
+        ShellEvent::EntryRefused => {
             app.global::<Shell>().set_refusal_open(true);
             push_project_dialogs(app, &controller.lock().unwrap());
         }
@@ -7232,6 +7921,8 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
         }
         ShellEvent::ImagesChanged => {
             let controller = controller.lock().unwrap();
+            // Fuse needs two frames.
+            push_job(app, &controller.job_view());
             push_images_panel(app, &controller);
             push_analytics_selection(app, &controller);
         }
@@ -7356,19 +8047,48 @@ fn perform(app: &AppWindow, controller: &Arc<Mutex<AppController>>, event: Shell
         // the refusal dialog through `settle_locate`'s own
         // `refuse_message`, which raises its own `EntryRefused` event.
         ShellEvent::LocateReady => {
-            let mut controller = controller.lock().unwrap();
-            controller.settle_locate();
-            push_projects_overlay(app, &controller);
-            push_project_dialogs(app, &controller);
-            // A refused export waiting on this same verification may
-            // have just been retried (`AppController::retry_export`).
-            push_export_dialog(app, &controller);
+            {
+                let mut controller = controller.lock().unwrap();
+                controller.settle_locate();
+                push_projects_overlay(app, &controller);
+                push_project_dialogs(app, &controller);
+                // A refused export waiting on this same verification may
+                // have just been retried (`AppController::retry_export`).
+                push_export_dialog(app, &controller);
+            }
+            // The frames it opened or relocated reach the panes on a repaint.
+            if let Some(canvas) = window_canvas() {
+                repaint(app, controller, &canvas);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn a_question_over_mixed_file_kinds_reaches_the_window() {
+        crate::window_language::init_test_window();
+        let app = super::AppWindow::new().unwrap();
+        for mixed_kinds in [true, false] {
+            super::push_question(
+                &app,
+                &super::GroupingQuestion {
+                    root: std::path::PathBuf::new(),
+                    stack_sizes: vec![1, 1],
+                    kinds: vec!["manual", "manual"],
+                    project_count: 2,
+                    mixed_kinds,
+                },
+            );
+            assert_eq!(
+                app.global::<Shell>().get_question_mixed_kinds(),
+                mixed_kinds
+            );
+        }
+    }
+
     use focusforge_ui::Shell;
     use slint::ComponentHandle as _;
     use std::cell::RefCell;
@@ -7749,7 +8469,7 @@ mod tests {
             return;
         }
 
-        i_slint_backend_testing::init_no_event_loop();
+        crate::window_language::init_test_window();
         enable_trace_accounting();
 
         let app = super::AppWindow::new().unwrap();
@@ -7834,7 +8554,7 @@ mod tests {
             return;
         }
 
-        i_slint_backend_testing::init_no_event_loop();
+        crate::window_language::init_test_window();
         enable_trace_accounting();
 
         let app = super::AppWindow::new().unwrap();
@@ -7952,7 +8672,7 @@ mod tests {
 
     impl DragRig {
         fn new() -> Self {
-            i_slint_backend_testing::init_no_event_loop();
+            crate::window_language::init_test_window();
             let app = super::AppWindow::new().unwrap();
             let controller = Arc::new(Mutex::new(AppController::new()));
             let canvas = Rc::new(RefCell::new(super::Canvas::default()));
@@ -8098,6 +8818,94 @@ mod tests {
     }
 
     #[test]
+    fn images_changed_moves_fuse_with_the_frame_count() {
+        crate::window_language::init_test_window();
+        let app = super::AppWindow::new().unwrap();
+        let mut controller = AppController::new();
+        let frames = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mantis-64/frames");
+        if let Some(load) = controller.open_paths(&[frames]) {
+            load.join().expect("the load worker did not panic");
+        }
+        controller.settle_open().expect("the fixture load settles");
+        super::push_job(&app, &controller.job_view());
+        assert!(app.global::<Shell>().get_fuse_enabled());
+        while controller.fuse_enabled() {
+            controller.remove_frame(1);
+        }
+
+        let controller = Arc::new(Mutex::new(controller));
+        super::perform(&app, &controller, ShellEvent::ImagesChanged);
+
+        assert!(!app.global::<Shell>().get_fuse_enabled());
+    }
+
+    #[test]
+    fn a_refused_merge_pops_up_with_ok_and_a_close_control() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        use slint::platform::WindowEvent;
+
+        crate::window_language::init_test_window();
+        let app = super::AppWindow::new().unwrap();
+        app.window().set_size(slint::PhysicalSize::new(1100, 700));
+        let mut controller = AppController::new();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        for folder in ["mantis-64/frames", "panasonic-lx7-rw2"] {
+            if let Some(load) = controller.open_paths(&[fixtures.join(folder)]) {
+                load.join().expect("the load worker did not panic");
+            }
+            controller.settle_open().expect("the fixture load settles");
+        }
+        controller.toggle_projects_overlay();
+        let controller = Arc::new(Mutex::new(controller));
+        let _installed = super::install(
+            &app,
+            controller.clone(),
+            std::rc::Rc::new(std::cell::RefCell::new(super::Canvas::default())),
+            std::rc::Rc::new(std::cell::RefCell::new(None)),
+        );
+        let settle =
+            || i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
+        let click = |control: &str| {
+            let shown: Vec<_> = ElementHandle::find_by_accessible_label(&app, control)
+                .filter(|element| element.accessible_role() == Some(AccessibleRole::Button))
+                .collect();
+            assert_eq!(shown.len(), 1, "{control}");
+            let (origin, size) = (shown[0].absolute_position(), shown[0].size());
+            let position = slint::LogicalPosition::new(
+                origin.x + size.width / 2.0,
+                origin.y + size.height / 2.0,
+            );
+            let button = slint::platform::PointerEventButton::Left;
+            for event in [
+                WindowEvent::PointerMoved { position },
+                WindowEvent::PointerPressed { position, button },
+                WindowEvent::PointerReleased { position, button },
+            ] {
+                app.window().dispatch_event(event);
+            }
+        };
+
+        for control in ["OK", "Close dialog", "Escape"] {
+            controller.lock().unwrap().request_merge(1, 0);
+            super::perform(&app, &controller, ShellEvent::EntryRefused);
+            settle();
+            if control == "Escape" {
+                app.window().dispatch_event(WindowEvent::KeyPressed {
+                    text: slint::platform::Key::Escape.into(),
+                });
+            } else {
+                click(control);
+            }
+            settle();
+
+            let controller = controller.lock().unwrap();
+            assert!(!controller.modal_open(), "{control}");
+            assert!(controller.projects_overlay_open(), "{control}");
+            assert!(!app.global::<Shell>().get_refusal_open(), "{control}");
+        }
+    }
+
+    #[test]
     fn detached_pane_keeps_unchanged_message_lines() {
         use slint::Model as _;
 
@@ -8149,6 +8957,74 @@ mod tests {
         super::hide_comparison();
     }
 
+    /// Both ways of accepting a project whose frames changed show its source
+    /// frame and saved result at once, as selecting its tab does.
+    #[test]
+    fn accepting_a_changed_project_fills_both_panes() {
+        const NAME: &str = "bridge::tests::accepting_a_changed_project_fills_both_panes";
+        if runs_in_child(NAME) {
+            return;
+        }
+        let rig = DragRig::new();
+        let frames = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mantis-64/frames");
+        let open = |path: &Path| {
+            let mut controller = rig.controller.lock().unwrap();
+            if let Some(load) = controller.open_paths(&[path.to_path_buf()]) {
+                load.join().expect("the load worker did not panic");
+            }
+            controller.settle_open().expect("the load settles");
+        };
+        open(&frames);
+        let shell = rig.app.global::<Shell>();
+        for find_frames in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let originals = dir.path().join("originals");
+            std::fs::create_dir(&originals).unwrap();
+            let sources = ["changed-00.tif", "changed-01.tif"].map(|name| {
+                std::fs::copy(frames.join("00.tif"), originals.join(name)).unwrap();
+                std::fs::copy(frames.join("00.tif"), dir.path().join(name)).unwrap();
+                dir.path().join(name)
+            });
+            let project = crate::controller::tests::seal_project_with_sources(dir.path(), &sources);
+            std::fs::copy(frames.join("01.tif"), &sources[1]).unwrap();
+
+            shell.invoke_tab_selected(0);
+            assert_eq!(shell.get_frame_label(), "00.tif");
+            assert!(rig.canvas.borrow().tab().is_none(), "an unfused stack");
+            open(&project);
+            assert!(rig.controller.lock().unwrap().pending_mismatch().is_some());
+            if find_frames {
+                let verify = rig
+                    .controller
+                    .lock()
+                    .unwrap()
+                    .locate_frames(crate::entry::LocateTarget::Mismatch, originals);
+                verify
+                    .expect("the folder check starts")
+                    .join()
+                    .expect("the folder check did not panic");
+                super::perform(&rig.app, &rig.controller, ShellEvent::LocateReady);
+            } else {
+                shell.invoke_mismatch_open_anyway();
+            }
+
+            assert_eq!(
+                shell.get_frame_label(),
+                "changed-00.tif",
+                "source pane, find_frames={find_frames}"
+            );
+            // The saved result renders on a worker, whose completion repaints.
+            while !rig.controller.lock().unwrap().settle_checkpoint_render() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            super::perform(&rig.app, &rig.controller, ShellEvent::CheckpointRenderReady);
+            assert!(
+                rig.canvas.borrow().tab().is_some(),
+                "result pane, find_frames={find_frames}"
+            );
+        }
+    }
+
     #[test]
     fn detached_window_shows_the_live_stack_card_and_docks_back() {
         use i_slint_backend_testing::{ElementHandle, ElementQuery};
@@ -8184,8 +9060,12 @@ mod tests {
             window
                 .window()
                 .set_size(slint::LogicalSize::new(820.0, 600.0));
+            let title = match pane {
+                PaneSource::Frame => "Waiting for the first frame",
+                PaneSource::Composite => "The composite builds up here",
+            };
             let shows_card = || {
-                ElementHandle::find_by_accessible_label(&*window, "No frames yet")
+                ElementHandle::find_by_accessible_label(&*window, title)
                     .next()
                     .is_some()
             };
@@ -8292,7 +9172,7 @@ mod tests {
         if runs_in_child(NAME) {
             return;
         }
-        i_slint_backend_testing::init_no_event_loop();
+        crate::window_language::init_test_window();
         let app = super::AppWindow::new().unwrap();
         let config = tempfile::tempdir().expect("temporary folder");
         let stored = focusforge_capture::profile::Profile {
@@ -8318,12 +9198,10 @@ mod tests {
         controller.edit_rig_settings(|editor| editor.edit_name("renamed"));
         super::push_rig(&app, &controller);
         let renamed = app.global::<Shell>().get_rig_editor();
-        let reason = controller
-            .rig()
-            .save_refusal()
-            .expect("a rename is refused during a capture");
-        assert!(reason.starts_with("Capture running."), "{reason}");
-        assert_eq!(renamed.footer.as_str(), reason);
+        assert_eq!(
+            renamed.footer.as_str(),
+            "Capture running. Save under the same name."
+        );
         assert!(!renamed.footer_failed, "a refusal is no save failure");
         assert!(!renamed.can_save);
     }
@@ -8336,7 +9214,7 @@ mod tests {
         if runs_in_child(NAME) {
             return;
         }
-        i_slint_backend_testing::init_no_event_loop();
+        crate::window_language::init_test_window();
         let app = super::AppWindow::new().unwrap();
         let config = tempfile::tempdir().expect("temporary folder");
         let stored = focusforge_capture::profile::Profile {
@@ -8384,7 +9262,7 @@ mod tests {
         if runs_in_child(NAME) {
             return;
         }
-        i_slint_backend_testing::init_no_event_loop();
+        crate::window_language::init_test_window();
         let app = super::AppWindow::new().unwrap();
         let config = tempfile::tempdir().expect("temporary folder");
         let stored = focusforge_capture::profile::Profile {
@@ -8471,7 +9349,7 @@ mod tests {
         if runs_in_child(NAME) {
             return;
         }
-        i_slint_backend_testing::init_no_event_loop();
+        crate::window_language::init_test_window();
         let app = super::AppWindow::new().unwrap();
         let config = tempfile::tempdir().expect("temporary folder");
         let stored = focusforge_capture::profile::Profile {

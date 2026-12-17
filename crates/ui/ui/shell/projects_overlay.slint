@@ -1,79 +1,62 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // The projects overlay: everything below the tab strip while it is open --
-// a header band, the file-level rail and the gallery of cards.
+// a header, the file-level rail and the gallery of cards.
 
-import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
 import { FFAppear } from "../components/ff_appear.slint";
+import { FFDivider } from "../components/ff_divider.slint";
+import { FFOverlayFrame } from "../components/ff_overlay_frame.slint";
 import { FFProjectsGallery } from "projects_overlay/gallery.slint";
 import { FFProjectsRail } from "projects_overlay/rail.slint";
 import { Shell } from "../shell_state.slint";
 
 export component FFProjectsOverlay inherits FFAppear {
     out property <length> gallery-width: gallery.viewport-width;
-    out property <length> gallery-x: gallery.x;
-    out property <length> gallery-y: gallery.y;
+
+    // The frame's body: `parent.height` of its children is the frame's own.
+    property <length> body-height: frame.height - frame.header-height - 1px;
 
     shown: Shell.projects-overlay-open;
     fade-out: true;
     slide: true;
 
-    // The surface sits inside the sliding content so it moves with it.
-    Rectangle {
-        background: Theme.surface-base;
-    }
-
     // Swallows a click or scroll over any background left exposed by the
-    // header, rail and gallery below -- `rail`/`gallery` sit above this in
-    // the tree and keep their own hits.
+    // rail and gallery above it, which keep their own hits.
     TouchArea {
         width: 100%;
         height: 100%;
         scroll-event(e) => { accept }
     }
 
-    header := Rectangle {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: 60px;
+    frame := FFOverlayFrame {
+        title: @tr("Projects overlay, title" => "Projects");
+        note: @tr("Projects overlay, header note" => "Esc closes");
+        closable: false;
+        base-ground: true;
+        footer-height: 0px;
+        header-height: ShellGeometry.projects-header-height;
+        title-inset: ShellGeometry.projects-header-inset;
 
-        Text {
-            text: "Projects";
-            x: 24px;
-            y: (parent.height - self.height) / 2;
-            color: Theme.text-primary;
-            font-size: Theme.text-title.size;
-            font-weight: Theme.text-title.weight;
-        }
-        Rectangle {
+        rail := FFProjectsRail {
             x: 0px;
-            y: parent.height - 1px;
-            width: parent.width;
-            height: 1px;
-            background: Theme.border-default;
+            y: 0px;
+            width: ShellGeometry.projects-rail-width;
+            height: root.body-height;
         }
-    }
 
-    rail := FFProjectsRail {
-        x: 0px;
-        y: 60px;
-        width: 300px;
-        height: parent.height - 60px;
-    }
+        FFDivider {
+            x: rail.x + rail.width;
+            y: rail.y;
+            width: ShellGeometry.projects-rail-rule-width;
+            height: rail.height;
+        }
 
-    Rectangle {
-        x: rail.x + rail.width - 1px;
-        y: rail.y;
-        width: 1px;
-        height: rail.height;
-        background: Theme.border-default;
-    }
-
-    gallery := FFProjectsGallery {
-        x: 300px;
-        y: 60px;
-        width: parent.width - 300px;
-        height: parent.height - 60px;
+        gallery := FFProjectsGallery {
+            x: rail.x + rail.width + ShellGeometry.projects-rail-rule-width;
+            y: 0px;
+            width: parent.width - rail.width - ShellGeometry.projects-rail-rule-width;
+            height: root.body-height;
+        }
     }
 }

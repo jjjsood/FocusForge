@@ -3,7 +3,8 @@
 // A dimension span: a 1 px line with a tick at each end and a caption of
 // muted labels and primary values, centred in a gap of the line on the
 // ground it sits over, or after the span's end with `caption-outside`. With
-// no caption it is the bare span.
+// no caption it is the bare span. A caption after the span that does not fit
+// its `room` puts the value on the line under the label.
 
 import { Theme } from "../theme.slint";
 
@@ -16,6 +17,21 @@ export component FFDimensionMark inherits Rectangle {
     in property <bool> caption-outside: false;
     // An open bracket: the line along the top, the ticks hanging from it.
     in property <bool> bracket: false;
+
+    // The width a caption after the span may use, from its start; 0 is unlimited.
+    in property <length> room: 0px;
+    // Whether a caption wider than `room` may stack its value under the label.
+    in property <bool> may-stack: true;
+    // How far the caption's widest line exceeds `room`.
+    @testable out property <length> text-overflow: root.room > 0px
+        ? max(0px, (root.stacked ? max(label-text.preferred-width, value-text.preferred-width) : root.natural-width) - root.room)
+        : 0px;
+
+    property <length> natural-width: label-text.preferred-width + Theme.space-2 + value-text.preferred-width
+        + (root.label2 != "" ? 2 * Theme.space-2 + label2-text.preferred-width + value2-text.preferred-width : 0px);
+    property <bool> stacked: root.caption-outside && root.may-stack && root.label2 == ""
+        && root.room > 0px && root.natural-width > root.room;
+    property <length> caption-x: root.caption-outside ? root.width + Theme.space-2 : (root.width - root.natural-width) / 2;
 
     height: Theme.space-4;
 
@@ -39,41 +55,45 @@ export component FFDimensionMark inherits Rectangle {
     }
     if root.label != "" || root.value != "": Rectangle {
         x: root.caption-outside ? root.width + Theme.space-2 : (root.width - self.width) / 2;
-        width: caption.preferred-width + (root.caption-outside ? 0px : 2 * Theme.space-2);
+        width: root.natural-width + (root.caption-outside ? 0px : 2 * Theme.space-2);
         height: 100%;
         background: root.caption-outside ? transparent : Theme.surface-canvas;
-
-        caption := HorizontalLayout {
-            spacing: Theme.space-2;
-            alignment: center;
-            Text {
-                text: root.label;
-                color: Theme.text-muted;
-                font-size: Theme.text-body.size;
-                font-weight: Theme.text-body.weight;
-                vertical-alignment: center;
-            }
-            Text {
-                text: root.value;
-                color: Theme.text-primary;
-                font-size: Theme.text-value.size;
-                font-weight: Theme.text-value.weight;
-                vertical-alignment: center;
-            }
-            if root.label2 != "": Text {
-                text: root.label2;
-                color: Theme.text-muted;
-                font-size: Theme.text-body.size;
-                font-weight: Theme.text-body.weight;
-                vertical-alignment: center;
-            }
-            if root.label2 != "": Text {
-                text: root.value2;
-                color: Theme.text-primary;
-                font-size: Theme.text-value.size;
-                font-weight: Theme.text-value.weight;
-                vertical-alignment: center;
-            }
-        }
+    }
+    label-text := Text {
+        x: root.caption-x;
+        height: root.height;
+        text: root.label;
+        color: Theme.text-muted;
+        font-size: Theme.text-body.size;
+        font-weight: Theme.text-body.weight;
+        vertical-alignment: center;
+    }
+    value-text := Text {
+        x: root.stacked ? root.caption-x : root.caption-x + label-text.preferred-width + Theme.space-2;
+        y: root.stacked ? root.height : 0px;
+        height: root.height;
+        text: root.value;
+        color: Theme.text-primary;
+        font-size: Theme.text-value.size;
+        font-weight: Theme.text-value.weight;
+        vertical-alignment: center;
+    }
+    label2-text := Text {
+        x: value-text.x + value-text.preferred-width + Theme.space-2;
+        height: root.height;
+        text: root.label2;
+        color: Theme.text-muted;
+        font-size: Theme.text-body.size;
+        font-weight: Theme.text-body.weight;
+        vertical-alignment: center;
+    }
+    value2-text := Text {
+        x: label2-text.x + label2-text.preferred-width + Theme.space-2;
+        height: root.height;
+        text: root.label2 != "" ? root.value2 : "";
+        color: Theme.text-primary;
+        font-size: Theme.text-value.size;
+        font-weight: Theme.text-value.weight;
+        vertical-alignment: center;
     }
 }

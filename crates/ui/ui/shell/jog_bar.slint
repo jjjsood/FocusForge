@@ -21,64 +21,78 @@ export component FFJogBar inherits Rectangle {
     bar := FFFloatingBar {
         width: self.preferred-width;
         x: (root.width - self.width) / 2;
-        y: root.height - ShellGeometry.pane-gutter - Theme.space-3 - self.height;
+        y: root.height - ShellGeometry.pane-inset - ShellGeometry.pane-chrome-inset - self.height;
 
-        HorizontalLayout {
-            spacing: Theme.space-1;
-            FFButton {
-                height: ShellGeometry.field-height;
-                text: "Back";
-                has-icon: true;
-                icon-source: @image-url("../../../../assets/icons/chevrons-left.svg");
-                enabled: Shell.jog-bar.idle;
-                clicked => { Shell.jog-back-pressed(); }
-            }
-            FFButton {
-                height: ShellGeometry.field-height;
-                text: "Forward";
-                has-icon: true;
-                icon-source: @image-url("../../../../assets/icons/chevrons-right.svg");
-                enabled: Shell.jog-bar.idle;
-                clicked => { Shell.jog-forward-pressed(); }
-            }
+        FFButton {
+            bar: true;
+            height: ShellGeometry.field-height;
+            text: @tr("Jog bar, button" => "Back");
+            tooltip: @tr("Jog bar, button tooltip" => "Move the focus one step back");
+            tooltip-detail: Shell.jog-bar.fine ? Shell.jog-back-fine-shortcut : Shell.jog-back-shortcut;
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/chevrons-left.svg");
+            enabled: Shell.jog-bar.idle;
+            clicked => { Shell.jog-back-pressed(); }
+        }
+        FFButton {
+            bar: true;
+            height: ShellGeometry.field-height;
+            text: @tr("Jog bar, button" => "Forward");
+            tooltip: @tr("Jog bar, button tooltip" => "Move the focus one step forward");
+            tooltip-detail: Shell.jog-bar.fine ? Shell.jog-forward-fine-shortcut : Shell.jog-forward-shortcut;
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/chevrons-right.svg");
+            enabled: Shell.jog-bar.idle;
+            clicked => { Shell.jog-forward-pressed(); }
         }
         FFSegmented {
-            pill: true;
+            chip: true;
+            tooltip: @tr("Jog bar, step size tooltip" => "Step size of Back and Forward");
             disabled: !Shell.jog-bar.idle;
             segments: [Shell.jog-bar.coarse-label, Shell.jog-bar.fine-label];
             selected: Shell.jog-bar.fine ? Shell.jog-bar.fine-label : Shell.jog-bar.coarse-label;
             segment-selected(label) => { Shell.jog-fine-chosen(label == Shell.jog-bar.fine-label); }
         }
         mode-field := FFMenu {
-            width: 68px;
-            name: "Mode";
-            label: Shell.jog-bar.goto-mode ? "Go to" : "Set";
+            bar: true;
+            chevron-inset: ShellGeometry.bar-menu-chevron-inset;
+            width: max(68px, self.closed-width);
+            choices: [@tr("Jog bar, mode" => "Set"), @tr("Jog bar, mode" => "Go to")];
+            name: @tr("Jog bar, mode menu name" => "Mode");
+            tooltip: @tr("Jog bar, mode menu tooltip" => "Set: Start and End mark the position. Go to: they move there");
+            label: Shell.jog-bar.goto-mode ? @tr("Jog bar, mode" => "Go to") : @tr("Jog bar, mode" => "Set");
             disabled: !Shell.jog-bar.idle;
-            ring-when-open: false;
             open: Shell.jog-bar.menu-open;
             external-list: true;
             toggled => { Shell.jog-mode-menu-toggled(); }
         }
-        HorizontalLayout {
-            spacing: Theme.space-1;
-            FFButton {
-                height: ShellGeometry.field-height;
-                text: "Start";
-                enabled: Shell.jog-bar.start-enabled;
-                current: Shell.jog-bar.start-current;
-                clicked => { Shell.jog-start-pressed(); }
-            }
-            FFButton {
-                height: ShellGeometry.field-height;
-                text: "End";
-                enabled: Shell.jog-bar.end-enabled;
-                current: Shell.jog-bar.end-current;
-                clicked => { Shell.jog-end-pressed(); }
-            }
+        FFButton {
+            bar: true;
+            height: ShellGeometry.field-height;
+            text: @tr("Jog bar, button" => "Start");
+            tooltip: Shell.jog-bar.goto-mode ? @tr("Jog bar, button tooltip" => "Move to the start")
+                : @tr("Jog bar, button tooltip" => "Make this position the start");
+            enabled: Shell.jog-bar.start-enabled;
+            current: Shell.jog-bar.start-current;
+            clicked => { Shell.jog-start-pressed(); }
         }
         FFButton {
+            bar: true;
             height: ShellGeometry.field-height;
-            text: "Stop";
+            text: @tr("Jog bar, button" => "End");
+            tooltip: Shell.jog-bar.goto-mode ? @tr("Jog bar, button tooltip" => "Move to the end")
+                : @tr("Jog bar, button tooltip" => "Make this position the end");
+            enabled: Shell.jog-bar.end-enabled;
+            current: Shell.jog-bar.end-current;
+            clicked => { Shell.jog-end-pressed(); }
+        }
+        FFButton {
+            bar: true;
+            kind: "quiet";
+            height: ShellGeometry.field-height;
+            text: @tr("Jog bar, button" => "Stop");
+            tooltip: @tr("Jog bar, button tooltip" => "Stop the motion, capture or search");
+            tooltip-detail: Shell.jog-stop-shortcut;
             has-icon: true;
             icon-source: @image-url("../../../../assets/icons/square.svg");
             enabled: Shell.jog-bar.moving || Shell.jog-bar.sweeping;
@@ -89,17 +103,17 @@ export component FFJogBar inherits Rectangle {
     FFUnfold {
         x: bar.x + mode-field.x;
         y: bar.y - Theme.space-1 - self.height;
-        width: 160px;
+        width: max(160px, mode-list.needed-width);
         shown: Shell.jog-bar.menu-open;
         upward: true;
 
-        FFMenuList {
+        mode-list := FFMenuList {
             check-leading: true;
             show-choice-ids: false;
-            choices: ["Set", "Go to"];
+            choices: [@tr("Jog bar, mode" => "Set"), @tr("Jog bar, mode" => "Go to")];
             choice-ids: ["set", "goto"];
             selected: Shell.jog-bar.goto-mode ? "goto" : "set";
-            choice-notes: ["", Shell.jog-bar.goto-available ? "" : "set start or end first"];
+            choice-notes: ["", Shell.jog-bar.goto-available ? "" : @tr("Jog bar, mode list note" => "set start or end first")];
             disabled-choices: [false, !Shell.jog-bar.goto-available];
             option-selected(id) => { Shell.jog-mode-chosen(id); }
         }

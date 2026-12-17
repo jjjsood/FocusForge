@@ -8,14 +8,17 @@
 pub mod bundle;
 mod crash;
 pub mod crash_notice;
+pub mod folders;
 mod native;
 mod ring;
 mod rotating;
 #[cfg(feature = "trace")]
 mod trace;
 
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing_subscriber::filter::{LevelFilter, Targets};
@@ -46,30 +49,103 @@ pub const MIRRORED_OUTPUT_TARGET: &str = "focusforge::mirrored_output";
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 const KEEP_ROTATED: u32 = 5;
 
-/// `<FOCUSFORGE_DATA_DIR>/focusforge` when that variable is set, else the
-/// platform's own per-user data directory for `focusforge`.
+/// The data directory: [`data_dir_in`] for `FOCUSFORGE_DATA_DIR` and the
+/// running executable's [`portable_root`].
 pub fn data_dir_from_env() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("FOCUSFORGE_DATA_DIR") {
-        return Some(PathBuf::from(dir).join("focusforge"));
-    }
-    directories::ProjectDirs::from("", "", "focusforge").map(|d| d.data_dir().to_path_buf())
+    data_dir_in(
+        std::env::var_os("FOCUSFORGE_DATA_DIR"),
+        portable_root().as_deref(),
+    )
 }
 
-/// `<FOCUSFORGE_CONFIG_DIR>/focusforge` when that variable is set, else the
-/// platform's own per-user configuration directory for `focusforge` -- the
-/// directory the graphical shell keeps its input map in.
+/// The configuration directory: [`config_dir_in`] for
+/// `FOCUSFORGE_CONFIG_DIR` and the running executable's [`portable_root`].
 pub fn config_dir_from_env() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("FOCUSFORGE_CONFIG_DIR") {
+    config_dir_in(
+        std::env::var_os("FOCUSFORGE_CONFIG_DIR"),
+        portable_root().as_deref(),
+    )
+}
+
+/// The folder `FOCUSFORGE_CONFIG_DIR` names (`<env>/focusforge`), or `None`
+/// when the variable is unset.
+pub fn config_dir_from_variable() -> Option<PathBuf> {
+    config_dir_in(Some(std::env::var_os("FOCUSFORGE_CONFIG_DIR")?), None)
+}
+
+/// `<env>/focusforge` when `env` is set, else `<portable>/data` in portable
+/// mode, else the platform's per-user data directory for `focusforge`.
+pub fn data_dir_in(env: Option<OsString>, portable: Option<&Path>) -> Option<PathBuf> {
+    folder_in(env, portable, "data", directories::ProjectDirs::data_dir)
+}
+
+/// `<env>/focusforge` when `env` is set, else `<portable>/config` in portable
+/// mode, else the platform's per-user configuration directory for
+/// `focusforge`.
+pub fn config_dir_in(env: Option<OsString>, portable: Option<&Path>) -> Option<PathBuf> {
+    folder_in(
+        env,
+        portable,
+        "config",
+        directories::ProjectDirs::config_dir,
+    )
+}
+
+fn folder_in(
+    env: Option<OsString>,
+    portable: Option<&Path>,
+    leaf: &str,
+    platform: fn(&directories::ProjectDirs) -> &Path,
+) -> Option<PathBuf> {
+    if let Some(dir) = env {
         return Some(PathBuf::from(dir).join("focusforge"));
     }
-    directories::ProjectDirs::from("", "", "focusforge").map(|d| d.config_dir().to_path_buf())
+    if let Some(root) = portable {
+        return Some(root.join(leaf));
+    }
+    directories::ProjectDirs::from("", "", "focusforge").map(|d| platform(&d).to_path_buf())
+}
+
+/// `<exe_dir>/focusforge-data` when that is a directory: its presence beside
+/// the executables switches portable mode on.
+pub fn portable_root_in(exe_dir: &Path) -> Option<PathBuf> {
+    Some(exe_dir.join("focusforge-data")).filter(|root| root.is_dir())
+}
+
+/// [`portable_root_in`] for the running executable's folder, decided once per
+/// process so the folders cannot move under a running program.
+pub fn portable_root() -> Option<PathBuf> {
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ROOT.get_or_init(|| portable_root_in(&exe_dir(&std::env::current_exe().ok()?)?))
+        .clone()
+}
+
+/// The folder of the file `exe` names. A symlink, such as a package manager's
+/// command alias, is followed to the real executable.
+fn exe_dir(exe: &Path) -> Option<PathBuf> {
+    let real = match std::fs::canonicalize(exe) {
+        Ok(real) if exe.is_symlink() => without_verbatim_prefix(real),
+        _ => exe.to_path_buf(),
+    };
+    real.parent().map(Path::to_path_buf)
+}
+
+/// `path` without the `\\?\` that Windows puts before a canonicalized drive
+/// path.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
 }
 
 /// Configuration for [`init`].
 pub struct Options {
-    /// Where the log file's directory is resolved from, typically
-    /// [`data_dir_from_env`]'s result. `None` disables the file sink.
-    pub data_dir: Option<PathBuf>,
+    /// The folder holding `focusforge.jsonl`. `None` disables the file sink.
+    pub log_dir: Option<PathBuf>,
+    /// The folder crash reports are written to. `None` installs no panic
+    /// hook and no native crash handler.
+    pub crash_dir: Option<PathBuf>,
     /// The CLI's `-v` count, or `-1` when `-q` was given. `0` is the
     /// default: WARN and above on stderr.
     pub verbosity: i8,
@@ -114,8 +190,8 @@ impl Drop for Diagnostics {
 
 /// Why the file sink did not open.
 enum NoFileSink {
-    /// No data directory resolved at all.
-    NoDataDir,
+    /// No log folder resolved at all.
+    NoLogDir,
     /// The directory could not be created, or the file could not be opened.
     Io {
         dir: PathBuf,
@@ -126,8 +202,8 @@ enum NoFileSink {
 impl std::fmt::Display for NoFileSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NoFileSink::NoDataDir => {
-                write!(f, "note: writing no log file: no data directory resolved")
+            NoFileSink::NoLogDir => {
+                write!(f, "note: writing no log file: no log folder resolved")
             }
             NoFileSink::Io { dir, source } => {
                 write!(f, "note: writing no log file: {}: {source}", dir.display())
@@ -141,9 +217,8 @@ pub fn log_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("logs")
 }
 
-fn open_file_sink(data_dir: Option<&Path>) -> Result<(RotatingFile, PathBuf), NoFileSink> {
-    let data_dir = data_dir.ok_or(NoFileSink::NoDataDir)?;
-    let log_dir = log_dir(data_dir);
+fn open_file_sink(log_dir: Option<&Path>) -> Result<(RotatingFile, PathBuf), NoFileSink> {
+    let log_dir = log_dir.ok_or(NoFileSink::NoLogDir)?.to_path_buf();
     let log_path = log_dir.join("focusforge.jsonl");
     RotatingFile::open(&log_path, MAX_LOG_BYTES, KEEP_ROTATED)
         .map(|writer| (writer, log_path))
@@ -255,16 +330,16 @@ fn configure_global_pool() {
 /// panic hook and the global pool's configuration, and emits the run's
 /// first event. Call once, as the first statement of `main`; a second call
 /// panics on the already-installed subscriber. The file sink is opened at
-/// `<data dir>/logs/focusforge.jsonl` and crash reports go to
-/// `<data dir>/crashes/`; when the file cannot open, the stderr sink runs
-/// alone and one note naming the directory goes there.
+/// `<log dir>/focusforge.jsonl` and crash reports go to the crash dir; when
+/// the file cannot open, the stderr sink runs alone and one note naming the
+/// directory goes there.
 pub fn init(options: &Options) -> Diagnostics {
     let stderr_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .with_filter(stderr_targets(options.verbosity));
 
-    let (file_layer, log_path) = match open_file_sink(options.data_dir.as_deref()) {
+    let (file_layer, log_path) = match open_file_sink(options.log_dir.as_deref()) {
         Ok((writer, path)) => {
             let layer = tracing_subscriber::fmt::layer()
                 .json()
@@ -273,7 +348,7 @@ pub fn init(options: &Options) -> Diagnostics {
                 .with_filter(file_targets());
             (Some(layer), Some(path))
         }
-        Err(NoFileSink::NoDataDir) => (None, None),
+        Err(NoFileSink::NoLogDir) => (None, None),
         Err(err) => {
             // A closed stderr must not end the run.
             let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{err}\n"));
@@ -325,10 +400,9 @@ pub fn init(options: &Options) -> Diagnostics {
     let binary = binary_name();
     let version = env!("CARGO_PKG_VERSION");
     let mut guard = None;
-    if let Some(data_dir) = options.data_dir.as_deref() {
-        let crash_dir = crash::crash_dir(data_dir);
-        crash::install_hook(crash_dir.clone(), ring, binary.clone());
-        guard = match native::attach(&crash_dir, &binary, version) {
+    if let Some(crash_dir) = options.crash_dir.as_deref() {
+        crash::install_hook(crash_dir.to_path_buf(), ring, binary.clone());
+        guard = match native::attach(crash_dir, &binary, version) {
             Ok(guard) => guard,
             Err(e) => {
                 tracing::warn!(
@@ -460,10 +534,11 @@ mod tests {
     #[test]
     fn the_log_file_opens_inside_log_dir() {
         let data = tempfile::tempdir().unwrap();
-        let (_writer, path) = open_file_sink(Some(data.path()))
+        let logs = log_dir(data.path());
+        let (_writer, path) = open_file_sink(Some(&logs))
             .map_err(|e| e.to_string())
             .unwrap();
-        assert_eq!(path.parent(), Some(log_dir(data.path()).as_path()));
+        assert_eq!(path.parent(), Some(logs.as_path()));
         assert!(path.exists(), "{} was not created", path.display());
     }
 
@@ -472,5 +547,86 @@ mod tests {
         let data = Path::new("/data/focusforge");
         assert_eq!(log_dir(data), data.join("logs"));
         assert_eq!(crash_dir(data), data.join("crashes"));
+    }
+
+    /// A folder with a space and a non-ASCII character in its path, inside a
+    /// fresh temporary directory.
+    fn exe_folder() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("Focus Forge ü");
+        std::fs::create_dir(&dir).unwrap();
+        (temp, dir)
+    }
+
+    #[test]
+    fn portable_folder_beside_the_executables_holds_config_and_data() {
+        let (_temp, exe) = exe_folder();
+        std::fs::create_dir(exe.join("focusforge-data")).unwrap();
+        let root = portable_root_in(&exe);
+        assert_eq!(root, Some(exe.join("focusforge-data")));
+        assert_eq!(
+            config_dir_in(None, root.as_deref()),
+            Some(exe.join("focusforge-data").join("config"))
+        );
+        assert_eq!(
+            data_dir_in(None, root.as_deref()),
+            Some(exe.join("focusforge-data").join("data"))
+        );
+    }
+
+    #[test]
+    fn portable_mode_is_off_without_a_folder_of_that_name() {
+        let (_temp, exe) = exe_folder();
+        assert_eq!(portable_root_in(&exe), None, "nothing beside it");
+        std::fs::write(exe.join("focusforge-data"), b"").unwrap();
+        assert_eq!(portable_root_in(&exe), None, "a plain file of that name");
+
+        let platform =
+            directories::ProjectDirs::from("", "", "focusforge").expect("a home directory");
+        assert_eq!(
+            config_dir_in(None, None).as_deref(),
+            Some(platform.config_dir())
+        );
+        assert_eq!(
+            data_dir_in(None, None).as_deref(),
+            Some(platform.data_dir())
+        );
+    }
+
+    #[test]
+    fn portable_mode_yields_to_a_variable_for_the_folder_it_names_only() {
+        let root = Path::new("/apps/focusforge-data");
+        let named = Some(OsString::from("/elsewhere"));
+        let elsewhere = Some(Path::new("/elsewhere").join("focusforge"));
+        assert_eq!(config_dir_in(named.clone(), Some(root)), elsewhere);
+        assert_eq!(data_dir_in(None, Some(root)), Some(root.join("data")));
+        assert_eq!(data_dir_in(named, Some(root)), elsewhere);
+        assert_eq!(config_dir_in(None, Some(root)), Some(root.join("config")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_folder_is_looked_for_beside_the_file_a_symlink_names() {
+        let (temp, folder) = exe_folder();
+        let exe = folder.join("focusforge-cli");
+        std::fs::write(&exe, b"").unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&exe, &alias).unwrap();
+        assert_eq!(exe_dir(&alias), Some(folder.canonicalize().unwrap()));
+        assert_eq!(exe_dir(&exe), Some(folder));
+    }
+
+    #[test]
+    fn portable_paths_drop_the_verbatim_prefix_of_a_drive_only() {
+        for (given, shown) in [
+            (r"\\?\C:\Apps\focusforge.exe", r"C:\Apps\focusforge.exe"),
+            (r"\\?\UNC\server\share\a.exe", r"\\?\UNC\server\share\a.exe"),
+            ("/opt/focusforge", "/opt/focusforge"),
+        ] {
+            assert_eq!(
+                without_verbatim_prefix(PathBuf::from(given)),
+                PathBuf::from(shown)
+            );
+        }
     }
 }

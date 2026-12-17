@@ -33,7 +33,9 @@ use focusforge_core::project::capture_log::{self, CAPTURE_LOG, ShotRecord};
 use focusforge_core::step_plan::frame_count;
 
 use crate::calculator::decimal_point;
+use crate::param_texts;
 use crate::settings_panel::violation_text;
+use crate::texts::{Text, TextKey};
 
 /// An open that failed, as the window shows it.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,9 +70,9 @@ pub enum RigStatus {
     NotConnected,
     Connecting,
     Connected,
-    /// The last open failed, or its driver was declined; `words` name the cause.
+    /// The last open, move or test lost the rig, or its driver was declined.
     Failed {
-        words: String,
+        cause: FailureCause,
         message: String,
     },
     /// The profile's driver waits for the user's confirmation.
@@ -80,22 +82,60 @@ pub enum RigStatus {
     },
 }
 
+/// What a failed rig is down to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCause {
+    /// How the open, the move or the test ended.
+    Outcome(Outcome),
+    /// The open was refused with no device to blame.
+    CouldNotConnect,
+    /// The user left the profile's driver unconfirmed.
+    DriverNotConfirmed,
+}
+
+impl FailureCause {
+    /// The header's title, and the whole sentence that says why Start capture
+    /// is greyed.
+    pub(crate) fn keys(self) -> (TextKey, TextKey) {
+        use TextKey as K;
+        match self {
+            Self::Outcome(outcome) => match outcome {
+                // `Ok` is no failure, so no rig fails with it.
+                Outcome::Ok => Self::CouldNotConnect.keys(),
+                Outcome::BackendNotAvailable => (K::CauseNotInVersion, K::StartNotInVersion),
+                Outcome::DeviceNotFound => (K::CauseDeviceNotFound, K::StartDeviceNotFound),
+                Outcome::DeviceNotResponding => {
+                    (K::CauseDeviceNotResponding, K::StartDeviceNotResponding)
+                }
+                Outcome::AxisDidNotMove => (K::CauseRailDidNotMove, K::StartRailDidNotMove),
+                Outcome::TriggerFailed => (K::CauseTriggerFailed, K::StartTriggerFailed),
+                Outcome::NoFrameArrived => (K::CauseNoFrameArrived, K::StartNoFrameArrived),
+                Outcome::CapabilityMissing => (K::CauseNotSupported, K::StartNotSupported),
+                Outcome::DriverProtocolError => (K::CauseDriverError, K::StartDriverError),
+                Outcome::Stopped => (K::CauseStopped, K::StartStopped),
+            },
+            Self::CouldNotConnect => (K::CauseCouldNotConnect, K::StartCouldNotConnect),
+            Self::DriverNotConfirmed => (K::CauseDriverNotConfirmed, K::StartDriverNotConfirmed),
+        }
+    }
+}
+
 /// The rig header and its popover, as the window draws them.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RigHeaderView {
     /// The status dot: `connected`, `not-connected` or `error`.
     pub dot: &'static str,
-    pub name: String,
-    pub status: String,
+    pub name: Text,
+    pub status: Text,
     pub failed: bool,
-    /// The header button's label: `Connect`, or `Disconnect` while connected.
-    pub action: &'static str,
+    /// The header button's label: connect, or disconnect while connected.
+    pub action: Text,
     pub action_enabled: bool,
     pub chosen: bool,
     pub connected: bool,
     pub backend: String,
     /// Empty unless the last open failed.
-    pub error_title: String,
+    pub error_title: Text,
     pub error_message: String,
     /// Each saved profile with its dot and whether it is the chosen one.
     pub profiles: Vec<(String, &'static str, bool)>,
@@ -109,41 +149,56 @@ pub struct RigHeaderView {
 }
 
 /// `words` with its first letter in upper case: `Device not found`.
-fn sentence(words: &str) -> String {
+#[cfg(test)]
+pub(crate) fn sentence(words: &str) -> String {
     let mut chars = words.chars();
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(chars).collect()
     })
 }
 
-/// A connection test step's name as the window shows it; the CLI prints the id.
-fn step_title(id: &str) -> &str {
+/// The readable name of part `id`: the window's words where the name is not a
+/// product name, else `name` as it is.
+fn kind_text(id: &str, name: &str) -> Text {
     match id {
-        "connect" => "Connect",
-        "capabilities" => "Rail info",
-        "move" => "Move",
-        "read-back" => "Position check",
-        "fire" => "Trigger",
-        "frame" => "Frame",
-        "return" => "Return",
-        other => other,
+        "process" => Text::new(TextKey::RigKindProcess),
+        "folder" => Text::new(TextKey::RigKindFolder),
+        _ => Text::plain(name),
     }
+}
+
+/// The keys of a connection test step's name and of the verdict naming it as
+/// the failed step; `None` for an id the window has no words for.
+fn step_keys(id: &str) -> Option<(TextKey, TextKey)> {
+    Some(match id {
+        "connect" => (TextKey::StepConnect, TextKey::FailedAtConnect),
+        "capabilities" => (TextKey::StepRailInfo, TextKey::FailedAtRailInfo),
+        "move" => (TextKey::StepMove, TextKey::FailedAtMove),
+        "read-back" => (TextKey::StepPositionCheck, TextKey::FailedAtPositionCheck),
+        "fire" => (TextKey::Trigger, TextKey::FailedAtTrigger),
+        "frame" => (TextKey::StepFrame, TextKey::FailedAtFrame),
+        "return" => (TextKey::StepReturn, TextKey::FailedAtReturn),
+        _ => return None,
+    })
+}
+
+/// A step's name as the window shows it; an unknown id as it is.
+fn step_name(id: &str) -> Text {
+    step_keys(id).map_or_else(|| Text::plain(id), |(name, _)| Text::new(name))
 }
 
 /// A missed position's detail, where the rail is and then where it should be
 /// in nanometres, in millimetres; any other detail as it is.
-fn rail_missed(detail: &str) -> String {
+fn rail_missed(detail: &str) -> Text {
     let nm: Vec<i64> = detail
         .split(|c: char| !(c.is_ascii_digit() || c == '-'))
         .filter_map(|word| word.parse().ok())
         .collect();
     match nm[..] {
-        [at, expected] => format!(
-            "Rail at {} mm, expected {} mm",
-            millimetres(at),
-            millimetres(expected)
-        ),
-        _ => detail.to_string(),
+        [at, expected] => Text::new(TextKey::RailMissed)
+            .value(millimetres(at))
+            .value(millimetres(expected)),
+        _ => Text::plain(detail),
     }
 }
 
@@ -155,6 +210,8 @@ pub struct TestRun {
     pub outcome: Option<Outcome>,
     /// The open error when the rig refused to open, with no step run.
     pub refusal: Option<String>,
+    /// Why the camera time measured by the test shot was not saved.
+    time_not_saved: Option<String>,
 }
 
 /// One row of the connection test modal.
@@ -162,8 +219,8 @@ pub struct TestRun {
 pub struct TestRowView {
     /// `pending`, `running`, `passed`, `failed` or `not-checked`.
     pub state: &'static str,
-    pub name: String,
-    pub detail: String,
+    pub name: Text,
+    pub detail: Text,
 }
 
 impl TestRun {
@@ -177,24 +234,31 @@ impl TestRun {
     pub fn rows(&self) -> Vec<TestRowView> {
         let row = |step: &Step| {
             let (state, detail) = match &step.status {
-                StepStatus::Passed(detail) => ("passed", detail.clone()),
+                // A passed step shows nothing but an arrived frame; the CLI
+                // prints what each step measured.
+                StepStatus::Passed(_) if step.name == "frame" => (
+                    "passed",
+                    match &self.time_not_saved {
+                        Some(cause) => Text::new(TextKey::FrameArrivedTimeNotSaved).value(cause),
+                        None => Text::new(TextKey::FrameArrived),
+                    },
+                ),
+                StepStatus::Passed(_) => ("passed", Text::plain("")),
                 StepStatus::Failed {
                     outcome: Outcome::AxisDidNotMove,
                     detail,
                 } if matches!(step.name, "read-back" | "return") => ("failed", rail_missed(detail)),
-                StepStatus::Failed { detail, .. } => ("failed", detail.clone()),
+                StepStatus::Failed { detail, .. } => ("failed", Text::plain(detail)),
+                StepStatus::NotChecked(why) if why == "no frame source" => {
+                    ("not-checked", Text::new(TextKey::StepSkippedNoFrames))
+                }
                 StepStatus::NotChecked(why) => {
-                    let why = if why == "no frame source" {
-                        "this rig does not send frames"
-                    } else {
-                        why
-                    };
-                    ("not-checked", format!("Skipped: {why}"))
+                    ("not-checked", Text::new(TextKey::StepSkipped).value(why))
                 }
             };
             TestRowView {
                 state,
-                name: step_title(step.name).to_string(),
+                name: step_name(step.name),
                 detail,
             }
         };
@@ -211,8 +275,8 @@ impl TestRun {
                 None => {
                     rows.push(TestRowView {
                         state: if running { "running" } else { "pending" },
-                        name: step_title(name).to_string(),
-                        detail: String::new(),
+                        name: step_name(name),
+                        detail: Text::plain(""),
                     });
                     running = false;
                 }
@@ -221,18 +285,42 @@ impl TestRun {
         rows
     }
 
-    /// The band's words: the verdict's headline, its reason being in the
-    /// step row; empty while the test runs.
-    pub(crate) fn outcome_text(&self) -> String {
-        self.outcome
-            .map(|outcome| {
-                let headline = setup::verdict(&self.steps, outcome).headline;
-                match headline.strip_prefix("Failed at ") {
-                    Some(name) => format!("Failed at {}", step_title(name)),
-                    None => headline,
-                }
-            })
-            .unwrap_or_default()
+    /// The band's words: what [`setup::verdict`] heads the test with, the
+    /// reason being in the step row; empty while the test runs.
+    pub(crate) fn verdict(&self) -> Text {
+        let Some(outcome) = self.outcome else {
+            return Text::plain("");
+        };
+        let unchecked = |name| {
+            self.steps
+                .iter()
+                .any(|s| s.name == name && matches!(s.status, StepStatus::NotChecked(_)))
+        };
+        let failed = self
+            .steps
+            .iter()
+            .find(|s| matches!(s.status, StepStatus::Failed { .. }))
+            .map(|s| s.name);
+        Text::new(match (outcome, failed) {
+            (Outcome::Ok, _) if unchecked("frame") => TextKey::TestPassedFrameUnchecked,
+            (Outcome::Ok, _) => TextKey::TestPassed,
+            (Outcome::Stopped, _) => TextKey::TestStopped,
+            (_, Some(name)) => {
+                return step_keys(name).map_or_else(
+                    || Text::new(TextKey::FailedAt).value(name),
+                    |(_, failed_at)| Text::new(failed_at),
+                );
+            }
+            _ if unchecked("fire") => TextKey::TestTriggerCannotFire,
+            (Outcome::BackendNotAvailable, None) => TextKey::TestBackendNotAvailable,
+            (Outcome::DeviceNotFound, None) => TextKey::CauseDeviceNotFound,
+            (Outcome::DeviceNotResponding, None) => TextKey::CauseDeviceNotResponding,
+            (Outcome::AxisDidNotMove, None) => TextKey::TestAxisDidNotMove,
+            (Outcome::TriggerFailed, None) => TextKey::CauseTriggerFailed,
+            (Outcome::NoFrameArrived, None) => TextKey::CauseNoFrameArrived,
+            (Outcome::CapabilityMissing, None) => TextKey::TestCapabilityMissing,
+            (Outcome::DriverProtocolError, None) => TextKey::TestDriverProtocolError,
+        })
     }
 
     /// The outcome's tone: `success` for ok, `warning` for a stopped run or a
@@ -541,17 +629,15 @@ fn run(
                     if let Some(frames) = &rig.frames {
                         frames.set_clock_offset(offset);
                     }
-                    let saved = rig::profile_dir(config_dir)
-                        .ok_or_else(|| "No folder for profiles on this computer".to_string())
-                        .and_then(|dir| {
-                            profile::set_frames_setting(
-                                &dir,
-                                &name,
-                                "clock_offset_s",
-                                toml::Value::Float(offset),
-                            )
-                            .map_err(|err| err.to_string())
-                        });
+                    let dir = rig::profile_dir(config_dir)
+                        .expect("a chosen profile was loaded from the profile folder");
+                    let saved = profile::set_frames_setting(
+                        &dir,
+                        &name,
+                        "clock_offset_s",
+                        toml::Value::Float(offset),
+                    )
+                    .map_err(|err| err.to_string());
                     send(Event::OffsetStored {
                         name,
                         offset,
@@ -745,18 +831,6 @@ fn move_axis(
     }
 }
 
-/// The words of an outcome as the window prints them: `device not found`.
-/// The CLI prints the id.
-fn outcome_words(outcome: Outcome) -> String {
-    match outcome {
-        Outcome::BackendNotAvailable => "not in this version".to_string(),
-        Outcome::AxisDidNotMove => "rail did not move".to_string(),
-        Outcome::CapabilityMissing => "not supported by this rig".to_string(),
-        Outcome::DriverProtocolError => "driver error".to_string(),
-        _ => outcome.id().replace('-', " "),
-    }
-}
-
 /// The frame timeout the connection test waits: the profile's, beaten by a
 /// value the user typed into `over`.
 fn frame_timeout(profile: &Profile, over: ParamValues) -> Duration {
@@ -777,12 +851,6 @@ fn frame_timeout(profile: &Profile, over: ParamValues) -> Duration {
 
 /// The mechanics parameters the editor's MOVEMENT group shows, in order.
 const MOTION_IDS: [&str; 3] = ["prerun_mm", "jog_step_um", "fine_jog_step_um"];
-
-/// The Trigger and Frames menus' entry for the rail backend's own part.
-pub(crate) const OWN_PART: &str = "From the rail";
-
-/// Why Find range cannot run on the rig; the CLI words it its own way.
-pub(crate) const FIND_NEEDS_FRAMES: &str = "Find range needs a rig that sends frames.";
 
 /// One of the editor's three columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -844,12 +912,11 @@ pub enum Control {
 /// One typed setting of the editor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParamField {
-    /// The label without its ` (unit)` suffix.
+    /// The English label without its ` (unit)` suffix.
     pub label: String,
-    pub unit: String,
     pub text: String,
     /// The refusal under the field: its own text's, else the backend's.
-    pub error: Option<String>,
+    pub error: Option<Text>,
     pub group: Group,
     /// An added or stored key the kind keeps out of its first view, which the
     /// user can take away again.
@@ -859,7 +926,7 @@ pub struct ParamField {
     typed: Option<ParamValue>,
     /// The stored value while the field is unedited.
     stored: Option<toml::Value>,
-    parse_error: Option<String>,
+    parse_error: Option<Text>,
     /// A device setting's Auto switch: `Some(true)` leaves the key out for the
     /// backend to pick, `None` has no switch.
     auto: Option<bool>,
@@ -867,31 +934,27 @@ pub struct ParamField {
     found: Option<Result<DeviceList, String>>,
 }
 
-/// What a device search that found nothing says when the backend gave no
-/// reason of its own.
-const NO_DEVICE: &str = "No device found";
-
 // The window words a search's outcome briefly; `capture devices` and the log
 // keep the backend's own text.
 // ponytail: told apart by the backend's wording; a typed reason on the listing
 // if a third case needs it.
-fn short_reason(key: &str, reason: &str) -> &'static str {
+fn short_reason(key: &str, reason: &str) -> TextKey {
     if reason.starts_with("several controllers") {
-        "Several rails found. Turn Auto off to pick one."
+        TextKey::SearchSeveralRails
     } else if reason.starts_with("the search was stopped") {
-        "Search stopped."
+        TextKey::SearchStopped
     } else if key == "device" {
-        "No rail found. Switch it on."
+        TextKey::SearchNoRailSwitchOn
     } else {
-        "No rail found. Plug it in."
+        TextKey::SearchNoRailPlugIn
     }
 }
 
-fn short_error(error: &str) -> &'static str {
+fn short_error(error: &str) -> TextKey {
     if error.contains("no Bluetooth adapter") {
-        "No Bluetooth on this computer."
+        TextKey::SearchNoBluetooth
     } else {
-        "Search failed."
+        TextKey::SearchFailed
     }
 }
 
@@ -908,15 +971,18 @@ pub struct SettingRow {
     stored: Option<toml::Value>,
 }
 
-/// A label with its trailing ` (unit)` split off.
-fn split_unit(label: &str) -> (String, String) {
-    match label
-        .strip_suffix(')')
-        .and_then(|rest| rest.rsplit_once(" ("))
-    {
-        Some((name, unit)) => (name.to_string(), unit.to_string()),
-        None => (label.to_string(), String::new()),
-    }
+/// `label`, a wording of `english`, with its unit split off: where `english`
+/// ends in ` (unit)`, the last parenthesised part of `label`.
+pub(crate) fn split_unit(label: &str, english: &str) -> (String, String) {
+    english
+        .ends_with(')')
+        .then(|| label.rsplit_once(" ("))
+        .flatten()
+        .and_then(|(name, rest)| {
+            let (unit, tail) = rest.split_once(')')?;
+            Some((format!("{name}{tail}"), unit.to_string()))
+        })
+        .unwrap_or_else(|| (label.to_string(), String::new()))
 }
 
 pub(crate) fn param_text(value: &ParamValue) -> String {
@@ -949,11 +1015,10 @@ fn toml_of(value: &ParamValue) -> Option<toml::Value> {
 
 impl ParamField {
     fn new(desc: ParamDesc, group: Group) -> Self {
-        let (label, unit) = split_unit(&desc.label);
+        let (label, _) = split_unit(&desc.label, &desc.label);
         let auto = matches!(desc.kind, ParamKind::Device { auto: true }).then_some(true);
         Self {
             label,
-            unit,
             text: param_text(&desc.default),
             error: None,
             group,
@@ -994,6 +1059,11 @@ impl ParamField {
 
     pub fn id(&self) -> &str {
         &self.desc.id
+    }
+
+    /// The declared label, unit and all.
+    pub(crate) fn english_label(&self) -> &str {
+        &self.desc.label
     }
 
     /// A value the profile cannot do without: a required text, or a device
@@ -1043,37 +1113,34 @@ impl ParamField {
 
     /// What a field on Auto reads: the device the listing marks, else
     /// `Automatic`.
-    pub fn automatic_text(&self) -> String {
-        match &self.found {
-            Some(Ok(list)) => list
-                .devices
-                .iter()
-                .find(|device| device.automatic)
-                .map_or_else(
-                    || "Automatic".to_string(),
-                    |device| format!("{} (automatic)", device.value),
-                ),
-            _ => "Automatic".to_string(),
-        }
+    pub fn automatic_text(&self) -> Text {
+        let marked = match &self.found {
+            Some(Ok(list)) => list.devices.iter().find(|device| device.automatic),
+            _ => None,
+        };
+        marked.map_or_else(
+            || Text::new(TextKey::DeviceAutomatic),
+            |device| Text::new(TextKey::DeviceAutomaticValue).value(&device.value),
+        )
     }
 
     /// The line under a device field and whether it reports a failure: that
     /// the search failed; that it found nothing; or, on Auto, why no device is
     /// the automatic one.
-    pub fn device_note(&self) -> Option<(String, bool)> {
+    pub fn device_note(&self) -> Option<(Text, bool)> {
         let list = match self.found.as_ref()? {
             Ok(list) => list,
-            Err(error) => return Some((short_error(error).to_string(), true)),
+            Err(error) => return Some((Text::new(short_error(error)), true)),
         };
         if !list.devices.is_empty() && self.auto != Some(true) {
             return None;
         }
         match &list.reason {
-            Some(reason) => Some((short_reason(self.id(), reason).to_string(), false)),
+            Some(reason) => Some((Text::new(short_reason(self.id(), reason)), false)),
             None => list
                 .devices
                 .is_empty()
-                .then(|| (NO_DEVICE.to_string(), false)),
+                .then(|| (Text::new(TextKey::SearchNoDevice), false)),
         }
     }
 
@@ -1198,7 +1265,7 @@ struct Store {
     /// Keys the kind does not describe, and keys being typed.
     rows: Vec<SettingRow>,
     /// The refusal under the kind menu.
-    error: Option<String>,
+    error: Option<Text>,
 }
 
 impl Store {
@@ -1208,6 +1275,10 @@ impl Store {
             rows: setting_rows(table),
             ..Self::default()
         }
+    }
+
+    fn kind_text(&self) -> Text {
+        kind_text(self.kind.as_deref().unwrap_or_default(), &self.name)
     }
 
     fn table(&self) -> toml::Table {
@@ -1289,13 +1360,13 @@ pub struct RigEditor {
     original: Option<String>,
     pub name: String,
     /// The refusal under the name field.
-    pub name_error: Option<String>,
+    pub name_error: Option<Text>,
     draft: Profile,
     mechanics: Vec<ParamField>,
     /// The Rail, Trigger and Frames columns.
     columns: [Store; 3],
     /// The last Save or Delete error.
-    pub save_error: Option<String>,
+    pub save_error: Option<Text>,
     /// The saved profiles, whose names another may not take.
     taken: Vec<String>,
 }
@@ -1356,29 +1427,29 @@ impl RigEditor {
     }
 
     /// The kind's readable name, or "From the rail" for a part column.
-    pub fn kind_name(&self, column: Column) -> &str {
+    pub fn kind_name(&self, column: Column) -> Text {
         match (&self.columns[column.index()], column) {
-            (store, _) if store.kind.is_some() => &store.name,
-            (_, Column::Rail) => "",
-            _ => OWN_PART,
+            (store, _) if store.kind.is_some() => store.kind_text(),
+            (_, Column::Rail) => Text::plain(""),
+            _ => Text::new(TextKey::RigOwnPart),
         }
     }
 
     /// The refusal under the column's kind menu.
-    pub fn kind_error(&self, column: Column) -> Option<&str> {
-        self.columns[column.index()].error.as_deref()
+    pub fn kind_error(&self, column: Column) -> Option<&Text> {
+        self.columns[column.index()].error.as_ref()
     }
 
     /// The kinds the column's menu offers as (id, readable name); the empty id
     /// is the rail's own. The Trigger column leaves out a kind that only
     /// delivers frames.
-    pub fn kind_choices(column: Column) -> Vec<(String, String)> {
+    pub fn kind_choices(column: Column) -> Vec<(String, Text)> {
         let kinds = if column == Column::Rail {
             compiled_backends()
         } else {
             compiled_parts()
         };
-        let own = (column != Column::Rail).then(|| (String::new(), OWN_PART.to_string()));
+        let own = (column != Column::Rail).then(|| (String::new(), Text::new(TextKey::RigOwnPart)));
         own.into_iter()
             .chain(
                 kinds
@@ -1387,7 +1458,7 @@ impl RigEditor {
                     .map(|id| {
                         let name = describe(id, &toml::Table::new())
                             .map_or_else(|| id.to_string(), |kind| kind.name);
-                        (id.to_string(), name)
+                        (id.to_string(), kind_text(id, &name))
                     }),
             )
             .collect()
@@ -1406,6 +1477,7 @@ impl RigEditor {
             Column::Rail => self
                 .mechanics
                 .iter()
+                .filter(|_| rail.kind.is_some())
                 .chain(rail.fields.iter().filter(|f| f.group != Group::RailTrigger))
                 .collect(),
             Column::Trigger if trigger.kind.is_none() => rail
@@ -1449,6 +1521,18 @@ impl RigEditor {
         }
     }
 
+    /// The text-lookup schema declaring `field`, which `column` shows.
+    pub(crate) fn schema_of(&self, column: Column, field: &ParamField) -> String {
+        if field.group == Group::Mechanics {
+            return param_texts::CAPTURE_MECHANICS.to_string();
+        }
+        let kind = self
+            .field_owner(column)
+            .and_then(|owner| self.columns[owner].kind.as_deref())
+            .expect("a column showing a kind's field names that kind");
+        param_texts::capture_backend(kind)
+    }
+
     fn field_mut(&mut self, column: Column, id: &str) -> Option<&mut ParamField> {
         if column == Column::Rail
             && let Some(at) = self.mechanics.iter().position(|f| f.id() == id)
@@ -1471,36 +1555,54 @@ impl RigEditor {
     }
 
     /// The label of the first empty required value, in column order.
-    pub fn first_missing(&self) -> Option<String> {
+    pub fn first_missing(&self) -> Option<Text> {
         if self.columns[0].kind.is_none() {
-            return Some("Rail".to_string());
+            return Some(Text::new(TextKey::Rail));
         }
         Column::ALL.into_iter().find_map(|column| {
             self.fields(column)
                 .into_iter()
                 .find(|field| field.missing())
-                .map(|field| field.label.clone())
+                .map(|field| {
+                    Text::new(TextKey::Plain).param(
+                        self.schema_of(column, field),
+                        field.id(),
+                        &field.label,
+                    )
+                })
         })
     }
 
     /// What the footer asks for while Save waits: the name, then the first
     /// empty required value.
-    pub fn fill_in(&self) -> Option<String> {
-        let label = if self.name.is_empty() {
-            "Profile name".to_string()
+    pub fn fill_in(&self) -> Option<Text> {
+        if self.name.is_empty() {
+            return Some(Text::new(TextKey::ProfileNameMissing));
+        }
+        let missing = self.first_missing()?;
+        // A value is a plain string, so the worded "Rail" has a key of its own.
+        Some(if missing.key == TextKey::Rail {
+            Text::new(TextKey::RailMissing)
         } else {
-            self.first_missing()?
-        };
-        Some(format!("{label} is missing"))
+            Text {
+                key: TextKey::ValueMissing,
+                ..missing
+            }
+        })
     }
 
     /// The heading above a group of the column's fields.
-    pub fn heading(&self, column: Column, group: Group) -> String {
+    pub fn heading(&self, column: Column, group: Group) -> Text {
         match group {
-            Group::Mechanics => "MOVEMENT".to_string(),
-            Group::Shared => "CAMERA".to_string(),
-            Group::Kind => self.columns[column.index()].name.to_uppercase(),
-            Group::RailTrigger => format!("{} TRIGGER", self.columns[0].name.to_uppercase()),
+            Group::Mechanics => Text::new(TextKey::RigHeadingMovement),
+            Group::Shared => Text::new(TextKey::RigHeadingCamera),
+            Group::Kind => self.columns[column.index()].kind_text(),
+            Group::RailTrigger if self.columns[0].kind.as_deref() == Some("process") => {
+                Text::new(TextKey::RigHeadingProcessTrigger)
+            }
+            Group::RailTrigger => {
+                Text::new(TextKey::RigHeadingTrigger).value(&self.columns[0].name)
+            }
         }
     }
 
@@ -1525,12 +1627,12 @@ impl RigEditor {
     pub fn edit_name(&mut self, text: &str) {
         self.name = text.to_string();
         self.name_error = match profile::path(Path::new(""), text) {
-            Err(err) => Some(err.to_string()),
+            Err(err) => Some(Text::plain(err.to_string())),
             Ok(_)
                 if self.original.as_deref() != Some(text)
                     && self.taken.iter().any(|name| name == text) =>
             {
-                Some("Name already used".to_string())
+                Some(Text::new(TextKey::ProfileNameUsed))
             }
             Ok(_) => None,
         };
@@ -1637,16 +1739,6 @@ impl RigEditor {
         }
     }
 
-    /// Sets an Enum field to the variant a segmented control labels `label`.
-    pub fn choose_segment(&mut self, column: Column, id: &str, label: &str) {
-        let variant = self
-            .field_mut(column, id)
-            .and_then(|field| field.segments().into_iter().find(|(_, name)| name == label));
-        if let Some((variant, _)) = variant {
-            self.edit_field(column, id, &variant);
-        }
-    }
-
     /// Takes an added or stored key the kind keeps out of its first view off
     /// the profile.
     pub fn remove_field(&mut self, column: Column, id: &str) {
@@ -1718,16 +1810,16 @@ impl RigEditor {
                     settings: table.clone(),
                 };
                 if let Err(err) = check_part(column.field(), &part) {
-                    store.error = Some(err.to_string());
+                    store.error = Some(Text::plain(err.to_string()));
                     continue;
                 }
             }
             match check_settings(&kind, &table) {
-                Ok(()) => store.error = problems[column.index()].clone(),
+                Ok(()) => store.error = problems[column.index()].clone().map(Text::plain),
                 Err(OpenError::NotAvailable { .. }) if column == Column::Rail => {}
                 Err(OpenError::Settings { key, detail }) => {
                     if let Some(field) = store.fields.iter_mut().find(|f| f.id() == key) {
-                        field.error.get_or_insert(detail);
+                        field.error.get_or_insert(Text::plain(detail));
                     } else if let Some(row) = store.rows.iter_mut().find(|r| r.key == key) {
                         row.error = Some(detail);
                     } else {
@@ -1737,11 +1829,15 @@ impl RigEditor {
                                     .into_iter()
                                     .find(|(desc, _)| desc.id == key)
                             })
-                            .map_or(key, |(desc, _)| desc.label);
-                        store.error = Some(format!("{label}: {detail}"));
+                            .map_or_else(|| key.clone(), |(desc, _)| desc.label);
+                        store.error = Some(
+                            Text::new(TextKey::FieldRefused)
+                                .param(param_texts::capture_backend(&kind), key, label)
+                                .value(detail),
+                        );
                     }
                 }
-                Err(err) => store.error = Some(err.to_string()),
+                Err(err) => store.error = Some(Text::plain(err.to_string())),
             }
         }
     }
@@ -1794,8 +1890,8 @@ pub(crate) enum SweepState {
     Running,
     /// It finished; [`Sweep::report`] holds what it measured.
     Reported,
-    /// It was refused or failed, in the error's words.
-    Failed(String),
+    /// It was refused or failed, and why.
+    Failed(Text),
 }
 
 /// The running or last sweep.
@@ -1842,8 +1938,8 @@ pub(crate) struct CaptureRun {
     /// Frames scored so far, of those the running coverage check scores; set
     /// while the check runs, cleared by the next shot, position or check.
     pub scoring: Option<(usize, usize)>,
-    /// The words of the stop, failure or refusal that ended it.
-    pub message: String,
+    /// Why the stop, failure or refusal ended it.
+    pub message: Option<Text>,
     /// What this session saw the current stack shoot.
     pub shots: Vec<ShotRecord>,
     /// Why no frame arrived, by index into `shots`.
@@ -1906,14 +2002,6 @@ pub(crate) enum CaptureDelivery {
 pub type DeviceLister =
     Arc<dyn Fn(&str, &str, &AtomicBool) -> Result<DeviceList, OpenError> + Send + Sync>;
 
-/// The line under a device field and its search button while a connected rig
-/// of the field's kind holds the device.
-const DEVICE_LOCKED: &str = "Disconnect to search.";
-
-/// The same line while a rig of the field's kind connects or a connection test
-/// of it runs.
-const DEVICE_WAIT: &str = "Wait, then search.";
-
 /// The one device search of the editor, on its own thread.
 struct DeviceSearch {
     column: Column,
@@ -1940,14 +2028,14 @@ pub struct DeviceChoice {
 impl DeviceChoice {
     /// The dialog's rows in the order found: the value, the value again as the
     /// row's key and its detail, ` · automatic` after it on the automatic one.
-    pub fn rows(&self) -> Vec<(String, String, String)> {
+    pub fn rows(&self) -> Vec<(String, String, Text)> {
         self.devices
             .iter()
             .map(|device| {
                 let note = match (device.detail.as_str(), device.automatic) {
-                    (detail, false) => detail.to_string(),
-                    ("", true) => "automatic".to_string(),
-                    (detail, true) => format!("{detail} \u{b7} automatic"),
+                    (detail, false) => Text::plain(detail),
+                    ("", true) => Text::new(TextKey::DeviceChoiceAutomatic),
+                    (detail, true) => Text::new(TextKey::DeviceChoiceAutomaticDetail).value(detail),
                 };
                 (device.value.clone(), device.value.clone(), note)
             })
@@ -2127,16 +2215,16 @@ impl RigSession {
             .unwrap_or_default();
     }
 
-    fn profile_dir(&self) -> Result<PathBuf, String> {
+    fn profile_dir(&self) -> Result<PathBuf, Text> {
         rig::profile_dir(self.config_dir.as_deref())
-            .ok_or_else(|| "No folder for profiles on this computer".to_string())
+            .ok_or_else(|| Text::new(TextKey::NoProfileFolder))
     }
 
     pub fn profiles(&self) -> &[String] {
         &self.profiles
     }
 
-    fn selected_name(&self) -> Option<&str> {
+    pub(crate) fn selected_name(&self) -> Option<&str> {
         self.selected.as_ref().map(|(name, _)| name.as_str())
     }
 
@@ -2162,25 +2250,41 @@ impl RigSession {
         // beside it.
         let can_connect = !connecting && !self.testing() && !self.capturing();
         let (dot, line, action) = match &status {
-            RigStatus::NoneChosen => ("not-connected", String::new(), "Connect"),
-            RigStatus::NotConnected | RigStatus::DriverUnconfirmed { .. } => {
-                ("not-connected", "Not connected".to_string(), "Connect")
+            RigStatus::NoneChosen => ("not-connected", Text::plain(""), TextKey::RigConnect),
+            RigStatus::NotConnected | RigStatus::DriverUnconfirmed { .. } => (
+                "not-connected",
+                Text::new(TextKey::RigNotConnected),
+                TextKey::RigConnect,
+            ),
+            RigStatus::Connecting => (
+                "not-connected",
+                Text::new(TextKey::RigConnecting),
+                TextKey::RigConnect,
+            ),
+            RigStatus::Connected => {
+                let name = describe(&backend, &toml::Table::new())
+                    .map_or_else(|| backend.clone(), |kind| kind.name);
+                (
+                    "connected",
+                    Text::new(TextKey::RigConnected).text(kind_text(&backend, &name)),
+                    TextKey::RigDisconnect,
+                )
             }
-            RigStatus::Connecting => ("not-connected", "Connecting…".to_string(), "Connect"),
-            RigStatus::Connected => ("connected", "Connected".to_string(), "Disconnect"),
-            RigStatus::Failed { words, .. } => ("error", sentence(words), "Connect"),
+            RigStatus::Failed { cause, .. } => {
+                ("error", Text::new(cause.keys().0), TextKey::RigConnect)
+            }
         };
         let (error_title, error_message) = match &status {
-            RigStatus::Failed { words, message } => (sentence(words), message.clone()),
-            _ => (String::new(), String::new()),
+            RigStatus::Failed { message, .. } => (line.clone(), message.clone()),
+            _ => (Text::plain(""), String::new()),
         };
         let chosen_name = self.selected_name();
         RigHeaderView {
             dot,
-            name: chosen_name.unwrap_or("No rig").to_string(),
+            name: chosen_name.map_or_else(|| Text::new(TextKey::RigNone), Text::plain),
             failed: matches!(status, RigStatus::Failed { .. }),
             status: line,
-            action,
+            action: Text::new(action),
             action_enabled: chosen_name.is_some() && can_connect,
             chosen: chosen_name.is_some(),
             connected: status == RigStatus::Connected,
@@ -2232,11 +2336,12 @@ impl RigSession {
 
     /// Chooses profile `name`, closing a rig that is open or opening. Returns
     /// the load error, or the refusal while a capture holds the rail.
-    pub fn select(&mut self, name: &str) -> Result<(), String> {
+    pub fn select(&mut self, name: &str) -> Result<(), Text> {
         if self.capturing() {
-            return Err("A capture is running.".to_string());
+            return Err(Text::new(TextKey::CaptureRunning));
         }
-        let loaded = profile::load(&self.profile_dir()?, name).map_err(|err| err.to_string())?;
+        let loaded = profile::load(&self.profile_dir()?, name)
+            .map_err(|err| Text::plain(err.to_string()))?;
         self.choose(name.to_string(), loaded);
         Ok(())
     }
@@ -2270,23 +2375,17 @@ impl RigSession {
             .and_then(|axis| axis.travel_nm)
     }
 
-    /// The connected axis's travel (`−10 to 100 mm`, or `not reported`) and
-    /// whether its position is `estimated` (empty when the rail reports it); `None` while no
-    /// rig is connected.
-    pub fn axis_report(&self) -> Option<(String, &'static str)> {
+    /// Whether the connected axis's position is `Counted`, empty words when
+    /// the rail reports it; `None` while no rig is connected.
+    pub(crate) fn axis_report(&self) -> Option<Text> {
         let axis = self
             .axis
             .as_ref()
             .filter(|_| self.status() == RigStatus::Connected)?;
-        let travel = axis.travel_nm.map_or_else(
-            || "not reported".to_owned(),
-            |(low, high)| format!("{} to {} mm", millimetres(low), millimetres(high)),
-        );
-        let position = match axis.provenance {
-            Provenance::Read => "",
-            Provenance::Counted => "estimated",
-        };
-        Some((travel, position))
+        Some(match axis.provenance {
+            Provenance::Read => Text::plain(""),
+            Provenance::Counted => Text::new(TextKey::ProvenanceCounted),
+        })
     }
 
     pub fn editor(&self) -> Option<&RigEditor> {
@@ -2299,11 +2398,10 @@ impl RigSession {
 
     /// Opens the editor on saved profile `name`, or on a new profile for
     /// `None`. Returns the load error.
-    pub fn open_editor(&mut self, name: Option<&str>) -> Result<(), String> {
+    pub fn open_editor(&mut self, name: Option<&str>) -> Result<(), Text> {
         let draft = match name {
-            Some(name) => {
-                profile::load(&self.profile_dir()?, name).map_err(|err| err.to_string())?
-            }
+            Some(name) => profile::load(&self.profile_dir()?, name)
+                .map_err(|err| Text::plain(err.to_string()))?,
             None => Profile {
                 backend: String::new(),
                 backend_settings: toml::Table::new(),
@@ -2352,7 +2450,7 @@ impl RigSession {
 
     /// Why a search of device field `id` is refused: a rig of the field's kind
     /// connects or is being tested, or is connected and holds its device.
-    pub(crate) fn device_search_refusal(&self, column: Column, id: &str) -> Option<&'static str> {
+    pub(crate) fn device_search_refusal(&self, column: Column, id: &str) -> Option<TextKey> {
         let (kind, _) = self.editor.as_ref()?.device_target(column, id)?;
         let status = self.status();
         let testing = self.testing();
@@ -2371,9 +2469,9 @@ impl RigSession {
             return None;
         }
         Some(if testing || status == RigStatus::Connecting {
-            DEVICE_WAIT
+            TextKey::DeviceWait
         } else {
-            DEVICE_LOCKED
+            TextKey::DeviceLocked
         })
     }
 
@@ -2381,7 +2479,7 @@ impl RigSession {
     /// While a rig of the field's kind holds the device, connects or is being
     /// tested it says why the search is greyed, and nothing for a field on
     /// Auto, which lists nothing; otherwise it is the field's own note.
-    pub fn device_line(&self, column: Column, id: &str) -> Option<(String, bool)> {
+    pub fn device_line(&self, column: Column, id: &str) -> Option<(Text, bool)> {
         let field = self
             .editor
             .as_ref()?
@@ -2390,7 +2488,7 @@ impl RigSession {
             .find(|field| field.id() == id)?;
         match self.device_search_refusal(column, id) {
             Some(_) if field.auto() == Some(true) => None,
-            Some(refusal) => Some((refusal.to_string(), false)),
+            Some(refusal) => Some((Text::new(refusal), false)),
             None => field.device_note(),
         }
     }
@@ -2595,16 +2693,16 @@ impl RigSession {
     /// Why Save is refused while a capture holds the rail: another name would
     /// choose another profile, and any other change would close the rig
     /// under the capture.
-    pub(crate) fn save_refusal(&self) -> Option<String> {
+    pub(crate) fn save_refusal(&self) -> Option<Text> {
         let editor = self.editor.as_ref()?;
         if !self.capturing() {
             return None;
         }
         if self.selected_name() != Some(editor.name.as_str()) {
-            return Some("Capture running. Save under the same name.".to_string());
+            return Some(Text::new(TextKey::SaveRefusedName));
         }
         self.changes_connection(editor)
-            .then(|| "Capture running. Changes apply after it.".to_string())
+            .then(|| Text::new(TextKey::SaveRefusedChanges))
     }
 
     /// Whether Save takes input: the editor is valid and no capture refuses it.
@@ -2634,9 +2732,10 @@ impl RigSession {
         let original = editor.original.clone().filter(|old| *old != name);
         let reopen = self.changes_connection(editor);
         let written = dir.and_then(|dir| {
-            profile::save(&dir, &name, &profile).map_err(|err| err.to_string())?;
+            let plain = |err: profile::ProfileError| Text::plain(err.to_string());
+            profile::save(&dir, &name, &profile).map_err(plain)?;
             match &original {
-                Some(old) => profile::remove(&dir, old).map_err(|err| err.to_string()),
+                Some(old) => profile::remove(&dir, old).map_err(plain),
                 None => Ok(()),
             }
         });
@@ -2672,9 +2771,9 @@ impl RigSession {
             return false;
         };
         let chosen = self.selected_name() == Some(name.as_str());
-        let removed = self
-            .profile_dir()
-            .and_then(|dir| profile::remove(&dir, &name).map_err(|err| err.to_string()));
+        let removed = self.profile_dir().and_then(|dir| {
+            profile::remove(&dir, &name).map_err(|err| Text::plain(err.to_string()))
+        });
         if let Err(err) = removed {
             if let Some(editor) = self.editor.as_mut() {
                 editor.save_error = Some(err);
@@ -3205,7 +3304,7 @@ impl RigSession {
             }
             .to_string();
             self.status = Some(RigStatus::Failed {
-                words: "driver not confirmed".to_string(),
+                cause: FailureCause::DriverNotConfirmed,
                 message,
             });
         }
@@ -3247,7 +3346,7 @@ impl RigSession {
         );
         if lost {
             self.status = Some(RigStatus::Failed {
-                words: outcome_words(outcome),
+                cause: FailureCause::Outcome(outcome),
                 message: err.to_string(),
             });
             self.send(Command::Close);
@@ -3299,8 +3398,8 @@ impl RigSession {
                             hash: hash.clone(),
                         },
                         (None, outcome) => RigStatus::Failed {
-                            words: outcome
-                                .map_or_else(|| "could not connect".to_string(), outcome_words),
+                            cause: outcome
+                                .map_or(FailureCause::CouldNotConnect, FailureCause::Outcome),
                             message: failure.message.clone(),
                         },
                     });
@@ -3331,16 +3430,7 @@ impl RigSession {
                     self.test = None;
                 }
             }
-            Event::Step(mut step) => {
-                // A passed step shows nothing but an arrived frame; the CLI
-                // prints what each step measured.
-                if let StepStatus::Passed(detail) = &mut step.status {
-                    *detail = if step.name == "frame" {
-                        "Frame arrived".to_string()
-                    } else {
-                        String::new()
-                    };
-                }
+            Event::Step(step) => {
                 if let Some(test) = self.test.as_mut() {
                     test.steps.push(step);
                 }
@@ -3351,16 +3441,8 @@ impl RigSession {
                 error,
             } => {
                 if let Some(err) = error {
-                    let frame = self
-                        .test
-                        .as_mut()
-                        .and_then(|t| t.steps.iter_mut().find(|s| s.name == "frame"));
-                    if let Some(Step {
-                        status: StepStatus::Passed(detail),
-                        ..
-                    }) = frame
-                    {
-                        detail.push_str(&format!("; camera time not saved: {err}"));
+                    if let Some(test) = self.test.as_mut() {
+                        test.time_not_saved = Some(err);
                     }
                 } else if let Some((chosen, profile)) = self.selected.as_mut()
                     && *chosen == name
@@ -3396,7 +3478,7 @@ impl RigSession {
                         })
                         .unwrap_or_default();
                     self.status = Some(RigStatus::Failed {
-                        words: outcome_words(outcome),
+                        cause: FailureCause::Outcome(outcome),
                         message,
                     });
                     self.send(Command::Close);
@@ -3448,13 +3530,13 @@ impl RigSession {
                     }
                     Err(SearchError::Sweep(SequenceError::Stopped { .. })) => SweepState::Idle,
                     Err(SearchError::NoFrameSource) => {
-                        SweepState::Failed(FIND_NEEDS_FRAMES.to_string())
+                        SweepState::Failed(Text::new(TextKey::FindNeedsFrames))
                     }
                     Err(err) => {
                         if let SearchError::Sweep(SequenceError::Device { source, .. }) = &err {
                             self.close_lost_device(source);
                         }
-                        SweepState::Failed(err.to_string())
+                        SweepState::Failed(Text::plain(err.to_string()))
                     }
                 };
             }
@@ -3563,21 +3645,15 @@ impl RigSession {
                     ) => CaptureState::Refused,
                     Some(SecondAxisError::Run(_)) => CaptureState::Failed,
                 };
-                self.capture.message = match &err {
-                    None => String::new(),
-                    Some(SecondAxisError::Run(ReshootError::Sequence(err))) => match err {
-                        SequenceError::LogExists(_) => {
-                            "This folder holds an earlier run. Resume it or pick another folder."
-                                .to_string()
-                        }
-                        SequenceError::NoLog(_) => "Nothing to resume here.".to_string(),
-                        SequenceError::LogMismatch(_) => {
-                            "This run was planned differently and cannot be resumed.".to_string()
-                        }
-                        err => err.to_string(),
+                self.capture.message = err.as_ref().map(|err| match err {
+                    SecondAxisError::Run(ReshootError::Sequence(err)) => match err {
+                        SequenceError::LogExists(_) => Text::new(TextKey::ResumeFolderHoldsRun),
+                        SequenceError::NoLog(_) => Text::new(TextKey::ResumeNothing),
+                        SequenceError::LogMismatch(_) => Text::new(TextKey::ResumePlanDiffers),
+                        err => Text::plain(err.to_string()),
                     },
-                    Some(err) => err.to_string(),
-                };
+                    err => Text::plain(err.to_string()),
+                });
                 if let Some(source) = device {
                     self.close_lost_device(source);
                 }
@@ -3615,6 +3691,7 @@ impl RigSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::texts::english;
 
     #[cfg(feature = "capture-folder")]
     #[test]
@@ -3628,7 +3705,7 @@ mod tests {
         assert!(!ids(Column::Trigger).contains(&"folder".to_string()));
         let frames = RigEditor::kind_choices(Column::Frames);
         assert!(
-            frames.contains(&("folder".to_string(), "Camera upload folder".to_string())),
+            frames.contains(&("folder".to_string(), Text::new(TextKey::RigKindFolder))),
             "{frames:?}"
         );
         assert!(ids(Column::Trigger).len() < ids(Column::Frames).len());
@@ -3654,7 +3731,7 @@ mod tests {
     fn states(run: &TestRun) -> Vec<(&'static str, String)> {
         run.rows()
             .into_iter()
-            .map(|row| (row.state, row.name))
+            .map(|row| (row.state, english(&row.name)))
             .collect()
     }
 
@@ -3681,7 +3758,7 @@ mod tests {
                 ("pending", "Return"),
             ])
         );
-        assert_eq!(run.rows()[1].detail, "move done");
+        assert_eq!(run.rows()[1].detail, Text::plain(""));
     }
 
     #[test]
@@ -3693,7 +3770,7 @@ mod tests {
                 passed("return"),
             ],
             outcome: Some(Outcome::AxisDidNotMove),
-            refusal: None,
+            ..TestRun::default()
         };
         assert!(!run.running());
         assert_eq!(run.outcome_tone(), "failure");
@@ -3708,7 +3785,7 @@ mod tests {
                 ("passed", "Return"),
             ])
         );
-        assert_eq!(run.rows()[1].detail, "move broke");
+        assert_eq!(run.rows()[1].detail, Text::plain("move broke"));
     }
 
     #[test]
@@ -3716,76 +3793,246 @@ mod tests {
         let run = TestRun {
             steps: vec![failed("connect", Outcome::DeviceNotFound)],
             outcome: Some(Outcome::DeviceNotFound),
-            refusal: None,
+            ..TestRun::default()
         };
         let rows = states(&run);
         assert_eq!(rows[0], ("failed", "Connect".to_string()));
+        assert_eq!(run.rows()[0].name, Text::new(TextKey::StepConnect));
         assert_eq!(rows.len(), 1 + setup::STEP_NAMES.len());
         assert!(rows[1..].iter().all(|(state, _)| *state == "pending"));
     }
 
-    #[test]
-    fn an_unchecked_step_reads_its_reason_and_the_band_reads_words() {
-        let unchecked = |name, why: &str| Step {
+    fn unchecked(name: &'static str, why: &str) -> Step {
+        Step {
             name,
             status: StepStatus::NotChecked(why.to_string()),
+        }
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn a_row_words_its_detail_and_hands_backend_words_as_values() {
+        let missed = |name, detail: &str| Step {
+            name,
+            status: StepStatus::Failed {
+                outcome: Outcome::AxisDidNotMove,
+                detail: detail.to_string(),
+            },
         };
-        let band = |steps, outcome| {
+        let run = TestRun {
+            steps: vec![
+                passed("capabilities"),
+                missed(
+                    "read-back",
+                    "the axis is at 500000 nm, commanded -1000000 nm",
+                ),
+                unchecked("fire", "set trigger_output"),
+                unchecked("frame", "no frame source"),
+                missed("return", "no position"),
+            ],
+            outcome: Some(Outcome::AxisDidNotMove),
+            ..TestRun::default()
+        };
+        let details: Vec<(&str, Text)> = run
+            .rows()
+            .into_iter()
+            .map(|row| (row.state, row.detail))
+            .collect();
+        assert_eq!(
+            details,
+            [
+                ("passed", Text::plain("")),
+                ("pending", Text::plain("")),
+                (
+                    "failed",
+                    Text::new(TextKey::RailMissed)
+                        .value("0.5")
+                        .value("\u{2212}1")
+                ),
+                (
+                    "not-checked",
+                    Text::new(TextKey::StepSkipped).value("set trigger_output")
+                ),
+                ("not-checked", Text::new(TextKey::StepSkippedNoFrames)),
+                ("failed", Text::plain("no position")),
+            ]
+        );
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn the_frame_row_words_an_unsaved_camera_time_beside_the_arrival() {
+        let mut s = RigSession::new(None);
+        s.test = Some(TestRun::default());
+        let frame = |s: &RigSession| {
+            let rows = s.test().expect("a test is kept").rows();
+            rows[4].detail.clone()
+        };
+        s.apply(Event::Step(passed("frame")));
+        assert_eq!(frame(&s), Text::new(TextKey::FrameArrived));
+        s.apply(Event::OffsetStored {
+            name: "sim".to_string(),
+            offset: 1.5,
+            error: Some("disk full".to_string()),
+        });
+        assert_eq!(
+            frame(&s),
+            Text::new(TextKey::FrameArrivedTimeNotSaved).value("disk full")
+        );
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn the_verdict_reads_as_the_capture_headline_with_the_step_named() {
+        crate::window_language::init_test_window();
+        let app = crate::AppWindow::new().expect("the testing backend creates a window");
+        let titles = [
+            ("connect", "Connect"),
+            ("capabilities", "Rail info"),
+            ("move", "Move"),
+            ("read-back", "Position check"),
+            ("fire", "Trigger"),
+            ("frame", "Frame"),
+            ("return", "Return"),
+            ("calibrate", "calibrate"),
+        ];
+        let ids: Vec<&str> = titles.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids[1..7], setup::STEP_NAMES);
+
+        let mut cases: Vec<(Vec<Step>, &str, &str)> = vec![
+            (vec![], "", ""),
+            (vec![unchecked("frame", "no frame source")], "", ""),
+            (vec![unchecked("fire", "set trigger_output")], "", ""),
+        ];
+        cases.extend(
+            titles.map(|(id, title)| (vec![failed(id, Outcome::AxisDidNotMove)], id, title)),
+        );
+        for outcome in Outcome::ALL {
+            for (steps, id, title) in &cases {
+                let headline = setup::verdict(steps, outcome).headline;
+                let expected = match headline.strip_suffix(&format!("at {id}")) {
+                    Some(head) => format!("{head}at {title}"),
+                    None => headline,
+                };
+                let run = TestRun {
+                    steps: steps.clone(),
+                    outcome: Some(outcome),
+                    ..TestRun::default()
+                };
+                assert_eq!(
+                    crate::texts::render(&app, &run.verdict()),
+                    expected,
+                    "{outcome} {steps:?}"
+                );
+            }
+        }
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn the_verdict_is_empty_while_the_test_runs_and_keyed_once_it_ends() {
+        let ended = |steps, outcome| {
             let run = TestRun {
                 steps,
                 outcome: Some(outcome),
-                refusal: None,
+                ..TestRun::default()
             };
-            (run.outcome_text(), run.outcome_tone())
+            (run.verdict(), run.outcome_tone())
         };
-
-        let blind = TestRun {
-            steps: vec![unchecked("frame", "no frame source")],
-            outcome: Some(Outcome::Ok),
-            refusal: None,
-        };
-        let frame = blind
-            .rows()
-            .into_iter()
-            .find(|row| row.name == "Frame")
-            .expect("frame is one of the step names");
         assert_eq!(
-            (frame.state, frame.detail.as_str()),
-            ("not-checked", "Skipped: this rig does not send frames")
+            ended(vec![unchecked("frame", "no frame source")], Outcome::Ok),
+            (Text::new(TextKey::TestPassedFrameUnchecked), "success")
         );
         assert_eq!(
-            (blind.outcome_text().as_str(), blind.outcome_tone()),
-            ("Passed, frame not checked", "success")
-        );
-
-        assert_eq!(band(vec![], Outcome::Ok), ("Passed".to_string(), "success"));
-        assert_eq!(
-            band(
+            ended(
                 vec![unchecked("fire", "set trigger_output")],
                 Outcome::CapabilityMissing
             ),
-            ("Trigger cannot fire".to_string(), "warning")
+            (Text::new(TextKey::TestTriggerCannotFire), "warning")
         );
         assert_eq!(
-            band(
-                vec![failed("read-back", Outcome::AxisDidNotMove)],
-                Outcome::AxisDidNotMove
-            ),
-            ("Failed at Position check".to_string(), "failure")
+            ended(vec![], Outcome::Stopped),
+            (Text::new(TextKey::TestStopped), "warning")
         );
-        assert_eq!(
-            band(vec![], Outcome::Stopped),
-            ("Test stopped".to_string(), "warning")
-        );
-        let running = TestRun::default();
-        assert_eq!(running.outcome_text(), "");
+        assert_eq!(TestRun::default().verdict(), Text::plain(""));
     }
 
+    // tier: synthetic; layer: GUI controller
     #[test]
-    fn outcome_words_spell_the_outcome_id_with_spaces() {
-        assert_eq!(outcome_words(Outcome::DeviceNotFound), "device not found");
-        assert_eq!(sentence("device not found"), "Device not found");
-        assert_eq!(sentence(""), "");
+    fn view_header_words_every_failure_cause() {
+        let title = |outcome| match outcome {
+            Outcome::Ok => "Could not connect",
+            Outcome::BackendNotAvailable => "Not in this version",
+            Outcome::DeviceNotFound => "Device not found",
+            Outcome::DeviceNotResponding => "Device not responding",
+            Outcome::AxisDidNotMove => "Rail did not move",
+            Outcome::TriggerFailed => "Trigger failed",
+            Outcome::NoFrameArrived => "No frame arrived",
+            Outcome::CapabilityMissing => "Not supported by this rig",
+            Outcome::DriverProtocolError => "Driver error",
+            Outcome::Stopped => "Stopped",
+        };
+        let causes = Outcome::ALL
+            .map(|outcome| (FailureCause::Outcome(outcome), title(outcome)))
+            .into_iter()
+            .chain([
+                (FailureCause::CouldNotConnect, "Could not connect"),
+                (FailureCause::DriverNotConfirmed, "Driver not confirmed"),
+            ]);
+        for (cause, words) in causes {
+            let view = chosen_in(RigStatus::Failed {
+                cause,
+                message: "no device".to_string(),
+            })
+            .view();
+            assert_eq!(english(&view.status), words, "{cause:?}");
+            assert_eq!(english(&view.error_title), words, "{cause:?}");
+            assert_eq!(english(&view.action), "Connect", "{cause:?}");
+            assert_eq!(view.error_message, "no device");
+        }
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn view_header_words_each_status() {
+        let shown = |view: RigHeaderView| {
+            [view.name, view.status, view.action, view.error_title].map(|text| english(&text))
+        };
+        assert_eq!(
+            shown(RigSession::default().view()),
+            ["No rig", "", "Connect", ""]
+        );
+        let cases = [
+            (
+                RigStatus::NotConnected,
+                ["p", "Not connected", "Connect", ""],
+            ),
+            (driver_status(), ["p", "Not connected", "Connect", ""]),
+            (
+                RigStatus::Connecting,
+                ["p", "Connecting\u{2026}", "Connect", ""],
+            ),
+            (
+                RigStatus::Connected,
+                ["p", "Connected \u{b7} nonesuch", "Disconnect", ""],
+            ),
+        ];
+        for (status, want) in cases {
+            assert_eq!(shown(chosen_in(status.clone()).view()), want, "{status:?}");
+        }
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn view_header_names_the_connected_backend_as_the_editor_does() {
+        for (backend, want) in [
+            ("process", "Connected \u{b7} External driver"),
+            ("wemacro", "Connected \u{b7} WeMacro"),
+        ] {
+            let mut session = chosen_in(RigStatus::Connected);
+            session.selected.as_mut().unwrap().1.backend = backend.to_string();
+            assert_eq!(english(&session.view().status), want, "{backend}");
+        }
     }
 
     /// A session with a profile chosen, in `status`.
@@ -3869,10 +4116,11 @@ mod tests {
         // A rig without a frame source logs no frame and misses none.
         s.apply(shot(3_000_000, None, None));
         let list = crate::live_stack::frame_list(&s.capture, |_| None);
-        let rows: Vec<(&str, &str)> = list
+        let words = |text: &Option<Text>| text.as_ref().map(english).unwrap_or_default();
+        let rows: Vec<(String, String)> = list
             .rows
             .iter()
-            .map(|row| (row.name.as_str(), row.warning.as_str()))
+            .map(|row| (english(&row.name), words(&row.warning)))
             .collect();
         assert_eq!(
             rows,
@@ -3881,6 +4129,7 @@ mod tests {
                 ("shot 2", "No frame arrived: no frame within 1s"),
                 ("shot 3", ""),
             ]
+            .map(|(name, warning)| (name.to_string(), warning.to_string()))
         );
 
         let pass = PassReport {
@@ -3908,25 +4157,25 @@ mod tests {
         s.capture.stacks = vec![(0, None, outcome)];
         let card = crate::live_stack::run_card(&s.capture, false).expect("a card");
         assert_eq!(
-            (card.icon, card.title.as_str()),
+            (card.icon, words(&card.title).as_str()),
             (
                 "flag",
                 "1 position still without a frame after 1 re-shoot pass"
             )
         );
         assert_eq!(
-            card.closing,
+            card.closing.iter().map(english).collect::<Vec<_>>(),
             [
                 "3 shots done",
-                "re-shoot pass 1: 1 shot without a frame, re-shot at 2 mm",
-                "still without a frame: 2 mm",
+                "Re-shoot pass 1: 1 shot without a frame, re-shot at 2 mm",
+                "Still without a frame: 2 mm",
             ]
         );
     }
 
     fn failed_status() -> RigStatus {
         RigStatus::Failed {
-            words: "device not found".to_string(),
+            cause: FailureCause::Outcome(Outcome::DeviceNotFound),
             message: "no device".to_string(),
         }
     }
@@ -3941,18 +4190,21 @@ mod tests {
     #[test]
     fn view_header_button_reads_connect_or_disconnect_and_greys_while_busy() {
         let none = RigSession::default().view();
-        assert_eq!((none.action, none.action_enabled), ("Connect", false));
+        assert_eq!(
+            (none.action.key, none.action_enabled),
+            (TextKey::RigConnect, false)
+        );
         let cases = [
-            (RigStatus::NotConnected, "Connect", true),
-            (driver_status(), "Connect", true),
-            (failed_status(), "Connect", true),
-            (RigStatus::Connecting, "Connect", false),
-            (RigStatus::Connected, "Disconnect", true),
+            (RigStatus::NotConnected, TextKey::RigConnect, true),
+            (driver_status(), TextKey::RigConnect, true),
+            (failed_status(), TextKey::RigConnect, true),
+            (RigStatus::Connecting, TextKey::RigConnect, false),
+            (RigStatus::Connected, TextKey::RigDisconnect, true),
         ];
         for (status, label, enabled) in cases {
             let view = chosen_in(status.clone()).view();
             assert_eq!(
-                (view.action, view.action_enabled),
+                (view.action.key, view.action_enabled),
                 (label, enabled),
                 "{status:?}"
             );
@@ -3973,7 +4225,10 @@ mod tests {
             for session in [testing, capturing] {
                 let view = session.view();
                 assert!(!view.action_enabled, "{status:?}");
-                assert_eq!(view.action == "Disconnect", status == RigStatus::Connected);
+                assert_eq!(
+                    view.action.key == TextKey::RigDisconnect,
+                    status == RigStatus::Connected
+                );
             }
         }
     }
@@ -3987,6 +4242,118 @@ mod editor_tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::texts::english;
+
+    /// A keyed text as the English window words it.
+    fn worded(text: Option<Text>) -> Option<String> {
+        text.map(|text| english(&text))
+    }
+
+    /// A device line with its words in English.
+    fn line(note: Option<(Text, bool)>) -> Option<(String, bool)> {
+        note.map(|(note, failed)| (english(&note), failed))
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn editor_device_lines_word_each_backend_reason_and_search_error() {
+        let several = "several controllers found (a, b); set the port";
+        for (key, words) in [
+            (
+                short_reason("port", several),
+                "Several rails found. Turn Auto off to pick one.",
+            ),
+            (
+                short_reason("port", "the search was stopped"),
+                "Search stopped.",
+            ),
+            (
+                short_reason("device", "none"),
+                "No rail found. Switch it on.",
+            ),
+            (short_reason("port", "none"), "No rail found. Plug it in."),
+            (
+                short_error("no Bluetooth adapter"),
+                "No Bluetooth on this computer.",
+            ),
+            (short_error("boom"), "Search failed."),
+        ] {
+            assert_eq!(english(&Text::new(key)), words);
+        }
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn editor_device_choice_rows_mark_the_automatic_device() {
+        let device = |detail: &str, automatic| FoundDevice {
+            value: "a".to_string(),
+            detail: detail.to_string(),
+            automatic,
+        };
+        let choice = DeviceChoice {
+            column: Column::Rail,
+            id: "port".to_string(),
+            devices: vec![
+                device("FT232R", false),
+                device("", true),
+                device("FT232R", true),
+            ],
+            selected: "a".to_string(),
+        };
+        let notes: Vec<String> = choice.rows().iter().map(|row| english(&row.2)).collect();
+        assert_eq!(notes, ["FT232R", "automatic", "FT232R \u{b7} automatic"]);
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn a_refused_run_or_search_says_why_in_the_window_s_words() {
+        let path = PathBuf::from("/p/capture.toml");
+        let stopped = || SequenceError::Stopped { done: 0, total: 3 };
+        for (error, words) in [
+            (
+                SequenceError::LogExists(path.clone()),
+                "This folder holds an earlier run. Resume it or pick another folder.".to_string(),
+            ),
+            (
+                SequenceError::NoLog(path.clone()),
+                "Nothing to resume here.".to_string(),
+            ),
+            (
+                SequenceError::LogMismatch(path.clone()),
+                "This run was planned differently and cannot be resumed.".to_string(),
+            ),
+            (stopped(), stopped().to_string()),
+        ] {
+            let mut s = RigSession::default();
+            s.apply(Event::RunEnded {
+                result: Err(SecondAxisError::Run(ReshootError::Sequence(error))),
+                position_nm: None,
+            });
+            assert_eq!(worded(s.capture.message.clone()), Some(words));
+        }
+
+        let mut s = RigSession::default();
+        s.apply(Event::Searched {
+            result: Err(SearchError::NoFrameSource),
+            position_nm: None,
+        });
+        assert_eq!(
+            s.sweep.state,
+            SweepState::Failed(Text::new(TextKey::FindNeedsFrames))
+        );
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn a_session_without_a_profile_folder_says_so() {
+        let mut s = RigSession::new(None);
+        let refused = Err("No folder for profiles on this computer".to_string());
+        assert_eq!(s.select("p").map_err(|why| english(&why)), refused);
+        assert_eq!(
+            s.open_editor(Some("p")).map_err(|why| english(&why)),
+            refused
+        );
+    }
 
     /// A profile no test ever opens: no build has its backend.
     fn unopened(mechanics: &[(&str, f64)], trigger: Option<&str>) -> Profile {
@@ -4075,21 +4442,21 @@ mod editor_tests {
         assert!(editor(&mut s).can_save());
         editor(&mut s).edit_field(Column::Rail, "jog_step_um", "0.5");
         let jog = field(editor(&mut s), Column::Rail, "jog_step_um").clone();
+        assert_eq!(jog.label.as_str(), "Coarse step");
         assert_eq!(
-            (jog.label.as_str(), jog.unit.as_str()),
-            ("Coarse step", "µm")
-        );
-        assert_eq!(
-            jog.error.as_deref(),
+            worded(jog.error).as_deref(),
             Some("value 0.5 is outside the allowed range [1, 10000]")
         );
         assert!(!editor(&mut s).can_save());
         assert!(!s.save_editor(), "a refused value is never saved");
         editor(&mut s).edit_field(Column::Rail, "jog_step_um", "abc");
         assert_eq!(
-            field(editor(&mut s), Column::Rail, "jog_step_um")
-                .error
-                .as_deref(),
+            worded(
+                field(editor(&mut s), Column::Rail, "jog_step_um")
+                    .error
+                    .clone()
+            )
+            .as_deref(),
             Some("Not a number")
         );
         editor(&mut s).edit_field(Column::Rail, "jog_step_um", "2,5");
@@ -4148,9 +4515,9 @@ mod editor_tests {
         let mut e = fresh();
         assert!(e.column_enabled(Column::Rail));
         assert!(!e.column_enabled(Column::Trigger), "no rail kind yet");
-        assert_eq!(e.first_missing().as_deref(), Some("Rail"));
+        assert_eq!(worded(e.first_missing()).as_deref(), Some("Rail"));
         e.choose_kind(Column::Rail, Some("simulator"));
-        assert_eq!(e.first_missing().as_deref(), Some("Source frames"));
+        assert_eq!(worded(e.first_missing()).as_deref(), Some("Source frames"));
         assert!(!e.column_enabled(Column::Trigger));
         assert!(!e.column_enabled(Column::Frames));
         e.edit_field(Column::Rail, "frames", &path);
@@ -4175,7 +4542,7 @@ mod editor_tests {
         e.choose_kind(Column::Trigger, Some("ccapi"));
         assert!(e.column_enabled(Column::Trigger));
         assert!(!e.column_enabled(Column::Frames));
-        assert_eq!(e.first_missing().as_deref(), Some("Camera address"));
+        assert_eq!(worded(e.first_missing()).as_deref(), Some("Camera address"));
         assert!(field(&e, Column::Trigger, "host").error.is_some());
         assert!(!e.can_save());
         e.edit_field(Column::Trigger, "host", "192.168.1.42");
@@ -4364,51 +4731,86 @@ mod editor_tests {
         assert!(e.can_save());
     }
 
-    #[cfg(feature = "capture-grbl")]
-    #[test]
-    fn editor_a_segment_label_chooses_its_variant() {
-        let mut e = fresh();
-        e.choose_kind(Column::Rail, Some("grbl"));
-        let (id, label) = field(&e, Column::Rail, "axis")
-            .segments()
-            .pop()
-            .expect("the axis has variants");
-        e.choose_segment(Column::Rail, "axis", &label);
-        assert_eq!(field(&e, Column::Rail, "axis").text, id);
-        e.choose_segment(Column::Rail, "axis", "no such label");
-        assert_eq!(
-            field(&e, Column::Rail, "axis").text,
-            id,
-            "an unknown label is ignored"
-        );
-    }
-
-    #[cfg(feature = "capture-grbl")]
     #[test]
     fn editor_headings_name_each_group_once() {
-        let mut e = fresh();
-        e.choose_kind(Column::Rail, Some("grbl"));
-        assert_eq!(e.heading(Column::Rail, Group::Mechanics), "MOVEMENT");
-        assert_eq!(e.heading(Column::Rail, Group::Kind), "GRBL");
-        assert_eq!(
-            e.heading(Column::Trigger, Group::RailTrigger),
-            "GRBL TRIGGER"
-        );
-        assert_eq!(e.heading(Column::Trigger, Group::Shared), "CAMERA");
+        let kinds: [(&str, &str); _] = [
+            #[cfg(feature = "capture-grbl")]
+            ("grbl", "GRBL"),
+            #[cfg(feature = "capture-wemacro")]
+            ("wemacro", "WeMacro"),
+        ];
+        for (id, kind) in kinds {
+            let mut e = fresh();
+            e.choose_kind(Column::Rail, Some(id));
+            let heading = |column, group| english(&e.heading(column, group));
+            assert_eq!(heading(Column::Rail, Group::Mechanics), "Movement", "{id}");
+            assert_eq!(heading(Column::Rail, Group::Kind), kind, "{id}");
+            assert_eq!(
+                heading(Column::Trigger, Group::RailTrigger),
+                format!("{kind} trigger"),
+                "{id}"
+            );
+            assert_eq!(heading(Column::Trigger, Group::Shared), "Camera", "{id}");
+        }
     }
 
     #[cfg(feature = "capture-simulator")]
     #[test]
     fn editor_fill_in_names_the_name_then_the_first_missing_value() {
         let mut e = fresh();
-        assert_eq!(e.fill_in().as_deref(), Some("Profile name is missing"));
+        assert_eq!(
+            worded(e.fill_in()).as_deref(),
+            Some("Profile name is missing")
+        );
         e.edit_name("sim");
-        assert_eq!(e.fill_in().as_deref(), Some("Rail is missing"));
+        assert_eq!(worded(e.fill_in()).as_deref(), Some("Rail is missing"));
         e.choose_kind(Column::Rail, Some("simulator"));
-        let missing = e.first_missing().expect("the source frames are required");
-        assert_eq!(e.fill_in(), Some(format!("{missing} is missing")));
+        assert_eq!(
+            worded(e.fill_in()).as_deref(),
+            Some("Source frames is missing")
+        );
         e.edit_field(Column::Rail, "frames", "/some/frames");
         assert_eq!(e.fill_in(), None);
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[cfg(all(feature = "capture-grbl", feature = "capture-process"))]
+    #[test]
+    fn missing_field_is_named_in_the_window_language() {
+        let mut e = fresh();
+        e.choose_kind(Column::Rail, Some("grbl"));
+        e.edit_name("g");
+        let footer = e.fill_in().expect("the port is empty");
+
+        // An unreadable driver description is refused under a key with no field.
+        let folder = tempfile::tempdir().expect("temporary folder");
+        let driver = folder.path().join("drv");
+        std::fs::write(&driver, "").expect("driver file");
+        std::fs::write(folder.path().join("drv.settings.json"), "{").expect("description file");
+        let mut stored = unopened(&[], None);
+        stored.backend = "process".to_string();
+        stored
+            .backend_settings
+            .insert("command".to_string(), driver.display().to_string().into());
+        let Err(OpenError::Settings { detail, .. }) =
+            check_settings("process", &stored.backend_settings)
+        else {
+            panic!("the description is refused");
+        };
+        let broken = opened(stored);
+        let refusal = broken.kind_error(Column::Rail).expect("a kind refusal");
+
+        assert_eq!(english(&footer), "Port is missing");
+        assert_eq!(english(refusal), format!("description: {detail}"));
+
+        crate::window_language::apply(Some("qps"));
+        let app = crate::AppWindow::new().expect("the testing backend creates a window");
+        let label = crate::texts::param_label(&app, "capture-backend/grbl", "port", "Port");
+        assert_ne!(label, "Port");
+        let footer = crate::texts::render(&app, &footer);
+        assert!(footer.contains(label.as_str()), "{footer}");
+        let refusal = crate::texts::render(&app, refusal);
+        assert!(refusal.contains(&detail), "{refusal}");
     }
 
     #[cfg(feature = "capture-grbl")]
@@ -4517,9 +4919,7 @@ mod editor_tests {
             };
             check_part("trigger", &part).unwrap_err().to_string()
         };
-        let error = editor(&mut s)
-            .kind_error(Column::Trigger)
-            .map(str::to_string);
+        let error = worded(editor(&mut s).kind_error(Column::Trigger).cloned());
         assert_eq!(error, Some(refusal("nonesuch")));
         assert!(error.unwrap().contains("nonesuch backend is not available"));
         assert!(!editor(&mut s).can_save());
@@ -4527,9 +4927,7 @@ mod editor_tests {
         assert!(editor(&mut s).rows(Column::Trigger).is_empty());
         for &rail in compiled_backends() {
             editor(&mut s).choose_kind(Column::Trigger, Some(rail));
-            let error = editor(&mut s)
-                .kind_error(Column::Trigger)
-                .map(str::to_string);
+            let error = worded(editor(&mut s).kind_error(Column::Trigger).cloned());
             let error = error.expect("a rail backend is no part");
             assert_eq!(error, refusal(rail));
             assert!(error.contains("is a rail backend"), "{error}");
@@ -4549,14 +4947,17 @@ mod editor_tests {
         s.open_editor(Some("mine")).expect("mine loads");
         editor(&mut s).edit_name("taken");
         assert_eq!(
-            editor(&mut s).name_error.as_deref(),
+            worded(editor(&mut s).name_error.clone()).as_deref(),
             Some("Name already used")
         );
         assert!(!s.save_editor());
         assert_eq!(file(&config, "taken"), before);
         editor(&mut s).edit_name("bad name");
         let refused = profile::path(&dir(&config), "bad name").unwrap_err();
-        assert_eq!(editor(&mut s).name_error, Some(refused.to_string()));
+        assert_eq!(
+            editor(&mut s).name_error,
+            Some(Text::plain(refused.to_string()))
+        );
         assert!(!editor(&mut s).can_save());
         editor(&mut s).edit_name("mine");
         assert_eq!(editor(&mut s).name_error, None);
@@ -4730,7 +5131,11 @@ mod editor_tests {
                 assert!(field(&e, Column::Rail, id).missing(), "{case}");
                 assert!(!e.can_save(), "{case}");
                 assert!(!e.column_enabled(Column::Trigger), "{case}");
-                assert_eq!(e.fill_in(), Some(format!("{label} is missing")), "{case}");
+                assert_eq!(
+                    worded(e.fill_in()),
+                    Some(format!("{label} is missing")),
+                    "{case}"
+                );
             }
         }
     }
@@ -5046,7 +5451,7 @@ mod editor_tests {
             assert_eq!(rail_field(&s, "device").found(), Some(&Ok(partial)));
             if !opens {
                 assert_eq!(
-                    rail_field(&s, "device").device_note(),
+                    line(rail_field(&s, "device").device_note()),
                     Some(("Search stopped.".to_string(), false))
                 );
             }
@@ -5059,13 +5464,16 @@ mod editor_tests {
         let (_config, mut s, gate) = device_session("", found(&[], None));
         s.open_editor(Some("p")).expect("p loads");
         wait_until("the listing at open", || gate.calls().len() == 1);
-        assert_eq!(rail_field(&s, "port").automatic_text(), "Automatic");
+        assert_eq!(
+            english(&rail_field(&s, "port").automatic_text()),
+            "Automatic"
+        );
         s.press_device_search(Column::Rail, "port");
         assert!(!gate.stopped(), "an Auto-on field has no search to press");
         gate.answer(Ok(found(&[("/dev/ttyUSB0", true)], None)));
         wait_for_answer(&mut s);
         let port = rail_field(&s, "port");
-        assert_eq!(port.automatic_text(), "/dev/ttyUSB0 (automatic)");
+        assert_eq!(english(&port.automatic_text()), "/dev/ttyUSB0 (automatic)");
         assert_eq!(port.device_note(), None);
         assert!(
             s.device_choice().is_none(),
@@ -5087,9 +5495,9 @@ mod editor_tests {
         gate.answer(Ok(found(&[("a", false), ("b", false)], Some(reason))));
         wait_for_answer(&mut s);
         let port = rail_field(&s, "port");
-        assert_eq!(port.automatic_text(), "Automatic");
-        let line = "Several rails found. Turn Auto off to pick one.";
-        assert_eq!(port.device_note(), Some((line.to_string(), false)));
+        assert_eq!(english(&port.automatic_text()), "Automatic");
+        let words = "Several rails found. Turn Auto off to pick one.";
+        assert_eq!(line(port.device_note()), Some((words.to_string(), false)));
     }
 
     #[cfg(feature = "capture-wemacro")]
@@ -5162,7 +5570,7 @@ mod editor_tests {
         search(&mut s, &gate, "port", Ok(found(&[], None)));
         assert!(s.device_choice().is_none());
         assert_eq!(
-            rail_field(&s, "port").device_note(),
+            line(rail_field(&s, "port").device_note()),
             Some(("No device found".to_string(), false))
         );
     }
@@ -5178,10 +5586,10 @@ mod editor_tests {
         };
         search(&mut s, &gate, "port", Err(refusal));
         assert!(s.device_choice().is_none());
-        let (text, failed) = rail_field(&s, "port")
-            .device_note()
-            .expect("a line under the field");
-        assert!(failed && text == "Search failed.", "{text}");
+        assert_eq!(
+            line(rail_field(&s, "port").device_note()),
+            Some(("Search failed.".to_string(), true))
+        );
         assert_eq!(rail_field(&s, "port").text, "/dev/ttyUSB9");
     }
 
@@ -5240,9 +5648,9 @@ mod editor_tests {
     #[cfg(feature = "capture-wemacro")]
     #[test]
     fn editor_device_search_is_refused_while_a_rig_of_its_kind_is_busy() {
-        let locked = "Disconnect to search.";
-        let connecting = "Wait, then search.";
-        let testing = "Wait, then search.";
+        let locked = (TextKey::DeviceLocked, "Disconnect to search.");
+        let connecting = (TextKey::DeviceWait, "Wait, then search.");
+        let testing = connecting;
         let statuses: [(&str, Option<RigStatus>); 5] = [
             ("not connected", None),
             ("connecting", Some(RigStatus::Connecting)),
@@ -5250,7 +5658,7 @@ mod editor_tests {
             (
                 "failed",
                 Some(RigStatus::Failed {
-                    words: "refused".to_string(),
+                    cause: FailureCause::CouldNotConnect,
                     message: "no device".to_string(),
                 }),
             ),
@@ -5286,10 +5694,10 @@ mod editor_tests {
                     s.open_editor(Some("p")).expect("p loads");
                     assert_eq!(
                         s.device_search_refusal(Column::Rail, "port"),
-                        expected,
+                        expected.map(|(key, _)| key),
                         "{case}"
                     );
-                    let Some(refusal) = expected else {
+                    let Some((_, refusal)) = expected else {
                         continue;
                     };
                     assert_eq!(
@@ -5299,7 +5707,7 @@ mod editor_tests {
                     );
                     s.set_device_auto(Column::Rail, "port", false);
                     assert_eq!(
-                        s.device_line(Column::Rail, "port"),
+                        line(s.device_line(Column::Rail, "port")),
                         Some((refusal.to_string(), false)),
                         "{case}: off Auto the lock says why the button is greyed"
                     );
@@ -5311,7 +5719,7 @@ mod editor_tests {
                         "{case}: a locked field lists nothing"
                     );
                     assert_eq!(
-                        rail_field(&s, "port").automatic_text(),
+                        english(&rail_field(&s, "port").automatic_text()),
                         "Automatic",
                         "{case}"
                     );
@@ -5381,7 +5789,7 @@ mod editor_tests {
         wait_for_answer(s);
         assert_eq!(gate.calls().len(), 1, "{why}: exactly one listing");
         assert_eq!(
-            rail_field(s, "port").automatic_text(),
+            english(&rail_field(s, "port").automatic_text()),
             "/dev/ttyUSB0 (automatic)",
             "{why}"
         );
@@ -5590,11 +5998,11 @@ mod editor_tests {
         fn a_lost_device_keeps_the_sweep_s_error_and_drops_its_result() {
             let (_config, mut s) = session(&[]);
             s.status = Some(RigStatus::Failed {
-                words: "device not responding".into(),
+                cause: FailureCause::Outcome(Outcome::DeviceNotResponding),
                 message: "no answer".into(),
             });
             s.sweep = Sweep {
-                state: SweepState::Failed("no answer".into()),
+                state: SweepState::Failed(Text::plain("no answer")),
                 done: 2,
                 total: 8,
                 scored: 0,
@@ -5604,7 +6012,7 @@ mod editor_tests {
                 }),
             };
             s.apply(Event::Closed);
-            assert_eq!(s.sweep.state, SweepState::Failed("no answer".into()));
+            assert_eq!(s.sweep.state, SweepState::Failed(Text::plain("no answer")));
             assert_eq!((s.sweep.done, s.sweep.total), (2, 8));
             assert!(s.sweep.report.is_none());
         }
@@ -5673,14 +6081,14 @@ mod editor_tests {
         fn a_name_only_save_keeps_the_rig_connected_and_the_run_bound() {
             let (config, mut s) = session(&[("sim", simulator(""))]);
             connected(&mut s, "sim");
-            s.capture.message = "an earlier run".into();
+            s.capture.message = Some(Text::plain("an earlier run"));
             s.open_editor(Some("sim")).expect("sim loads");
             editor(&mut s).edit_name("renamed");
             assert!(s.save_editor());
             assert!(!s.busy(), "Save sends the rig no command");
             assert_eq!(s.status(), RigStatus::Connected);
             assert_eq!(s.selected_name(), Some("renamed"));
-            assert_eq!(s.capture.message, "an earlier run");
+            assert_eq!(s.capture.message, Some(Text::plain("an earlier run")));
             assert_eq!(profile::list(&dir(&config)).unwrap(), ["renamed"]);
         }
 
@@ -5691,8 +6099,15 @@ mod editor_tests {
             s.capture_control = Some(Arc::new(RunControl::over(Vec::new())));
             s.open_editor(Some("sim")).expect("sim loads");
             editor(&mut s).edit_field(Column::Rail, "prerun_mm", "1");
-            let reason = s.save_refusal().expect("a MOVEMENT change is refused");
-            assert!(reason.starts_with("Capture running."), "{reason}");
+            let reason = worded(s.save_refusal());
+            assert_eq!(
+                reason.as_deref(),
+                Some("Capture running. Changes apply after it.")
+            );
+            assert_eq!(
+                s.select("sim").map_err(|why| english(&why)),
+                Err("A capture is running.".to_string())
+            );
             assert!(!s.save_editor());
             assert_eq!(s.status(), RigStatus::Connected);
             s.capture_control = None;
@@ -5704,14 +6119,20 @@ mod editor_tests {
             connected(&mut s, "sim");
             s.capture_control = Some(Arc::new(RunControl::over(Vec::new())));
             turn_travel_off(&mut s, "sim");
-            let reason = s.save_refusal().expect("a connection change is refused");
-            assert!(reason.starts_with("Capture running."), "{reason}");
+            let reason = worded(s.save_refusal());
+            assert_eq!(
+                reason.as_deref(),
+                Some("Capture running. Changes apply after it.")
+            );
             assert!(!s.save_editor());
             editor(&mut s).remove_field(Column::Rail, "report_travel");
             assert_eq!(s.save_refusal(), None);
             editor(&mut s).edit_name("renamed");
-            let reason = s.save_refusal().expect("a rename is refused");
-            assert!(reason.starts_with("Capture running."), "{reason}");
+            let reason = worded(s.save_refusal());
+            assert_eq!(
+                reason.as_deref(),
+                Some("Capture running. Save under the same name.")
+            );
             assert!(!s.save_editor());
             assert_eq!(profile::list(&dir(&config)).unwrap(), ["sim"]);
             assert_eq!(s.status(), RigStatus::Connected);
@@ -5826,7 +6247,10 @@ mod editor_tests {
             settle(&mut s);
             assert!(matches!(
                 s.status(),
-                RigStatus::Failed { ref words, .. } if words == "device not responding"
+                RigStatus::Failed {
+                    cause: FailureCause::Outcome(Outcome::DeviceNotResponding),
+                    ..
+                }
             ));
             assert_eq!(s.position_nm(), None);
             assert!(!s.moving());

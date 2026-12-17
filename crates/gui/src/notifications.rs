@@ -7,6 +7,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::texts::{Text, TextKey};
+
 /// How long an ordinary toast stays up.
 pub const TOAST_DURATION: Duration = Duration::from_secs(6);
 /// How long a crash toast stays up.
@@ -53,6 +55,25 @@ pub struct CrashEvidence {
     pub unavailable: bool,
 }
 
+/// A button a record offers that opens Settings on the Storage tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationAction {
+    /// The working folder's volume is short of space.
+    ChangeWorkingFolder,
+    /// A configured folder could not be used.
+    ChangeFolder,
+}
+
+impl NotificationAction {
+    /// The word the window's notification row and toast switch on.
+    pub fn id(self) -> &'static str {
+        match self {
+            NotificationAction::ChangeWorkingFolder => "working-folder",
+            NotificationAction::ChangeFolder => "folder",
+        }
+    }
+}
+
 /// One user-facing event, kept for the session. Appended, never edited or
 /// removed, so a later event, a retry or a tab switch never drops what an
 /// earlier one recorded.
@@ -63,10 +84,13 @@ pub struct Notification {
     pub kind: Kind,
     pub source: Source,
     /// The short summary a toast shows.
-    pub title: String,
-    /// The complete text.
-    pub message: String,
-    pub project_title: Option<String>,
+    pub title: Text,
+    /// The complete text, less `detail`.
+    pub message: Text,
+    /// A cause in the words of the pipeline or the system, shown on its own
+    /// line below `message`.
+    pub detail: Option<String>,
+    pub project_title: Option<Text>,
     pub project_path: Option<PathBuf>,
     /// The save target of a failed save.
     pub target: Option<PathBuf>,
@@ -75,36 +99,38 @@ pub struct Notification {
     /// Local `HH:MM` of the publication.
     pub at: String,
     pub read: bool,
+    /// Arrived since the center was last closed; its row carries a mark.
+    pub new: bool,
     /// Set when the event arrived while the window was in the background and
     /// is due a native banner.
     pub native: bool,
     pub crash: Option<CrashEvidence>,
-    /// The page the toast's link opens in the browser.
+    /// The page the toast's button opens in the browser.
     pub url: Option<String>,
+    /// The Settings shortcut the toast button and the expanded row offer.
+    pub action: Option<NotificationAction>,
 }
 
 impl Notification {
-    pub fn new(
-        kind: Kind,
-        source: Source,
-        title: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn new(kind: Kind, source: Source, title: Text, message: Text) -> Self {
         Notification {
             id: 0,
             kind,
             source,
-            title: title.into(),
-            message: message.into(),
+            title,
+            message,
+            detail: None,
             project_title: None,
             project_path: None,
             target: None,
             frame: None,
             at: String::new(),
             read: false,
+            new: false,
             native: false,
             crash: None,
             url: None,
+            action: None,
         }
     }
 }
@@ -115,6 +141,14 @@ impl Notification {
 pub struct Banner {
     pub title: String,
     pub body: String,
+}
+
+/// A banner still to be worded: the record's title and the parts of its context
+/// line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingBanner {
+    pub title: Text,
+    pub context: Vec<Text>,
 }
 
 /// The toast on screen. `deadline` is `None` while paused, with the time
@@ -141,7 +175,7 @@ pub struct Notifications {
     expanded: bool,
     published: u64,
     /// Banners due for events no record is kept of.
-    announced: Vec<Banner>,
+    announced: Vec<PendingBanner>,
 }
 
 impl Default for Notifications {
@@ -260,6 +294,7 @@ impl Notifications {
         let id = self.records.last().map_or(1, |n| n.id + 1);
         record.id = id;
         record.read = false;
+        record.new = true;
         record.native = false;
         if !self.projects_open {
             if !self.focused {
@@ -328,8 +363,13 @@ impl Notifications {
         self.suppress();
     }
 
+    /// Closes an open center and clears every record's new mark.
     pub fn close_center(&mut self) {
-        self.center_open = false;
+        if std::mem::take(&mut self.center_open) {
+            for record in &mut self.records {
+                record.new = false;
+            }
+        }
     }
 
     /// Records whether the Projects overview is open. Opening it closes the
@@ -338,7 +378,7 @@ impl Notifications {
     pub fn set_projects_open(&mut self, open: bool) {
         self.projects_open = open;
         if open {
-            self.center_open = false;
+            self.close_center();
             self.suppress();
         }
     }
@@ -374,7 +414,7 @@ impl Notifications {
 
     /// The native banner due for every announced event and every record marked
     /// for one, each handed out once.
-    pub fn take_native(&mut self) -> Vec<Banner> {
+    pub fn take_native(&mut self) -> Vec<PendingBanner> {
         let mut banners = std::mem::take(&mut self.announced);
         for record in &mut self.records {
             if std::mem::take(&mut record.native) {
@@ -416,52 +456,63 @@ impl Notifications {
     }
 }
 
-fn banner(record: &Notification) -> Banner {
-    Banner {
+fn banner(record: &Notification) -> PendingBanner {
+    PendingBanner {
         title: record.title.clone(),
-        body: context_line(record),
+        context: context_line(record),
     }
 }
 
-/// A row's context line: the source (omitted for a run), the project title,
-/// the frame file, save-target file or crash report count, and the time,
-/// each present part joined by ` · `.
-pub fn context_line(record: &Notification) -> String {
+/// The context parts of `record` followed by the time of publication, where stamped.
+pub fn context_line(record: &Notification) -> Vec<Text> {
+    let mut parts = context_parts(record);
+    if !record.at.is_empty() {
+        parts.push(Text::plain(&record.at));
+    }
+    parts
+}
+
+/// The parts of a row's context line: the source (omitted for a run), the
+/// project title, and the frame file, save-target file or crash report count,
+/// each where present.
+pub(crate) fn context_parts(record: &Notification) -> Vec<Text> {
     let source = match record.source {
         Source::Run => None,
-        Source::Save => Some("Save".to_string()),
-        Source::Import => Some("Import".to_string()),
-        Source::Startup => Some("Startup".to_string()),
+        Source::Save => Some(TextKey::SourceSave),
+        Source::Import => Some(TextKey::SourceImport),
+        Source::Startup => Some(TextKey::SourceStartup),
     };
     let file = |path: &PathBuf| path.file_name().map(|n| n.to_string_lossy().into_owned());
     let detail = record
         .frame
         .clone()
         .or_else(|| record.target.as_ref().and_then(file))
+        .map(Text::plain)
         .or_else(|| {
             record
                 .crash
                 .as_ref()
                 .filter(|crash| crash.reports > 0)
-                .map(|crash| match crash.reports {
-                    1 => "1 crash report".to_string(),
-                    n => format!("{n} crash reports"),
-                })
+                .map(|crash| Text::new(TextKey::CrashReports).count(crash.reports))
         });
-    let time = (!record.at.is_empty()).then(|| record.at.clone());
-    [source, record.project_title.clone(), detail, time]
+    [source.map(Text::new), record.project_title.clone(), detail]
         .into_iter()
         .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::texts::english;
 
     fn note(kind: Kind) -> Notification {
-        Notification::new(kind, Source::Run, "title", "message")
+        Notification::new(
+            kind,
+            Source::Run,
+            Text::plain("title"),
+            Text::plain("message"),
+        )
     }
 
     fn secs(n: u64) -> Duration {
@@ -669,53 +720,176 @@ mod tests {
         assert!(!store.expanded(), "a new selection starts collapsed");
     }
 
+    fn english_line(record: &Notification) -> String {
+        context_line(record)
+            .iter()
+            .map(english)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
     #[test]
     fn context_line_names_project_frame_and_time() {
         let mut brightness = note(Kind::Warning);
-        brightness.project_title = Some("Mantis".into());
+        brightness.project_title = Some(Text::plain("Mantis"));
         brightness.frame = Some("02.tif".into());
         brightness.at = "16:41".into();
-        assert_eq!(context_line(&brightness), "Mantis · 02.tif · 16:41");
+        assert_eq!(
+            context_line(&brightness),
+            ["Mantis", "02.tif", "16:41"].map(Text::plain),
+            "a run names no source"
+        );
+        assert_eq!(english_line(&brightness), "Mantis · 02.tif · 16:41");
 
-        let mut save = Notification::new(Kind::Failure, Source::Save, "t", "m");
-        save.project_title = Some("Mantis".into());
+        let mut save = note(Kind::Failure);
+        save.source = Source::Save;
+        save.project_title = Some(Text::plain("Mantis"));
         save.target = Some(PathBuf::from("/data/out/mantis.ffp"));
         save.at = "16:43".into();
-        assert_eq!(context_line(&save), "Save · Mantis · mantis.ffp · 16:43");
+        assert_eq!(context_line(&save)[0], Text::new(TextKey::SourceSave));
+        assert_eq!(english_line(&save), "Save · Mantis · mantis.ffp · 16:43");
 
-        let mut import = Notification::new(Kind::Info, Source::Import, "t", "m");
-        import.project_title = Some("Mantis".into());
+        let mut import = note(Kind::Info);
+        import.source = Source::Import;
+        import.project_title = Some(Text::plain("Mantis"));
         import.at = "16:42".into();
-        assert_eq!(context_line(&import), "Import · Mantis · 16:42");
+        assert_eq!(context_line(&import)[0], Text::new(TextKey::SourceImport));
+        assert_eq!(english_line(&import), "Import · Mantis · 16:42");
 
-        let mut crash = Notification::new(Kind::Crash, Source::Startup, "t", "m");
+        let mut live = note(Kind::Warning);
+        live.project_title = Some(Text::new(TextKey::LiveStackTitle));
+        assert_eq!(context_line(&live), [Text::new(TextKey::LiveStackTitle)]);
+        assert_eq!(english_line(&live), "Live stack");
+
+        let mut crash = note(Kind::Crash);
+        crash.source = Source::Startup;
         crash.at = "16:40".into();
         crash.crash = Some(CrashEvidence {
             reports: 1,
             ..CrashEvidence::default()
         });
-        assert_eq!(context_line(&crash), "Startup · 1 crash report · 16:40");
+        assert_eq!(
+            context_line(&crash),
+            [
+                Text::new(TextKey::SourceStartup),
+                Text::new(TextKey::CrashReports).count(1),
+                Text::plain("16:40"),
+            ]
+        );
+        assert_eq!(english_line(&crash), "Startup · 1 crash report · 16:40");
 
         assert_eq!(
             context_line(&note(Kind::Info)),
-            "",
+            [],
             "missing parts are skipped"
         );
     }
 
     #[test]
     fn crash_context_keeps_its_count_after_acknowledgement() {
-        let mut crash = Notification::new(Kind::Crash, Source::Startup, "t", "m");
+        let mut crash = note(Kind::Crash);
+        crash.source = Source::Startup;
         crash.crash = Some(CrashEvidence {
-            ids: vec!["a".into(), "b".into()],
-            reports: 2,
+            ids: vec!["a".into(), "b".into(), "c".into()],
+            reports: 3,
             ..CrashEvidence::default()
         });
-        assert_eq!(context_line(&crash), "Startup · 2 crash reports");
+        assert_eq!(
+            context_line(&crash)[1],
+            Text::new(TextKey::CrashReports).count(3)
+        );
+        assert_eq!(english_line(&crash), "Startup · 3 crash reports");
         let evidence = crash.crash.as_mut().unwrap();
         evidence.ids.clear();
         evidence.acknowledged = true;
-        assert_eq!(context_line(&crash), "Startup · 2 crash reports");
+        assert_eq!(english_line(&crash), "Startup · 3 crash reports");
+    }
+
+    fn marks(store: &Notifications) -> Vec<bool> {
+        store.records().iter().map(|n| n.new).collect()
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn new_mark_set_by_arrival_and_cleared_on_close() {
+        let t0 = Instant::now();
+        let mut store = Notifications::default();
+        store.publish(note(Kind::Info), t0);
+        store.publish(note(Kind::Failure), t0);
+        store.open_center();
+        assert_eq!(marks(&store), [true, true], "both arrived unseen");
+        store.close_center();
+        assert_eq!(marks(&store), [false, false]);
+        store.publish(note(Kind::Info), t0);
+        store.open_center();
+        assert_eq!(
+            marks(&store),
+            [false, false, true],
+            "the seen ones stay unmarked"
+        );
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn new_mark_on_arrival_with_the_centre_open() {
+        let t0 = Instant::now();
+        let mut store = Notifications::default();
+        store.open_center();
+        let id = store.publish(note(Kind::Info), t0);
+        assert!(store.get(id).unwrap().read && store.get(id).unwrap().new);
+        store.open_center();
+        assert_eq!(marks(&store), [true], "kept until the close");
+        store.close_center();
+        assert_eq!(marks(&store), [false]);
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn new_mark_survives_projects_only_when_the_centre_was_shut() {
+        let t0 = Instant::now();
+        let mut store = Notifications::default();
+        store.publish(note(Kind::Info), t0);
+        store.set_projects_open(true);
+        store.publish(note(Kind::Info), t0);
+        store.close_center();
+        assert_eq!(marks(&store), [true, true], "no centre was closed");
+        store.set_projects_open(false);
+        store.open_center();
+        store.set_projects_open(true);
+        assert_eq!(marks(&store), [false, false], "Projects closed the centre");
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn new_mark_is_independent_of_read_and_acknowledgement() {
+        let t0 = Instant::now();
+        let mut store = Notifications::default();
+        store.set_focused(false);
+        let mut crash = note(Kind::Crash);
+        crash.crash = Some(CrashEvidence::default());
+        let id = store.publish(crash, t0);
+        let record = store.get(id).unwrap();
+        assert!(record.new && !record.read && record.native);
+        assert_eq!(store.unread(), 1);
+
+        store
+            .get_mut(id)
+            .unwrap()
+            .crash
+            .as_mut()
+            .unwrap()
+            .acknowledged = true;
+        let record = store.get(id).unwrap();
+        assert!(record.new && !record.read, "acknowledging reads nothing");
+
+        store.set_focused(true);
+        store.open_center();
+        assert_eq!(store.unread(), 0);
+        assert_eq!(marks(&store), [true], "reading keeps the mark");
+        store.close_center();
+        let record = store.get(id).unwrap();
+        assert!(!record.new && record.read);
+        assert!(record.crash.as_ref().unwrap().acknowledged);
     }
 
     #[test]

@@ -1,0 +1,207 @@
+# Shooting with a focusing rail: the Live stack tab.
+# The connected shots use the practice driver, which replays fixtures/mantis-512
+# as the camera's pictures. Build it first:
+#   cargo build -p focusforge-capture-backends --features process,simulator --bin focusforge-sim-driver
+# The rig editor shot needs a computer with no WeMacro rail plugged in.
+# The capturing shots write to their own scratch folder, so no unfinished run
+# of one shot shows up as Resume in another.
+
+# A new WeMacro profile; no rail attached.
+[[shot]]
+name  = "capture-rig-editor"
+args  = []
+steps = [
+  ["click-label", "Take live stack"],
+  ["pause", "1000"],
+  ["click-id", "FFRigHeader::name"],
+  ["pause", "700"],
+  ["click-label", "New profile…"],
+  ["wait-text", "Name the profile", "30"],
+  ["pause", "700"],
+  ["click-id", "FFTextField::input"],
+  ["type", "macro-rail"],
+  ["click-id", "RigColumn::menu"],
+  ["pause", "700"],
+  ["click-label", "WeMacro"],
+  ["wait-text", "No rail found", "30"],
+  ["pause", "800"],
+]
+out   = "assets/manual/capture/capture-rig-editor.png"
+
+# The connection test after it passed.
+[[shot]]
+name  = "capture-connection-test"
+args  = []
+env   = { PATH = "{checkout}/target/debug:/usr/local/bin:/usr/bin:/bin" }
+steps = [
+  ["click-label", "Take live stack"],
+  ["pause", "1000"],
+  ["click-id", "FFRigHeader::name"],
+  ["pause", "700"],
+  ["click-label", "New profile…"],
+  ["wait-text", "Name the profile", "30"],
+  ["pause", "700"],
+  ["click-id", "FFTextField::input"],
+  ["type", "macro-rail"],
+  ["click-id", "RigColumn::menu"],
+  ["pause", "700"],
+  ["click-label", "External driver"],
+  ["click-id", "FFField::input", "3"],
+  ["type", "focusforge-sim-driver"],
+  ["click-label", "Add setting"],
+  ["click-id", "FFField::input", "4"],
+  ["type", "args"],
+  ["click-id", "FFField::input", "5"],
+  ["type", '["frames={checkout}/fixtures/mantis-512/frames", "frames_span_mm=[0.0, 2.0]"]'],
+  ["pause", "500"],
+  ["click-label", "Save"],
+  ["click-id", "FFRigHeader::action"],
+  ["wait-text", "Run this driver?", "30"],
+  ["click-label", "Run and connect"],
+  ["wait-text", "Connected", "60"],
+  ["click-id", "FFRigHeader::name"],
+  ["pause", "700"],
+  ["click-label", "Test connection…"],
+  ["wait-text", "Passed", "90"],
+  ["pause", "800"],
+]
+out   = "assets/manual/capture/capture-connection-test.png"
+crop  = "FFModalPanel::panel"
+
+# Connected, the range typed in the Settings tab.
+[[shot]]
+name  = "capture-live-settings"
+args  = []
+env   = { PATH = "{checkout}/target/debug:/usr/local/bin:/usr/bin:/bin" }
+steps = [
+  ["click-label", "Take live stack"],
+  ["pause", "1000"],
+  ["click-id", "FFRigHeader::name"],
+  ["pause", "700"],
+  ["click-label", "New profile…"],
+  ["wait-text", "Name the profile", "30"],
+  ["pause", "700"],
+  ["click-id", "FFTextField::input"],
+  ["type", "macro-rail"],
+  ["click-id", "RigColumn::menu"],
+  ["pause", "700"],
+  ["click-label", "External driver"],
+  ["click-id", "FFField::input", "3"],
+  ["type", "focusforge-sim-driver"],
+  ["click-label", "Add setting"],
+  ["click-id", "FFField::input", "4"],
+  ["type", "args"],
+  ["click-id", "FFField::input", "5"],
+  ["type", '["frames={checkout}/fixtures/mantis-512/frames", "frames_span_mm=[0.0, 2.0]"]'],
+  ["pause", "500"],
+  ["click-label", "Save"],
+  ["click-id", "FFRigHeader::action"],
+  ["wait-text", "Run this driver?", "30"],
+  ["click-label", "Run and connect"],
+  ["wait-text", "Connected", "60"],
+  ["click-id", "FFUnderlineTabs::label", "1"],
+  ["click-id", "FFField::input", "0"],
+  ["type", "0"],
+  ["click-id", "FFField::input", "1"],
+  ["type", "2"],
+  ["click-id", "FFField::input", "2"],
+  ["type", "250"],
+  ["set-value", "FFTextField::input", "/tmp/Pictures/FocusForge"],
+  ["click-id", "FFPaneLabel::label-text", "0"],
+  ["pause", "1500"],
+]
+out   = "assets/manual/capture/capture-live-settings.png"
+
+# A capture part way through, the frame list showing.
+[[shot]]
+name  = "capture-running"
+args  = []
+env   = { PATH = "{checkout}/target/debug:/usr/local/bin:/usr/bin:/bin" }
+steps = [
+  ["click-label", "Take live stack"],
+  ["pause", "1000"],
+  ["click-id", "FFRigHeader::name"],
+  ["pause", "700"],
+  ["click-label", "New profile…"],
+  ["wait-text", "Name the profile", "30"],
+  ["pause", "700"],
+  ["click-id", "FFTextField::input"],
+  ["type", "macro-rail"],
+  ["click-id", "RigColumn::menu"],
+  ["pause", "700"],
+  ["click-label", "External driver"],
+  ["click-id", "FFField::input", "3"],
+  ["type", "focusforge-sim-driver"],
+  ["click-label", "Add setting"],
+  ["click-id", "FFField::input", "4"],
+  ["type", "args"],
+  ["click-id", "FFField::input", "5"],
+  ["type", '["frames={checkout}/fixtures/mantis-512/frames", "frames_span_mm=[0.0, 2.0]"]'],
+  ["pause", "500"],
+  ["click-label", "Save"],
+  ["click-id", "FFRigHeader::action"],
+  ["wait-text", "Run this driver?", "30"],
+  ["click-label", "Run and connect"],
+  ["wait-text", "Connected", "60"],
+  ["click-id", "FFUnderlineTabs::label", "1"],
+  ["click-id", "FFField::input", "0"],
+  ["type", "0"],
+  ["click-id", "FFField::input", "1"],
+  ["type", "2"],
+  ["click-id", "FFField::input", "2"],
+  ["type", "250"],
+  ["set-value", "FFTextField::input", "{run}/out"],
+  ["click-id", "FFUnderlineTabs::label", "0"],
+  ["click-label", "Start capture"],
+  ["click-id", "FFPaneLabel::label-text", "0"],
+  ["wait-text", "Shot 6 of 9", "120"],
+  ["pause", "700"],
+]
+out   = "assets/manual/capture/capture-running.png"
+
+# The same capture after its last shot and re-shoots.
+[[shot]]
+name  = "capture-finished"
+args  = []
+env   = { PATH = "{checkout}/target/debug:/usr/local/bin:/usr/bin:/bin" }
+steps = [
+  ["click-label", "Take live stack"],
+  ["pause", "1000"],
+  ["click-id", "FFRigHeader::name"],
+  ["pause", "700"],
+  ["click-label", "New profile…"],
+  ["wait-text", "Name the profile", "30"],
+  ["pause", "700"],
+  ["click-id", "FFTextField::input"],
+  ["type", "macro-rail"],
+  ["click-id", "RigColumn::menu"],
+  ["pause", "700"],
+  ["click-label", "External driver"],
+  ["click-id", "FFField::input", "3"],
+  ["type", "focusforge-sim-driver"],
+  ["click-label", "Add setting"],
+  ["click-id", "FFField::input", "4"],
+  ["type", "args"],
+  ["click-id", "FFField::input", "5"],
+  ["type", '["frames={checkout}/fixtures/mantis-512/frames", "frames_span_mm=[0.0, 2.0]"]'],
+  ["pause", "500"],
+  ["click-label", "Save"],
+  ["click-id", "FFRigHeader::action"],
+  ["wait-text", "Run this driver?", "30"],
+  ["click-label", "Run and connect"],
+  ["wait-text", "Connected", "60"],
+  ["click-id", "FFUnderlineTabs::label", "1"],
+  ["click-id", "FFField::input", "0"],
+  ["type", "0"],
+  ["click-id", "FFField::input", "1"],
+  ["type", "2"],
+  ["click-id", "FFField::input", "2"],
+  ["type", "250"],
+  ["set-value", "FFTextField::input", "{run}/out"],
+  ["click-id", "FFUnderlineTabs::label", "0"],
+  ["click-label", "Start capture"],
+  ["click-id", "FFPaneLabel::label-text", "0"],
+  ["wait-text", "Last run", "240"],
+  ["pause", "2000"],
+]
+out   = "assets/manual/capture/capture-finished.png"

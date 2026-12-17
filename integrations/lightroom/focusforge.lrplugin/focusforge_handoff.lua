@@ -348,16 +348,19 @@ local function result_name(paths, first_source)
     return nil
   end
   local frames = M.paths("").frames:match("[^/\\]*$")
-  local extension = paths[1]:match("[^/\\]*$"):match("^" .. frames .. "%.(.+)$")
+  local leaf = paths[1]:match("[^/\\]*$")
+  local extension = leaf:match("^" .. frames .. "%.(.+)$")
+    or leaf:match("^" .. frames .. "%-[%l%d][%l%d%-]*%.(.+)$")
   local stem = first_source:match("[^/\\]*$"):match("^(.*)%.[^.]*$") or first_source:match("[^/\\]*$")
   if not extension or stem == "" then return nil end
   return stem .. "-stacked." .. extension
 end
 
---- The name the editor's single, untouched default export (`frames.<ext>`) is imported
---- under, `<first source stem>-stacked.<ext>` as headless mode names its result; nil
---- keeps every exported file as exported. `paths`: the exported files; `first_source`:
---- the first source's path or leaf. Never raises: an internal error answers nil.
+--- The name the editor's single, untouched default export (`frames-<algorithm>.<ext>`
+--- or `frames.<ext>`) is imported under, `<first source stem>-stacked.<ext>` as headless
+--- mode names its result; nil keeps every exported file as exported. `paths`: the
+--- exported files; `first_source`: the first source's path or leaf. Never raises: an
+--- internal error answers nil.
 function M.editor_result_name(paths, first_source)
   local ok, name = pcall(result_name, paths, first_source)
   if ok then return name end

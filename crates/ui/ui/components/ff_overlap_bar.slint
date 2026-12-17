@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// One segment per neighbour pair, a tick under every boundary with image
-// numbers on some, the selected boundary's marker, the hovered pair's or
-// boundary's tooltip above, one loading band while pending.
+// One segment per neighbour pair, the two beside the selected boundary
+// emphasized, a tick under every boundary with image numbers on some, the
+// selected boundary's marker, the hovered pair's or boundary's tooltip above,
+// one loading band while pending.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
@@ -86,7 +87,7 @@ export component FFOverlapBar inherits Rectangle {
     pure function tick-x(k: int) -> length {
         return k == 1 ? 0px
             : k == root.frames ? root.width - ShellGeometry.overlap-tick-width
-            : (k - 1) * root.pitch - ShellGeometry.overlap-segment-gap;
+            : (k - 1) * root.pitch - (ShellGeometry.overlap-segment-gap + ShellGeometry.overlap-tick-width) / 2;
     }
     pure function number-x(k: int) -> length {
         return root.tick-x(k) + (ShellGeometry.overlap-tick-width - ShellGeometry.overlap-number-width) / 2;
@@ -123,6 +124,7 @@ export component FFOverlapBar inherits Rectangle {
         width: root.pitch - ShellGeometry.overlap-segment-gap;
         scale: segment.scale;
         has-data: segment.has-data;
+        emphasized: i == root.selected-boundary - 2 || i == root.selected-boundary - 1;
         dimmed: segment.dimmed;
         percent: segment.percent;
         pending: root.pending;
@@ -162,7 +164,7 @@ export component FFOverlapBar inherits Rectangle {
                 ? Theme.text-primary
                 : Theme.text-muted;
             font-size: Theme.text-body.size;
-            font-weight: Theme.text-body.weight;
+            font-weight: root.selected-boundary == k + 1 ? Theme.text-section-title.weight : Theme.text-body.weight;
             horizontal-alignment: center;
         }
     }
@@ -193,9 +195,9 @@ export component FFOverlapBar inherits Rectangle {
         height: 0px;
         Rectangle {
             x: parent.line-x;
-            y: 0px;
+            y: -ShellGeometry.overlap-marker-gap;
             width: ShellGeometry.overlap-boundary-line-width;
-            height: ShellGeometry.overlap-bar-height + ShellGeometry.overlap-tick-height;
+            height: ShellGeometry.overlap-marker-gap + ShellGeometry.overlap-bar-height + ShellGeometry.overlap-tick-height;
             background: Theme.text-primary;
         }
         Path {

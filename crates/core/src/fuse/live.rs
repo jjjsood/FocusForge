@@ -21,6 +21,7 @@ use crate::algorithm::{
 use crate::align::{Transform, WarpingReader};
 use crate::fuse::depth_map::{DepthMap, FoldScratch, FoldState, fold_frame};
 use crate::fuse::error::algorithm_error;
+use crate::fuse::laplacian::featureless_smoothing;
 use crate::gpu::AlignBackend;
 use crate::io::{FrameReader, TiffSpec, TiffWriter};
 use crate::params::{ParamValue, ParamValues, StackContext};
@@ -144,6 +145,7 @@ impl Drop for PooledBuffers<'_> {
 impl LiveDepthMap {
     /// A live stack over `width x height` frames. `values` are checked
     /// against the `depth-map` parameters; absent keys take their defaults.
+    /// `featureless-smoothing` above `0` is refused: a live stack has no featureless smoothing.
     pub fn new(
         width: u32,
         height: u32,
@@ -152,6 +154,11 @@ impl LiveDepthMap {
         tile_size: u32,
     ) -> Result<Self, AlgorithmError> {
         crate::params::validate(DepthMap.params(), values)?;
+        if featureless_smoothing(values) > 0.0 {
+            return Err(failed(
+                "smoothing featureless areas is not available while stacking live",
+            ));
+        }
         if samples_per_pixel == 0 {
             return Err(failed("samples per pixel must be non-zero"));
         }
@@ -286,6 +293,7 @@ impl LiveDepthMap {
                             best: &mut state.best,
                             winner: &mut state.winner.samples,
                             out: &mut state.composite.samples,
+                            gate: None,
                         },
                         index,
                         frame_tile,

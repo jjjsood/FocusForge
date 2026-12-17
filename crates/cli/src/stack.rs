@@ -2,10 +2,12 @@
 
 //! `focusforge-cli stack`: groups the input frames, resolves a registered
 //! `StackAlgorithm` and hands each group to `focusforge_core::pipeline::run`,
-//! which seals one project per group. Every refusal fires before a frame is
-//! opened where the check allows it (algorithm id, `--set` values), and
-//! before a tile is read otherwise.
+//! which seals one project per group; under `--image` each held result is
+//! encoded as one image instead. Every refusal fires before a frame is opened
+//! where the check allows it (algorithm id, `--set` values), and before a tile
+//! is read otherwise.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -19,20 +21,25 @@ use focusforge_core::defect_repair::{DefectReport, DefectSettings};
 use focusforge_core::equalize::{EqualizationReport, EqualizeSettings};
 use focusforge_core::gpu::{AlignBackend, TileBackend};
 use focusforge_core::io::{
-    DevelopStore, FrameReader, Group, Proposal, Rect, open_frame_set_with, propose,
+    DevelopStore, FrameReader, Group, GroupSignal, Proposal, ReaderKind, Rect, open_frame_set_with,
+    propose,
 };
 use focusforge_core::job::{JobControl, JobStage, StageCache};
 use focusforge_core::params::{self, ParamValue, ParamValues, Provenance};
 use focusforge_core::pipeline::{FuseTileTiming, develop_tile_share, host_workers, plan_tile_size};
+use focusforge_core::project::export::{
+    ExportFormat, ExportOptions, MetadataOptions, proposed_export_name,
+};
 use focusforge_core::project::{self, PROJECT_EXTENSION};
 use focusforge_core::registry;
-use focusforge_core::tile::{InFlightBound, TileScheduler, TileSchedulerOptions};
+use focusforge_core::tile::{InFlightBound, TileScheduler, TileSchedulerOptions, TileSizeSource};
 use focusforge_core::timing::{TimingSnapshot, timing_snapshot};
 use focusforge_diagnostics::MIRRORED_OUTPUT_TARGET;
 use focusforge_gpu::budget::VramBudget;
 use serde::Serialize;
 
 use crate::align::{AlignOptions, AlignmentEntry, resolve_align_algo};
+use crate::export::{FormatArgs, resolve_export_options, resolve_metadata_options};
 use crate::groups::{self, GroupArgs};
 use crate::job::{self, JobOptions};
 use crate::preset::{self, PresetOptions};
@@ -58,6 +65,9 @@ pub struct StackReport {
     pub display_name: String,
     pub params: Vec<ParamReport>,
     pub tile_size: u32,
+    /// Where `tile_size` came from: `stated`, `device_cap`, `thread_budget` or
+    /// `device_budget`.
+    pub tile_size_source: TileSizeSource,
     pub levels: u32,
     pub margin: u32,
     pub tiles: usize,
@@ -134,6 +144,13 @@ pub struct StackReport {
     /// the three device fields above as `null`; one that fused tiles on it
     /// before the loss keeps the adapter as `backend` and those fields.
     pub gpu_fallback: Option<String>,
+    /// The device verdict's reason for the path the run took: both measured
+    /// figures on an integrated adapter, or that nothing was measured (a
+    /// discrete adapter, a failed measurement); `null` when the path was
+    /// forced by `--cpu` or `--gpu` or the run asked no verdict. Whatever the
+    /// verdict, a device one included, `backend` is `cpu` when no tile ran on
+    /// the device.
+    pub device_choice: Option<String>,
     /// `true` only when the brightness estimate came out of the stage cache;
     /// `false` for a computed one, or when equalization was off.
     pub equalization_cached: bool,
@@ -191,8 +208,8 @@ pub struct StackReport {
     pub align_backend: Option<String>,
 }
 
-/// The settled device (VRAM) budget and its provenance. Lives in the CLI
-/// because `core` has no concept of VRAM.
+/// The device (VRAM) budget a run fused under and its provenance. Lives in
+/// the CLI because `core` has no concept of VRAM.
 #[derive(Clone, Copy)]
 pub struct DeviceBudgetReport {
     pub max_device_bytes: u64,
@@ -205,16 +222,14 @@ pub struct DeviceBudgetReport {
 /// `GPU_BACKEND` `OnceLock` and no second probe or ceiling is observed.
 pub struct BackendChoice {
     pub backend: Option<&'static dyn TileBackend>,
-    pub device_budget: Option<DeviceBudgetReport>,
     pub device_peak: Option<&'static VramBudget>,
 }
 
 impl BackendChoice {
-    /// The CPU path: no backend, no device budget, no device peak.
+    /// The CPU path: no backend, no device peak.
     pub fn cpu() -> Self {
         BackendChoice {
             backend: None,
-            device_budget: None,
             device_peak: None,
         }
     }
@@ -293,6 +308,9 @@ pub struct DryRunPlan {
     /// resolved parameters -- resolved, never run.
     pub align: Option<DryRunAlignPlan>,
     pub tile_size: u32,
+    /// Where `tile_size` came from: `stated`, `device_cap`, `thread_budget` or
+    /// `device_budget`.
+    pub tile_size_source: TileSizeSource,
     pub levels: u32,
     pub margin: u32,
     pub tiles: usize,
@@ -338,6 +356,7 @@ pub struct DryRunAlignPlan {
 pub fn run(
     dir: &Path,
     output: Option<&Path>,
+    image: Option<&str>,
     algo_id: Option<&str>,
     json: bool,
     set: &SetArgs,
@@ -347,7 +366,7 @@ pub fn run(
     preset_opts: &PresetOptions<'_>,
     group_args: &GroupArgs,
     argv: &[String],
-    no_gpu: bool,
+    request: focusforge_gpu::DeviceRequest,
     max_host_memory: Option<u64>,
     max_vram: Option<u64>,
 ) -> ExitCode {
@@ -411,12 +430,14 @@ pub fn run(
         },
     };
 
-    // This crate's GPU backend is a WGSL port of exactly one algorithm, so
-    // every other id stays on the CPU path -- `crate::resolve_backend`
-    // (`focusforge_gpu::harness::backend_for`) holds that gate itself.
-    let choice = crate::resolve_backend(algo.id(), no_gpu, max_vram, job_opts.quiet);
+    // An id the GPU backend has no kernel for stays on the CPU path --
+    // `crate::resolve_backend` (`focusforge_gpu::harness::backend_for`) holds
+    // that gate itself.
+    let choice = match crate::resolve_backend(algo.id(), request, max_vram, job_opts.quiet) {
+        Ok(choice) => choice,
+        Err(message) => return refuse(message),
+    };
     let backend = choice.backend;
-    let device_budget_report = choice.device_budget;
     let device_peak = choice.device_peak;
 
     // Parse `--set` against the algorithm's schema chained with the project
@@ -473,9 +494,12 @@ pub fn run(
     // message; here it only means no accelerator.
     let align_choice = if align_opts.align {
         match resolve_align_algo(align_opts.algo.or(file.align_algo.as_deref())) {
-            Ok(align_algo) => {
-                crate::resolve_align_backend(align_algo.id(), no_gpu, max_vram, job_opts.quiet)
-            }
+            Ok(align_algo) => crate::resolve_align_backend(
+                align_algo.id(),
+                request == focusforge_gpu::DeviceRequest::Cpu,
+                max_vram,
+                job_opts.quiet,
+            ),
             Err(_) => AlignBackendChoice::cpu(),
         }
     } else {
@@ -487,6 +511,11 @@ pub fn run(
     if let Err(msg) = check_output_dir(output) {
         return refuse(msg);
     }
+    let image = match image.map(resolve_image).transpose() {
+        Ok(image) => image,
+        Err(msg) => return refuse(msg),
+    };
+    let format = image.as_ref().map(|(options, _)| options.format());
     let progress_file = match job_opts.progress_file.as_deref() {
         None => None,
         Some(path) => match open_progress_file(
@@ -528,7 +557,7 @@ pub fn run(
     }
 
     let multi = proposal.groups.len() > 1;
-    if let Err(msg) = check_project_collisions(output, &proposal) {
+    if let Err(msg) = check_output_collisions(output, &proposal, algo.id(), format) {
         return refuse(msg);
     }
 
@@ -541,8 +570,20 @@ pub fn run(
         .iter()
         .map(|g| group_identity(multi, dir, g))
         .collect();
+    // A batch fuses stacks only. `--only` and `--groups` are the user's own
+    // pick and run whatever they name.
     let selected: Vec<bool> = if group_args.only.is_empty() {
-        vec![true; proposal.groups.len()]
+        proposal
+            .groups
+            .iter()
+            .map(|g| {
+                group_args.groups.is_some()
+                    || !matches!(
+                        g.signal,
+                        GroupSignal::Singles | GroupSignal::CameraComposite
+                    )
+            })
+            .collect()
     } else {
         for requested in &group_args.only {
             let matches = proposal
@@ -566,21 +607,50 @@ pub fn run(
             })
             .collect()
     };
-    for (i, sel) in selected.iter().enumerate() {
-        if !sel && !job_opts.quiet {
+    for (i, group) in proposal.groups.iter().enumerate() {
+        if selected[i] || job_opts.quiet {
+            continue;
+        }
+        if group_args.only.is_empty() {
+            eprintln!(
+                "skipped ({}, not a stack): {}",
+                group.badge(),
+                identities[i]
+            );
+        } else {
             eprintln!("skipped (not named by --only): {}", identities[i]);
+        }
+    }
+    if !selected.contains(&true) {
+        return refuse(format!(
+            "{}: only single shots and in-camera stacked frames, so there is no stack to \
+             fuse; fuse one anyway by naming it with --only: {}",
+            dir.display(),
+            identities.join(", ")
+        ));
+    }
+
+    if image.is_some() {
+        let chosen: Vec<&Group> = proposal
+            .groups
+            .iter()
+            .zip(&selected)
+            .filter_map(|(group, selected)| selected.then_some(group))
+            .collect();
+        if let Err(msg) = check_image_targets(output, &chosen) {
+            return refuse(msg);
         }
     }
 
     let setup = RunSetup {
         algo,
         backend,
-        device_budget_report,
         device_peak,
         align_choice,
         explicit,
         equalize: project::equalization_settings(&project_schema, &project_values),
         defects,
+        image,
         project_values,
         file,
         align_opts,
@@ -604,7 +674,7 @@ pub fn run(
             continue;
         }
         ordinal += 1;
-        let group_output = project_path(output, group);
+        let group_output = output_path(output, group, algo.id(), format);
         let identity = identities[i].clone();
         let group_start = Instant::now();
         // A panic ends this group alone: the rest of the batch still runs,
@@ -697,12 +767,8 @@ pub fn run(
 struct RunSetup<'a> {
     algo: &'static dyn StackAlgorithm,
     backend: Option<&'static dyn focusforge_core::gpu::TileBackend>,
-    /// The device (VRAM) budget settled on when `backend` was resolved --
-    /// `None` on the CPU path, or when the GPU probe itself never ran.
-    device_budget_report: Option<DeviceBudgetReport>,
     /// The budget `backend`'s tiles are admitted by: its peak is reset before
-    /// a group's drive and read after it returns. `None` on the CPU path,
-    /// mirroring `device_budget_report`.
+    /// a group's drive and read after it returns. `None` on the CPU path.
     device_peak: Option<&'static VramBudget>,
     /// The align stage's accelerator, resolved once beside `backend`.
     align_choice: AlignBackendChoice,
@@ -714,6 +780,9 @@ struct RunSetup<'a> {
     equalize: Option<EqualizeSettings>,
     /// What sensor defect repair runs with, `None` when off.
     defects: Option<DefectSettings>,
+    /// How each group's result is encoded under `--image`; `None` seals a
+    /// project instead.
+    image: Option<(ExportOptions, MetadataOptions)>,
     file: preset::Preset,
     align_opts: &'a AlignOptions<'a>,
     job_opts: &'a JobOptions,
@@ -767,31 +836,91 @@ fn cancelled(status: &StatusSink, start: Instant) -> GroupResult {
     }
 }
 
-/// Where one group's project lands: inside the `-o` directory when one was
+/// The options `--image <ext>` encodes with: `export`'s defaults for the
+/// format `ext` names.
+fn resolve_image(ext: &str) -> Result<(ExportOptions, MetadataOptions), String> {
+    let format = image_format(ext).ok_or_else(|| {
+        format!(
+            "--image {ext}: not an image extension stack can write; use tif, tiff, png, jpg, \
+             jpeg or dng"
+        )
+    })?;
+    let defaults = FormatArgs::default();
+    let named = Path::new("image").with_extension(format.extension());
+    Ok((
+        resolve_export_options(&named, &defaults)?,
+        resolve_metadata_options(&defaults)?,
+    ))
+}
+
+fn image_format(ext: &str) -> Option<ExportFormat> {
+    // `with_extension` panics on a path separator.
+    if ext.contains(std::path::is_separator) {
+        return None;
+    }
+    ExportFormat::from_extension(&Path::new("image").with_extension(ext))
+}
+
+/// Where one group's output lands: inside the `-o` directory when one was
 /// given, otherwise **beside the frames** -- the directory the group's
 /// frames were enumerated from (`Group::dir`, the directory holding
 /// `frames/`, never inside it).
 ///
-/// The stem is the **group name**, already unique across the proposal,
-/// already prints in the proposal and already writes into a `--groups`
-/// file. The directory basename would collide for two time-split groups in
-/// one directory, which is a normal case rather than an error.
-fn project_path(out_dir: Option<&Path>, group: &Group) -> PathBuf {
-    out_dir
-        .unwrap_or(group.dir.as_path())
-        .join(format!("{}.{}", group.name, PROJECT_EXTENSION))
+/// The stem comes from the **group name**, already unique across the
+/// proposal, already printed in the proposal and already written into a
+/// `--groups` file. The directory basename would collide for two time-split
+/// groups in one directory, which is a normal case rather than an error.
+fn output_path(
+    out_dir: Option<&Path>,
+    group: &Group,
+    algo_id: &str,
+    image: Option<ExportFormat>,
+) -> PathBuf {
+    let name = match image {
+        Some(format) => proposed_export_name(&group.name, algo_id, format),
+        None => format!("{}.{}", group.name, PROJECT_EXTENSION),
+    };
+    out_dir.unwrap_or(group.dir.as_path()).join(name)
 }
 
-/// Two groups must never resolve to one project path. The naming rule
-/// makes this unreachable inside a single directory; it becomes reachable
-/// the moment `-o` collapses several directories onto one, so it is
-/// asserted rather than trusted -- a collision would silently overwrite one
-/// group's project with another's.
-fn check_project_collisions(output: Option<&Path>, proposal: &Proposal) -> Result<(), String> {
+/// An image written into a folder that frames are read from would be read as
+/// a frame by the next run.
+fn check_image_targets(output: Option<&Path>, groups: &[&Group]) -> Result<(), String> {
+    // A folder that does not resolve is compared as written.
+    let resolve = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let read: BTreeSet<&Path> = groups
+        .iter()
+        .flat_map(|group| &group.frames)
+        .map(|frame| parent_of(frame))
+        .collect();
+    let read: BTreeSet<PathBuf> = read.into_iter().map(resolve).collect();
+    for group in groups {
+        let target = output.unwrap_or(group.dir.as_path());
+        if read.contains(&resolve(target)) {
+            return Err(format!(
+                "--image: {} holds frames this run reads, and an image written there would be \
+                 read as one of them next time; pass -o <another folder>",
+                target.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Two groups must never resolve to one output path. `-o` collapsing several
+/// directories onto one reaches that, and so do the image names of groups `x`
+/// and `x-<algorithm>`; a collision would silently overwrite one group's
+/// output with another's.
+fn check_output_collisions(
+    output: Option<&Path>,
+    proposal: &Proposal,
+    algo_id: &str,
+    image: Option<ExportFormat>,
+) -> Result<(), String> {
     let mut paths: Vec<PathBuf> = proposal
         .groups
         .iter()
-        .map(|g| project_path(output, g))
+        .map(|g| output_path(output, g, algo_id, image))
         .collect();
     paths.sort();
     let unique = {
@@ -802,8 +931,8 @@ fn check_project_collisions(output: Option<&Path>, proposal: &Proposal) -> Resul
     if unique != paths.len() {
         let named: Vec<&str> = proposal.groups.iter().map(|g| g.name.as_str()).collect();
         return Err(format!(
-            "two of the {} proposed groups ({}) resolve to the same project path -- refusing \
-             rather than overwriting one group's project with another's",
+            "two of the {} proposed groups ({}) resolve to the same output path -- refusing \
+             rather than overwriting one group's output with another's",
             named.len(),
             named.join(", ")
         ));
@@ -1015,13 +1144,13 @@ fn run_group(
     let RunSetup {
         algo,
         backend,
-        device_budget_report,
         device_peak,
         align_choice,
         explicit,
         project_values,
         equalize,
         defects,
+        image,
         file,
         align_opts,
         job_opts,
@@ -1032,14 +1161,8 @@ fn run_group(
         input: dir,
         progress,
     } = setup;
-    let (algo, backend, device_budget_report, device_peak, explicit, file) = (
-        *algo,
-        *backend,
-        *device_budget_report,
-        *device_peak,
-        explicit.clone(),
-        file,
-    );
+    let (algo, backend, device_peak, explicit, file) =
+        (*algo, *backend, *device_peak, explicit.clone(), file);
     let (align_opts, job_opts, preset_opts, max_host_memory, argv, signals) = (
         *align_opts,
         *job_opts,
@@ -1096,6 +1219,21 @@ fn run_group(
             start,
             format!(
                 "output path {} is also an input frame ({name})",
+                output.display()
+            ),
+        );
+    }
+
+    if image
+        .as_ref()
+        .is_some_and(|(options, _)| options.format() == ExportFormat::Dng)
+        && opened.kind != ReaderKind::Raw
+    {
+        return failed(
+            &status,
+            start,
+            format!(
+                "{}: a DNG holds camera RAW data, and this stack's frames are not camera RAW",
                 output.display()
             ),
         );
@@ -1210,10 +1348,11 @@ fn run_group(
                 (width, height),
                 spp,
                 align_prepared.is_some(),
-                backend,
+                backend.zip(algo.device_method(&values)),
             )
         };
-        options.tile_size = plan_size(&options);
+        let mut planned = plan_size(&options);
+        options.tile_size = planned.size;
         let workers = host_workers(frame_reader.len(), usize::MAX);
         let share = develop_tile_share(
             &options,
@@ -1235,14 +1374,15 @@ fn run_group(
         options.budget = scheduler_budget;
         let cache_path = developed_store.is_none() && developed_bytes != 0;
         if developed_store == Some(DevelopStore::Memory) || cache_path {
-            options.tile_size = plan_size(&options);
+            planned = plan_size(&options);
+            options.tile_size = planned.size;
         }
         let scheduler = match TileScheduler::new(frame_reader, stack_ctx, spp, &options) {
             Ok(scheduler) => scheduler,
             Err(err) => return failed(&status, start, err),
         };
         let geometry = scheduler.plan();
-        // One project, and nothing else: a run writes no image at all.
+        // One project or one image per group, and nothing else.
         let would_write = vec![output.display().to_string()];
         let plan = DryRunPlan {
             dry_run: true,
@@ -1269,6 +1409,7 @@ fn run_group(
                     params: params.clone(),
                 }),
             tile_size: geometry.tile_size(),
+            tile_size_source: planned.source,
             levels: geometry.levels(),
             margin: geometry.margin(),
             tiles: geometry.tiles().len(),
@@ -1304,8 +1445,8 @@ fn run_group(
             lax: align_opts.lax,
         }
     });
-    // The key is the group name plus a short digest of the project path it
-    // will seal into. It must be stable across runs or `--resume` cannot
+    // The key is the group name plus a short digest of the output path it
+    // will write. It must be stable across runs or `--resume` cannot
     // find its ledger (`ResumeStore::find` skips a candidate whose
     // `composite_output` does not exist) -- the same invocation always
     // produces the same key. The digest is what keeps two *different* runs
@@ -1319,9 +1460,15 @@ fn run_group(
         group.name,
         project::short_hash(&output.display().to_string())
     );
+    // Under the same scratch root as the staging: holding a result renames
+    // its planes there.
+    let held_dir = Path::new(".scratch").join("held").join(&staging_key);
     let request = focusforge_core::pipeline::FuseRequest {
         frames: paths.clone(),
-        output: focusforge_core::pipeline::FuseOutput::Seal(output.to_path_buf()),
+        output: match image {
+            Some(_) => focusforge_core::pipeline::FuseOutput::Hold(held_dir.clone()),
+            None => focusforge_core::pipeline::FuseOutput::Seal(output.to_path_buf()),
+        },
         scratch_root: PathBuf::from(".scratch"),
         staging_key,
         algorithm: algo,
@@ -1361,6 +1508,8 @@ fn run_group(
         recorder: Mutex::new(recorder),
         signals,
         control: Arc::clone(&control),
+        image: image.is_some(),
+        quiet: job_opts.quiet,
     };
 
     // Reset right before the driver: every VRAM permit this group takes is
@@ -1378,7 +1527,7 @@ fn run_group(
         Some(&stage_cache),
     );
 
-    match outcome {
+    let result = match outcome {
         Ok(focusforge_core::pipeline::FuseOutcome::Cancelled {
             units_done,
             unit_total,
@@ -1400,27 +1549,48 @@ fn run_group(
             cancelled(&status, start)
         }
         Ok(focusforge_core::pipeline::FuseOutcome::Completed(report)) => {
-            let outputs = vec![sealed_path(&report)];
-            if let focusforge_core::pipeline::FuseProduct::Sealed(sealed) = &report.product {
-                for warning in &sealed.capture_warnings {
-                    eprintln!("warning: {warning}");
-                    tracing::warn!(target: MIRRORED_OUTPUT_TARGET, "warning: {warning}");
+            let written = match &report.product {
+                focusforge_core::pipeline::FuseProduct::Sealed(sealed) => {
+                    warn_each(&sealed.capture_warnings);
+                    Ok(())
                 }
+                focusforge_core::pipeline::FuseProduct::Held(held) => {
+                    let (options, metadata) =
+                        image.as_ref().expect("only an image run holds its result");
+                    project::export_held(held, output, options, metadata)
+                        .map(|outcome| warn_each(&outcome.warnings))
+                }
+            };
+            if let Err(err) = written {
+                failed(&status, start, err)
+            } else {
+                let outputs = vec![output.display().to_string()];
+                status.completed(&outputs);
+                let stack_report = build_stack_report(
+                    dir,
+                    algo,
+                    backend_id,
+                    device_peak,
+                    align_opts,
+                    align_choice,
+                    *report,
+                    outputs,
+                );
+                GroupResult::Completed(Box::new(stack_report))
             }
-            status.completed(&outputs);
-            let stack_report = build_stack_report(
-                dir,
-                algo,
-                backend_id,
-                device_budget_report,
-                device_peak,
-                align_opts,
-                align_choice,
-                *report,
-            );
-            GroupResult::Completed(Box::new(stack_report))
         }
         Err(err) => failed(&status, start, err.to_string()),
+    };
+    // Absent unless this group held its result.
+    let _ = std::fs::remove_dir_all(&held_dir);
+    result
+}
+
+fn warn_each(warnings: &[impl std::fmt::Display]) {
+    for warning in warnings {
+        let warning = format!("warning: {warning}");
+        eprintln!("{warning}");
+        tracing::warn!(target: MIRRORED_OUTPUT_TARGET, "{warning}");
     }
 }
 
@@ -1434,6 +1604,9 @@ struct CliObserver<'a> {
     recorder: Mutex<ProgressRecorder<'a>>,
     signals: &'a signals::Signals,
     control: Arc<JobControl>,
+    /// The run writes an image, so the closing stage seals no project.
+    image: bool,
+    quiet: bool,
 }
 
 impl focusforge_core::pipeline::StageObserver for CliObserver<'_> {
@@ -1512,7 +1685,11 @@ impl focusforge_core::pipeline::StageObserver for CliObserver<'_> {
                 recorder.enter("fuse", Some(JobStage::Fuse), &now);
             }
             RunStage::Seal => {
-                renderer.stage("seal project");
+                renderer.stage(if self.image {
+                    "write image"
+                } else {
+                    "seal project"
+                });
                 recorder.enter("seal", None, &now);
             }
             // The completion line's exact wording is what `job_cli.rs`
@@ -1577,42 +1754,67 @@ impl focusforge_core::pipeline::StageObserver for CliObserver<'_> {
         eprintln!("{message}");
         tracing::warn!(target: MIRRORED_OUTPUT_TARGET, "{message}");
     }
-}
 
-/// The project a CLI run sealed, displayed.
-fn sealed_path(report: &focusforge_core::pipeline::FuseReport) -> String {
-    match &report.product {
-        focusforge_core::pipeline::FuseProduct::Sealed(sealed) => sealed.path.display().to_string(),
-        focusforge_core::pipeline::FuseProduct::Held(_) => {
-            unreachable!("a seal request always reports a sealed project")
+    fn device_choice(&self, _device: bool, line: &str) {
+        if !self.quiet {
+            eprintln!("{line}");
         }
     }
+}
+
+/// The device budget a report states: the one the fuse claimed, else the one
+/// in force on `peak`'s budget (a backend whose budget does not depend on the
+/// run takes no claim).
+fn reported_device_budget(
+    claimed: Option<(u64, Provenance)>,
+    peak: Option<&VramBudget>,
+) -> Option<DeviceBudgetReport> {
+    claimed
+        .map(|(max_device_bytes, provenance)| DeviceBudgetReport {
+            max_device_bytes,
+            provenance,
+        })
+        .or_else(|| {
+            peak.map(|peak| {
+                let budget = peak.device_budget();
+                DeviceBudgetReport {
+                    max_device_bytes: budget.bytes(),
+                    provenance: budget.provenance(),
+                }
+            })
+        })
 }
 
 /// Assembles [`StackReport`] from the driver's
 /// [`focusforge_core::pipeline::FuseReport`] plus the facts only this crate
 /// knows: the input directory as the user wrote it, and the GPU-only device
-/// budget/peak (`crates/core` never learns what VRAM is).
+/// budget/peak (`crates/core` never learns what VRAM is). The budget is the
+/// one the fuse claimed, else the one in force on `device_peak`.
 #[allow(clippy::too_many_arguments)]
 fn build_stack_report(
     dir: &Path,
     algo: &'static dyn StackAlgorithm,
     backend_id: String,
-    device_budget_report: Option<DeviceBudgetReport>,
     device_peak: Option<&'static VramBudget>,
     align_opts: &AlignOptions<'_>,
     align_choice: &AlignBackendChoice,
     report: focusforge_core::pipeline::FuseReport,
+    outputs: Vec<String>,
 ) -> StackReport {
-    let outputs = vec![sealed_path(&report)];
     // A run that fused no tile on the device reports the CPU and no device
     // figures: its budget and peak describe a path that did not run.
-    let (backend_id, device_budget_report, device_peak) =
-        if report.gpu_fallback.is_some() && report.device_tiles == 0 {
-            ("cpu".to_string(), None, None)
-        } else {
-            (backend_id, device_budget_report, device_peak)
-        };
+    let (backend_id, device_budget_report, device_peak) = if (report.gpu_fallback.is_some()
+        || report.device_choice.is_some())
+        && report.device_tiles == 0
+    {
+        ("cpu".to_string(), None, None)
+    } else {
+        (
+            backend_id,
+            reported_device_budget(report.device_budget, device_peak),
+            device_peak,
+        )
+    };
     let align = report.align.map(|a| {
         let failure_count = a.alignment.failure_count();
         let reference = a.alignment.reference;
@@ -1659,6 +1861,7 @@ fn build_stack_report(
             })
             .collect(),
         tile_size: report.tile_size,
+        tile_size_source: report.tile_size_source,
         levels: report.levels,
         margin: report.margin,
         tiles: report.tiles,
@@ -1692,6 +1895,7 @@ fn build_stack_report(
         device_budget_provenance: device_budget_report.as_ref().map(|r| r.provenance),
         device_peak_in_flight: device_peak.map(|p| p.peak_in_flight()),
         gpu_fallback: report.gpu_fallback,
+        device_choice: report.device_choice,
         equalization_cached: report.equalization_cached,
         defects: report.defects,
         align_cached: report.align_cached,
@@ -1751,9 +1955,9 @@ fn same_destination(a: &Path, b: &Path) -> bool {
 
 /// Refuses an `-o` that is not an existing directory.
 ///
-/// `-o` names the directory a run's projects are **collected into**, not a
-/// file path. A path that looks like an image gets an export hint pointing
-/// at `focusforge-cli export`; every non-directory path is refused loudly,
+/// `-o` names the directory a run's outputs are **collected into**, not a
+/// file path. A path that looks like an image gets a hint naming `--image`
+/// and `focusforge-cli export`; every non-directory path is refused loudly,
 /// by name -- never by letting `TiffWriter::create` surface a bare `ENOENT`
 /// from inside the run after tiles have been read. Never creates the
 /// directory.
@@ -1776,8 +1980,8 @@ fn check_output_dir(output: Option<&Path>) -> Result<(), String> {
     );
     if looks_like_an_image {
         message.push_str(
-            " A stacking run writes projects, not images: run \
-             `focusforge-cli export <project> -o <file>` afterwards.",
+            " To write images instead of projects, add --image; \
+             `focusforge-cli export <project> -o <file>` turns a project into one.",
         );
     }
     Err(message)
@@ -1994,6 +2198,7 @@ mod tests {
                 provenance: Provenance::Auto,
             }],
             tile_size: 512,
+            tile_size_source: TileSizeSource::ThreadBudget,
             levels: 5,
             margin: 96,
             tiles: 4,
@@ -2021,6 +2226,7 @@ mod tests {
             device_budget_provenance: None,
             device_peak_in_flight: None,
             gpu_fallback: None,
+            device_choice: None,
             equalization_cached: false,
             defects: None,
             align_cached: false,
@@ -2141,6 +2347,27 @@ mod tests {
     }
 
     #[test]
+    fn the_report_states_the_budget_the_fuse_claimed() {
+        use focusforge_gpu::budget::DeviceBudget;
+        let floor = VramBudget::new(DeviceBudget::probed(1 << 30), None, true);
+        let claimed = reported_device_budget(Some((3 << 30, Provenance::Host)), Some(&floor))
+            .expect("a claim is reported");
+        assert_eq!(claimed.max_device_bytes, 3 << 30);
+        assert_eq!(claimed.provenance, Provenance::Host);
+
+        let in_force = reported_device_budget(None, Some(&floor)).expect("the budget in force");
+        assert_eq!(in_force.max_device_bytes, 1 << 30);
+        assert_eq!(in_force.provenance, Provenance::Host);
+
+        let capped = VramBudget::new(DeviceBudget::probed(8 << 30), Some(1 << 29), false);
+        let in_force = reported_device_budget(None, Some(&capped)).expect("the capped budget");
+        assert_eq!(in_force.max_device_bytes, 1 << 29);
+        assert_eq!(in_force.provenance, Provenance::Explicit);
+
+        assert!(reported_device_budget(None, None).is_none());
+    }
+
+    #[test]
     fn render_names_the_device_line_on_the_gpu_path() {
         let mut gpu_report = sample_report();
         gpu_report.backend = "NVIDIA GeForce RTX 5070 Ti".to_string();
@@ -2178,8 +2405,28 @@ mod tests {
     }
 
     #[test]
+    fn image_format_takes_every_spelling_in_both_cases() {
+        for (ext, format) in [
+            ("tif", ExportFormat::Tiff),
+            ("tiff", ExportFormat::Tiff),
+            ("png", ExportFormat::Png),
+            ("jpg", ExportFormat::Jpeg),
+            ("jpeg", ExportFormat::Jpeg),
+            ("dng", ExportFormat::Dng),
+        ] {
+            assert_eq!(image_format(ext), Some(format), "{ext}");
+            let upper = ext.to_uppercase();
+            assert_eq!(image_format(&upper), Some(format), "{upper}");
+        }
+        assert_eq!(image_format("webp"), None);
+        assert_eq!(image_format(""), None);
+        assert_eq!(image_format("out/x.png"), None);
+    }
+
+    #[test]
     fn an_output_file_path_is_refused_by_name() {
         let message = check_output_dir(Some(Path::new("out.tif"))).unwrap_err();
+        assert!(message.contains("--image"), "{message}");
         assert!(message.contains("export"), "{message}");
         assert!(message.contains("out.tif"), "{message}");
         // A non-image path that is not a directory is still refused, just
@@ -2208,6 +2455,8 @@ mod tests {
             signal: focusforge_core::io::GroupSignal::Directory,
             first_time: None,
             last_time: None,
+            confidence: focusforge_core::io::Confidence::Confident,
+            sequence: None,
         }
     }
 
@@ -2235,6 +2484,8 @@ mod tests {
             time_signal_available: false,
             skipped: Vec::new(),
             capture_times: Default::default(),
+            boundaries: Vec::new(),
+            infos: Default::default(),
         };
         let identities = vec!["a".to_string(), "b".to_string()];
         let message = only_no_match_refusal("c", &proposal, &identities);
@@ -2249,11 +2500,13 @@ mod tests {
         let refusal = PipelineError::DiskSpace(vec![
             VolumeShortfall {
                 path: PathBuf::from("/scratch/volume"),
+                dirs: vec![PathBuf::from("/scratch/volume")],
                 needed: 23_000_000_000,
                 free: 1_500_000_000,
             },
             VolumeShortfall {
                 path: PathBuf::from("/output/volume"),
+                dirs: vec![PathBuf::from("/output/volume")],
                 needed: 7_000_000_000,
                 free: 2_000_000_000,
             },

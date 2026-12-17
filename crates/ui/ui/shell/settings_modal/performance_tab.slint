@@ -43,14 +43,14 @@ export component FFPerformanceTab inherits Rectangle {
         alignment: start;
 
         FFSettingsSection {
-            heading: "PROCESSING";
+            heading: @tr("Performance tab, section heading" => "Processing");
 
             FFSettingsRow {
-                label: "Use graphics card";
+                label: @tr("Performance tab, row label" => "Use graphics card");
                 align-end: true;
 
                 FFToggle {
-                    name: "Use graphics card";
+                    name: @tr("Performance tab, switch name" => "Use graphics card");
                     on: Shell.performance.gpu;
                     disabled: !Shell.performance.gpu-enabled;
                     toggled => { Shell.performance-gpu-toggled(!Shell.performance.gpu); }
@@ -58,7 +58,7 @@ export component FFPerformanceTab inherits Rectangle {
             }
 
             FFSettingsRow {
-                label: "Last run used";
+                label: @tr("Performance tab, row label" => "Last run used");
 
                 FFRowText {
                     text: Shell.performance.backend;
@@ -71,10 +71,10 @@ export component FFPerformanceTab inherits Rectangle {
             spacing: Theme.space-4;
 
             FFSettingsSection {
-                heading: "MEMORY LIMITS";
+                heading: @tr("Performance tab, section heading" => "Memory limits");
 
                 FFSettingsRow {
-                    label: "Memory (RAM)";
+                    label: @tr("Performance tab, row label" => "Memory (RAM)");
                     align-end: true;
                     divider: Shell.performance.host-cap.limit == "";
 
@@ -84,7 +84,7 @@ export component FFPerformanceTab inherits Rectangle {
                         unit: Shell.performance.host-cap.unit;
                         tone: Shell.performance.host-cap.invalid ? "failure" : "neutral";
                         unavailable: !Shell.performance.host-cap.enabled;
-                        unit-name: "Memory unit";
+                        unit-name: @tr("Performance tab, unit selector name" => "Memory unit");
                         unit-open: root.host-unit-open;
                         unit-focused-index: root.host-pending-index;
                         external-list: true;
@@ -104,7 +104,7 @@ export component FFPerformanceTab inherits Rectangle {
                             if root.host-unit-open { Shell.performance-host-unit-selected(root.host-pending-index == 0 ? "MiB" : "GiB"); }
                             else { Shell.performance-host-unit-toggled(); }
                         }
-                        unit-dismissed => { if root.host-unit-open { Shell.performance-unit-dismissed(); } }
+                        unit-dismissed => { if root.host-unit-open { Shell.settings-lists-dismissed(); } }
                     }
                 }
 
@@ -117,7 +117,7 @@ export component FFPerformanceTab inherits Rectangle {
                 }
 
                 FFSettingsRow {
-                    label: "VRAM";
+                    label: @tr("Performance tab, row label" => "VRAM");
                     align-end: true;
                     divider: Shell.performance.vram-cap.limit == "";
 
@@ -127,7 +127,7 @@ export component FFPerformanceTab inherits Rectangle {
                         unit: Shell.performance.vram-cap.unit;
                         tone: Shell.performance.vram-cap.invalid ? "failure" : "neutral";
                         unavailable: !Shell.performance.vram-cap.enabled;
-                        unit-name: "VRAM unit";
+                        unit-name: @tr("Performance tab, unit selector name" => "VRAM unit");
                         unit-open: root.vram-unit-open;
                         unit-focused-index: root.vram-pending-index;
                         external-list: true;
@@ -147,7 +147,7 @@ export component FFPerformanceTab inherits Rectangle {
                             if root.vram-unit-open { Shell.performance-vram-unit-selected(root.vram-pending-index == 0 ? "MiB" : "GiB"); }
                             else { Shell.performance-vram-unit-toggled(); }
                         }
-                        unit-dismissed => { if root.vram-unit-open { Shell.performance-unit-dismissed(); } }
+                        unit-dismissed => { if root.vram-unit-open { Shell.settings-lists-dismissed(); } }
                     }
                 }
 

@@ -7,7 +7,7 @@ and how the result is trimmed. The defaults suit most [stacks](../glossary.md#st
 can fuse without ever opening this tab. When a result disappoints, this page
 tells you which setting to try and why.
 
-![The dock in stacking mode with the Settings tab selected: the sections PREPARE, ALIGN, FUSE and FINISH, each with an orange DEFAULT badge, the ALIGN Enabled switch on, the FUSE Algorithm menu reading Details, the Auto-crop switch on and a greyed Reset All to Default button at the bottom.](../assets/manual/stacking/stacking-tab-launch.png)
+![The dock in stacking mode with the Settings tab selected: the Stacking and Editor switch at the top with Stacking selected, the sections Prepare, Align, Fuse and Finish, each with a muted "Default" note at the right of its title, the Align Enabled switch on, the Align and Fuse Method menus reading Pyramidal ECC and Details, the Auto-crop switch on, a greyed Reset all button, and below it Checkpoints 0 with "None yet — fuse a stack" and the greyed buttons Save checkpoint and Export image.](../assets/manual/stacking/stacking-tab-launch.png)
 
 *The Settings tab of a freshly opened stack: every section at its defaults.*
 
@@ -15,7 +15,7 @@ tells you which setting to try and why.
 
 1. Open a folder of frames or a saved project (see
    [Ways to open a stack](open-and-fuse.md#ways-to-open-a-stack)).
-2. Make sure the dock's mode switch at the top right reads **STACKING**. In
+2. Make sure the dock's mode switch at the top right reads **Stacking**. In
    the editor the tab is not shown.
 3. Click **Settings** next to **Images** in the dock.
 
@@ -28,46 +28,46 @@ The tab has four sections, in the order a fuse uses them:
 
 | Section | What it does | What it holds |
 |---|---|---|
-| **PREPARE** | Repairs sensor defects and evens out the brightness of the frames before anything else | [Brightness equalization](#brightness-equalization) and [sensor defect removal](#remove-sensor-defects) |
-| **ALIGN** | Lines the frames up so that the same detail sits at the same place in every frame | The alignment switch, method and settings |
-| **FUSE** | Combines the frames into one sharp image | The fusion method and its settings |
-| **FINISH** | Trims the result | **Auto-crop** |
+| **Prepare** | Repairs sensor defects and evens out the brightness of the frames before anything else | [Brightness equalization](#brightness-equalization) and [sensor defect removal](#remove-sensor-defects) |
+| **Align** | Lines the frames up so that the same detail sits at the same place in every frame | The alignment switch, method and settings |
+| **Fuse** | Combines the frames into one sharp image | The fusion method and its settings |
+| **Finish** | Trims the result | **Auto-crop** |
 
 A change applies to the **next** fuse of this project tab. Results you have
 already kept stay as they were; fuse again to see the effect (see
 [Checkpoints and saving](history.md) for how each result is kept).
 
-### The DEFAULT badge
+### The Default note
 
-A section's heading carries an orange **DEFAULT** badge while you have not
-touched any of its settings. As soon as you change a value in a section, its
-badge disappears, so you can see at a glance where you have changed something.
+A section's heading carries a muted **Default** note at its right while you
+have not touched any of its settings. As soon as you change a value in a
+section, its note disappears, so you can see at a glance where you have changed something.
 
-- Setting a value back to what it was does not bring the badge back: the
+- Setting a value back to what it was does not bring the note back: the
   section still counts as changed. Only
-  [**Reset All to Default**](#reset-all-to-default) does.
-- In **ALIGN**, the **Enabled** switch counts: switching [alignment](../glossary.md#alignment) off, or off
-  and on again, removes the badge.
-- Choosing another fusion method changes no value, so **FUSE** keeps its badge.
+  [**Reset all**](#reset-all-to-default) does.
+- In **Align**, the **Enabled** switch counts: switching [alignment](../glossary.md#alignment) off, or off
+  and on again, removes the note.
+- Choosing another fusion method changes no value, so **Fuse** keeps its note.
 
-### More...
+### More
 
-Settings you rarely need sit behind a **More...** bar in each section. Click
-**More...** to open it; the arrow on the right points up while it is open.
-Click it again to fold it away. An open **More...** stays open when you choose
+Settings you rarely need sit behind a **More** bar in each section. Click
+**More** to open it; the arrow on the right points up while it is open.
+Click it again to fold it away. An open **More** stays open when you choose
 another method and when you reset.
 
-At first, **PREPARE** shows nothing but its **More...** bar, because all
+At first, **Prepare** shows nothing but its **More** bar, because all
 its settings live there.
 
 ### Sliders, switches and menus
 
 - **Sliders.** Click anywhere on the track to jump there, or drag the round
   handle. The value at the right is plain text, not a field you
-  can type into; it always shows the step's decimals (**Max brightness gain**
-  reads `1.20`, **Sharp-source preference** `4.0`). After clicking a slider, the **Left** and **Right** arrow
+  can type into; it always shows the step's decimals (**Max brightness boost (×)**
+  reads `1.20`, **Prefer sharpest frame** `4.0`). After clicking a slider, the **Left** and **Right** arrow
   keys move it one step at a time (whole numbers step by one, the brightness
-  sliders by their own step). The **Epsilon (px)** slider in **ALIGN** spans
+  sliders by their own step). The **Epsilon (px)** slider in **Align** spans
   several powers of ten and has no keyboard steps.
 - **Switches.** Click to turn on (orange) or off (grey).
 - **Menus.** Click the field to open the list, then click an entry. The
@@ -78,11 +78,11 @@ The tab scrolls when it does not fit: use the mouse wheel over it or drag the
 scrollbar at its right edge. The heading of the section you are in stays at
 the top while you scroll.
 
-## PREPARE: repair defects and even out brightness
+## Prepare: repair defects and even out brightness
 
-![The PREPARE section with More... open: the Equalize brightness switch off, with the Max brightness gain and Target brightness (stops) rows greyed, reading 1.25 and 0.0, and below them the Remove sensor defects switch off, the Find hot pixels switch on and the Hot pixel threshold and Grow defect mask rows greyed, reading 7.0 and 0.](../assets/manual/stacking/stacking-prepare.png)
+![The Prepare section with More open: the Equalize brightness switch off, with the Max brightness boost (×) and Target brightness (stops) rows greyed, reading 1.25 and 0.0, and below them the Remove sensor defects switch off, the Find hot pixels switch on and the Hot pixel threshold row greyed, reading 7.0; the Align and Fuse sections follow, each with a "Default" note.](../assets/manual/stacking/stacking-prepare.png)
 
-*PREPARE with its More... bar open, at the defaults: equalization and defect removal are off.*
+*Prepare with its More bar open, at the defaults: equalization and defect removal are off.*
 
 ### Brightness equalization
 
@@ -99,7 +99,7 @@ turn it on for a stack whose frames differ in brightness.
 | Setting | Range | Default | What it does |
 |---|---|---|---|
 | **Equalize brightness** | on / off | off | Gives each frame one gain so that all frames share one average brightness before they are aligned. |
-| **Max brightness gain** | 1.01 to 2.00, in steps of 0.01 | 1.25 | Limits how much a frame may be brightened or darkened. 1.25 allows a frame to be made up to 1.25 times brighter or down to 0.8 times as bright (1 ÷ 1.25), about a third of a stop either way. |
+| **Max brightness boost (×)** | 1.01 to 2.00, in steps of 0.01 | 1.25 | Limits how much a frame may be brightened or darkened. 1.25 allows a frame to be made up to 1.25 times brighter or down to 0.8 times as bright (1 ÷ 1.25), about a third of a stop either way. |
 | **Target brightness (stops)** | −0.5 to +0.5, in steps of 0.1 | 0.0 | Moves the shared brightness the frames are brought to. 0.0 keeps the frames' average brightness; each stop doubles (+1) or halves (−1) it, so the range covers half a stop up or down. |
 
 While the gains are measured, the bottom bar reads **Preparing** with a
@@ -127,13 +127,13 @@ Things to know:
 - **Leave it off** when the frames already match, when the brightness change
   between frames is intended, or when you have matched the frames in another
   program and want them fused exactly as they are.
-- **Raise Max brightness gain** when FocusForge reports that a frame was held
+- **Raise Max brightness boost (×)** when FocusForge reports that a frame was held
   at the limit (see below) and you know that frame is only somewhat darker or
   brighter. Do not use it to rescue a frame that is far off, such as one whose
-  flash did not fire: leave that frame out with **Exclude** in
+  flash did not fire: leave that frame out with the eye button in
   [the Images panel](images-panel.md) instead.
 
-![The PREPARE section with Equalize brightness switched on and the target moved to −0.2: the three brightness rows are active and the PREPARE heading has no DEFAULT badge.](../assets/manual/stacking/stacking-prepare-on.png)
+![The Prepare section with Equalize brightness switched on and the target moved to −0.2: the two brightness rows are active, and the Prepare heading has no "Default" note while Align and Fuse still show theirs.](../assets/manual/stacking/stacking-prepare-on.png)
 
 *Equalization switched on, with the target moved to −0.2.*
 
@@ -146,17 +146,17 @@ tenths of a stop, and the arrow keys move it by 0.1 up to the ends at `−0.5`
 and `+0.5`.
 
 > **Tip:** The target and the gain limit work together. With the default
-> **Max brightness gain** of 1.25, no frame can move by more than about a
+> **Max brightness boost (×)** of 1.25, no frame can move by more than about a
 > third of a stop, so a target of `+0.5` cannot be reached and every frame is
 > held at the limit. To move the stack by half a stop, raise **Max brightness
-> gain** to about 1.45 or more.
+> boost (×)** to about 1.45 or more.
 
 A brightness change made here is modest by design. For larger corrections,
 adjust the exported image in your photo editor.
 
 ### When a frame needs more than the limit
 
-A frame that would need a larger gain than **Max brightness gain** allows is
+A frame that would need a larger gain than **Max brightness boost (×)** allows is
 brightened or darkened only up to the limit. After the run, FocusForge reports
 it in a notification titled "Brightness not fully matched", naming the frame
 in the sentence "`<file>` could not be brought to the same brightness as the
@@ -166,7 +166,7 @@ appear.
 
 The result is still usable: only that frame stays a little brighter or darker
 than the rest. If you see blotches where it contributed, raise **Max
-brightness gain** and fuse again, or exclude the frame.
+brightness boost (×)** and fuse again, or exclude the frame.
 
 ### Remove sensor defects
 
@@ -186,35 +186,35 @@ the frames are aligned. Your source files stay as they are.
 For colour camera RAW frames FocusForge also repairs the four neighbours of
 each hot pixel, because developing the picture spreads the defect to them.
 
-## ALIGN: line the frames up
+## Align: line the frames up
 
-**ALIGN** moves every frame so that it lines up with one [reference frame](../glossary.md#reference-frame)
+**Align** moves every frame so that it lines up with one [reference frame](../glossary.md#reference-frame)
 before fusing, correcting drift and the change in image size as focus moves.
 It is on by default.
 
-| Setting | Range | Default |
+| Setting | Choices or range | Default |
 |---|---|---|
 | **Enabled** | on / off | on |
-| **Algorithm** | **Pyramidal ECC** | **Pyramidal ECC** |
-| **Mode** (under **More...**) | **Translation only**, **Rotation + Scale** | **Rotation + Scale** |
-| **Max Iterations** (under **More...**) | 1 to 1000 | 400 |
-| **Epsilon (px)** (under **More...**) | 0.000000001 to 1 | 0.0001 |
-| **Pyramid Depth** (under **More...**) | 0 to 16 | worked out from the frame size |
-| **Reference Policy** (under **More...**) | **Anchor**, **Chain** | **Chain** |
-| **Reference Frame** (under **More...**) | **First**, **Middle**, **Last** | **Middle** |
+| **Method** | **Pyramidal ECC** | **Pyramidal ECC** |
+| **Corrects** (under **More**) | **Shift only**, **Shift, rotation and scale** | **Shift, rotation and scale** |
+| **Max iterations** (under **More**) | 1 to 1000 | 400 |
+| **Epsilon (px)** (under **More**) | 0.000000001 to 1 | 0.0001 |
+| **Pyramid depth** (under **More**) | 0 to 16 | worked out from the frame size |
+| **Align each frame to** (under **More**) | **The reference frame**, **Its neighbour** | **Its neighbour** |
+| **Reference frame** (under **More**) | **First**, **Middle**, **Last** | **Middle** |
 
 Switching **Enabled** off greys out the rest of the section. What each
 setting does, and when to change it, is explained in
 [Alignment](alignment.md).
 
-## FUSE: choose how the frames are combined
+## Fuse: choose how the frames are combined
 
-![The FUSE Algorithm menu open, listing Details with a check mark, Soft transitions and Focus map, each with its command-line name laplacian, weighted-average and depth-map in grey.](../assets/manual/stacking/stacking-fuse-picker.png)
+![The Fuse Method menu open, listing Details with a check mark, Soft transitions and Focus map, each with its command-line name laplacian, weighted-average and depth-map in grey.](../assets/manual/stacking/stacking-fuse-picker.png)
 
-*The FUSE method menu: three fusion methods.*
+*The Fuse method menu: three fusion methods.*
 
-**FUSE** decides, for every pixel, which frames the result takes it from. Its
-**Algorithm** menu offers three methods; each one brings its own settings,
+**Fuse** decides, for every pixel, which frames the result takes it from. Its
+**Method** menu offers three methods; each one brings its own settings,
 which appear below the menu when you choose it. Every method remembers its own
 settings while the project tab is open: try **Soft transitions** with a higher
 preference, switch to **Details** and back, and your **Soft transitions**
@@ -224,23 +224,38 @@ values are still there.
 
 The default. Details splits every frame into layers from coarse to fine,
 takes the sharpest frame's contribution in every layer separately and puts the
-layers back together.
+layers back together. Its settings sit under **More**.
 
 | Setting | Range | Default | What it does |
 |---|---|---|---|
-| **Levels** (under **More...**) | 1 to the deepest level the frames support | worked out from the image size | How many layers of detail are compared and blended. |
+| **Detail levels** | 1 to the deepest the frames support | worked out from the image size | How many layers of detail are compared and blended. Leave it at its value. |
+| **Smooth featureless areas** | 0 to 1, in steps of 0.05 | 0 (off) | See [below](#smooth-featureless-areas). |
+| **Range projection** | on / off | off | See [below](#range-projection). |
+| **Range projection radius** | 2 to 8 pixels | 4 | The smallest area that Range projection corrects. Lower it for thinner rims. Used only with Range projection on. |
 
-The default of **Levels** is not a fixed number: FocusForge works it out from
-the frame size each time (it reads 5 for 512-pixel frames). Leave it there.
-More layers make every piece of work far larger and slower. The slider ends
-at the deepest level your frames support, so a run cannot be started with a
-value that is too deep. A saved project can still hold a deeper value: the
+A saved project can hold more **Detail levels** than its frames support. The
 slider then shows "Allowed range 1 to N" and **Fuse stack** waits until you
 move it back.
 
-![The FUSE section with Details chosen and More... open, showing the Levels slider at 5.](../assets/manual/stacking/stacking-details-levels.png)
+![The Fuse section with Details chosen and More open: Detail levels 5, Smooth featureless areas at 0.00, the Range projection switch off and the Range projection radius row greyed, reading 4.](../assets/manual/stacking/stacking-details-levels.png)
 
-*Details has one setting, Levels, worked out from the frame size.*
+*Details with More open.*
+
+#### Smooth featureless areas
+
+A clear sky, an out-of-focus background or a smooth surface is equally sharp
+in every frame, and the result can look noisy or patchy there. Raise **Smooth
+featureless areas** to blend the frames in those places. 0.3 is a good first
+value; higher values blend more areas but can soften real detail. With it
+above 0 the fuse runs on the processor, not the graphics card, so it takes
+longer. **Focus map** has the same setting.
+
+#### Range projection
+
+A subject against a much darker or brighter background can come out with a
+dark ring or a bright rim around it. Switch **Range projection** on to pull
+such areas back to the brightness the source frames have there. The fuse
+takes longer and needs more memory.
 
 ### Soft transitions
 
@@ -249,16 +264,17 @@ pixel, giving sharper frames more weight.
 
 | Setting | Range | Default | What it does |
 |---|---|---|---|
-| **Sharp-source preference** | 1.0 to 8.0, in steps of 0.1 | 4 | How strongly the sharpest frame is preferred where frames overlap. Low values blend smoothly; high values lean towards picking the sharpest frame. |
-| **Radius** (under **More...**) | 0 to 16 pixels | 16 | How far around itself each pixel looks to judge how sharp it is. |
+| **Prefer sharpest frame** | 1.0 to 8.0, in steps of 0.1 | 4 | How strongly the sharpest frame is preferred where frames overlap. Low values blend smoothly; high values lean towards picking the sharpest frame. |
+| **Sharpness radius (px)** (under **More**) | 0 to 16 pixels | 16 | How far around itself each pixel looks to judge how sharp it is. |
 
-Raise **Sharp-source preference** for crisper detail (the result moves
+Raise **Prefer sharpest frame** for crisper detail (the result moves
 towards what Details gives); lower it for gentler transitions. A smaller
-**Radius** judges sharpness from a tighter neighbourhood around each pixel.
+**Sharpness radius (px)** judges sharpness from a tighter neighbourhood around
+each pixel.
 
-![The FUSE section with Soft transitions chosen: Sharp-source preference at 4 and, under the open More..., Radius at 16.](../assets/manual/stacking/stacking-soft-transitions.png)
+![The Fuse section with Soft transitions chosen: Prefer sharpest frame at 4.0 and, under the open More, Sharpness radius (px) at 16.](../assets/manual/stacking/stacking-soft-transitions.png)
 
-*Soft transitions: Sharp-source preference, and Radius under More...*
+*Soft transitions, with More open.*
 
 ### Focus map
 
@@ -266,19 +282,20 @@ Focus map first builds a map of which frame is sharpest where, smooths that
 map so that neighbouring pixels agree, and then takes each pixel from the one
 frame the map names. It produces the most orderly
 [Z-Map](../glossary.md#z-map) (the record of which frame each pixel came
-from) of the three methods.
+from) of the three methods. Its settings sit under **More**.
 
 | Setting | Range | Default | What it does |
 |---|---|---|---|
-| **Score Radius** (under **More...**) | 0 to 16 pixels | 4 | How far around itself each pixel looks to judge how sharp it is. |
-| **Smoothing Radius** (under **More...**) | 0 to 16 pixels | 8 | How far the sharpness map is smoothed, so that neighbouring pixels agree on which frame is in focus. |
+| **Sharpness radius (px)** | 0 to 16 pixels | 4 | How far around itself each pixel looks to judge how sharp it is. |
+| **Smoothing (px)** | 0 to 16 pixels | 8 | How far the sharpness map is smoothed, so that neighbouring pixels agree on which frame is in focus. |
+| **Smooth featureless areas** | 0 to 1, in steps of 0.05 | 0 (off) | See [above](#smooth-featureless-areas). |
 
-A larger **Smoothing Radius** gives larger, calmer areas from one frame; a
+A larger **Smoothing (px)** gives larger, calmer areas from one frame; a
 smaller one follows detail more closely but can switch frames more often.
 
-![The FUSE section with Focus map chosen and More... open: Score Radius at 4 and Smoothing Radius at 8.](../assets/manual/stacking/stacking-focus-map.png)
+![The Fuse section with Focus map chosen and More open: Sharpness radius (px) 4, Smoothing (px) 8 and Smooth featureless areas at 0.00.](../assets/manual/stacking/stacking-focus-map.png)
 
-*Focus map: both of its settings sit under More...*
+*Focus map, with More open.*
 
 ## Choose a fusion method
 
@@ -290,24 +307,24 @@ The same eight frames of a mantis, fused with each method at its defaults:
 
 | Method | Wins when | Trade-off |
 |---|---|---|
-| **Details** | You want the most fine detail: insects, textures, hair, most subjects. Start here. | At strong depth edges (a near outline against a far background) it can leave a [halo](../glossary.md#halo). It is also the fastest on a computer with a usable graphics card; the other two always run on the processor. |
+| **Details** | You want the most fine detail: insects, textures, hair, most subjects. Start here. | At strong depth edges (a near outline against a far background) it can leave a [halo](../glossary.md#halo). For a dark ring or bright rim, try [Range projection](#range-projection). |
 | **Soft transitions** | Details shows seams, halos or harsh edges between frames; smooth subjects such as petals or glossy surfaces, where gentle transitions matter more than the last bit of texture. | Fine detail is softer, because neighbouring frames are mixed in. |
-| **Focus map** | You plan to retouch: each area comes cleanly from one frame, which makes the Z-Map easy to read and paint from. Simple, solid subjects with clear depth. | In smooth areas with no detail in any frame, such as a blurred background, the map has little to go on and the result can show patches, as in the example above. |
+| **Focus map** | You plan to retouch: each area comes cleanly from one frame, which makes the Z-Map easy to read and paint from. Simple, solid subjects with clear depth. | In smooth areas with no detail in any frame, such as a blurred background, the map has little to go on and the result can show patches, as in the example above. [Smooth featureless areas](#smooth-featureless-areas) helps. |
 
 A practical approach:
 
 1. Fuse with **Details**.
-2. If you see halos, seams or blotches, change the method under **FUSE** to
+2. If you see halos, seams or blotches, change the method under **Fuse** to
    **Soft transitions** and fuse again. FocusForge reuses the alignment from
    the first run, so the second fuse is much quicker.
-3. Compare the two results in the **CHECKPOINTS** list (see
+3. Compare the two results in the **Checkpoints** list (see
    [Checkpoints and saving](history.md)) and keep the better one. Repair what
    remains by [retouching](retouch.md).
 
 [Common failure images](../stacking/failure-images.md) shows what halos,
 motion and [focus gaps](../glossary.md#focus-gap) look like and which settings help.
 
-## FINISH: trim the edges
+## Finish: trim the edges
 
 | Setting | Range | Default | What it does |
 |---|---|---|---|
@@ -319,26 +336,26 @@ clean edges. Turn it off when you would rather keep every pixel and crop by
 hand later. The outer strip then includes areas that not every frame
 covers.
 
-## Reset All to Default
+## Reset all {#reset-all-to-default}
 
-**Reset All to Default** sits at the bottom of the tab, below **FINISH**
+**Reset all** sits at the bottom of the tab, below **Finish**
 (scroll down to reach it). It is greyed until you have changed something.
 
 Clicking it:
 
 - returns every setting of every section on this project tab to its default,
-  and every section's **DEFAULT** badge comes back;
+  and every section's **Default** note comes back;
 - also forgets the values each fusion method remembered for this tab;
-- keeps the fusion method you chose: if **FUSE** reads **Focus map**, it
+- keeps the fusion method you chose: if **Fuse** reads **Focus map**, it
   still does, now with the Focus map defaults;
-- leaves open **More...** bars open.
+- leaves open **More** bars open.
 
 It does not ask first, and it affects only the project tab you are looking at.
 It does not change any result you have already kept.
 
-![The Settings tab with the ALIGN Enabled switch off: the ALIGN rows below it are greyed, ALIGN has no DEFAULT badge, and the Reset All to Default button at the bottom is no longer greyed.](../assets/manual/alignment/align-off.png)
+![The Settings tab with the Align Enabled switch off: its Method menu and More bar are greyed, Align has no "Default" note, and the Reset all button at the bottom is no longer greyed.](../assets/manual/alignment/align-off.png)
 
-*After one change (here: alignment switched off) Reset All to Default becomes available.*
+*After one change (here: alignment switched off) Reset all becomes available.*
 
 ## Each project tab has its own settings
 
@@ -348,7 +365,7 @@ the Settings tab shows that project's settings.
 
 - A project you reopen from its `.ffp` file starts with the settings recorded
   in it, so the sections show the values that project was fused with rather
-  than DEFAULT badges.
+  than **Default** notes.
 - **New project instead**, offered when you change the frames of a project
   that already has a result (see
   [the Images panel](images-panel.md#sorting-reordering-or-adding-after-a-checkpoint)),
@@ -359,7 +376,7 @@ the Settings tab shows that project's settings.
 
 ## While a fuse is running
 
-![The window during a fuse: the toolbar shows Pause and Cancel, the Composite pane shows the card "Preparing frames", the bottom bar reads Aligning, 1 of 8, with a progress bar, and the whole Settings tab in the dock is drawn faded.](../assets/manual/stacking/stacking-locked-during-run.png)
+![The window during an alignment run: the toolbar shows Pause and Cancel, the panes show 00.tif and Aligned · 02.tif, the bottom bar reads Aligning, 2 of 8, with a progress bar, and the whole Settings tab in the dock is drawn faded, with the greyed Save checkpoint and Export image buttons under Checkpoints.](../assets/manual/stacking/stacking-locked-during-run.png)
 
 *During a run the Settings tab is faded and locked.*
 
@@ -400,15 +417,22 @@ has the full listing.
 focusforge-cli stack path/to/frames/ --algorithm laplacian
 ```
 
-`stack` fuses a directory of TIFF or supported RAW frames into a
-**project**; it does not write an image file (`export` does that, below).
-`path/to/frames/` is read non-recursively, or from a `frames/` subdirectory
-when one exists. The project is written beside the frames as
-`<dir>/<dir-name>.ffp`, or into the directory given with `-o`/`--output`.
+`stack` fuses a folder of TIFF, JPEG or supported RAW frames into a
+**project**. `path/to/frames/` is read without its subfolders, or from a
+`frames/` subfolder when one exists. The project is written beside the frames
+as `<dir>/<dir-name>.ffp`, or into the folder given with `-o`/`--output`.
 For a folder holding more than one stack, see
 [Batch runs from the command line](../reference/batch-runs.md). Alignment and
 the auto-crop are on by default, as in the window; see
 [Alignment](alignment.md#from-the-command-line) for their flags.
+
+To get a finished image and no project, add `--image`, with `-o` naming a
+folder other than the frames' own:
+
+```bash
+focusforge-cli stack path/to/frames/ --algorithm laplacian -o path/to/results/ --image=jpg
+```
+
 [`reference/cli.md`](../reference/cli.md#stack) lists every flag.
 
 Set any declared setting with `--set key=value` (repeatable), using the ids
@@ -444,7 +468,7 @@ doubles the temporary disk space they take (see
 
 ### Brightness equalization flags
 
-The **PREPARE** settings are the project settings `equalize`,
+The **Prepare** settings are the project settings `equalize`,
 `equalize-max-gain` and `equalize-target`:
 
 ```bash
@@ -528,14 +552,14 @@ focusforge-cli export path/to/frames/frames.ffp --zmap zmap.tif
 
 ### Using the GPU
 
-When a usable graphics card is present, `stack` uses it automatically for
-`laplacian`; `weighted-average` and `depth-map` always run on the processor.
-`--cpu` forces the processor. Without a usable card the run continues on the
-processor and prints why on stderr. If the card is lost partway through, the
-rest of the run finishes on the processor; see
+When a usable graphics card is present, `stack` uses it for all three
+methods where it is faster than the processor. `--cpu` forces the processor
+and `--gpu` forces the card. Without a usable card the run continues on the
+processor and prints why, except with `--gpu`, which then stops with an error. If the card is lost partway through, the rest of the
+run finishes on the processor; see
 [Diagnostics and crash reports](diagnostics.md) for where that is logged. The
-result is the same either way, and `--json`'s `backend` field says which one
-ran. In the window, the same choice is **GPU processing** in
+result is the same either way. In the window, the same choice is **Use
+graphics card** in
 [the settings window](settings-window.md#use-the-graphics-card).
 
 ### Reading the result

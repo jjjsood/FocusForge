@@ -13,6 +13,7 @@ use focusforge_capture::sequencer::SEQUENCER_PARAMS;
 use focusforge_core::params::ParamKind;
 use focusforge_gui::AppController;
 use focusforge_gui::live_stack::RangeField;
+use focusforge_gui::texts::{Text, english};
 use i_slint_backend_testing::ElementQuery;
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model};
@@ -24,7 +25,10 @@ fn tabs(controller: &AppController) -> Vec<(String, String, bool)> {
     controller
         .project_tabs()
         .into_iter()
-        .map(|t| (t.title, t.leading_icon, t.selected))
+        .map(|t| {
+            let title = t.title_key.map_or(t.title, |key| english(&Text::new(key)));
+            (title, t.leading_icon, t.selected)
+        })
         .collect()
 }
 
@@ -65,14 +69,18 @@ fn live_stack_tab_opens_once_beside_project_tabs() {
     for text in [
         "Images",
         "Settings",
-        "NEXT RUN",
+        "Next run",
         "Range not set yet",
         "Set it in Settings or with the jog bar.",
         "No frames yet",
+        "Waiting for the first frame",
+        "The composite builds up here",
     ] {
         assert!(rig.shows(text), "{text}: {:?}", rig.labels());
     }
-    // The info panel names the missing plan, then counts it.
+    // The bottom bar keeps its overlay-mode selector on the Live stack.
+    assert!(rig.found("FFBottomBar::overlay-selector"));
+    // The rig status names the missing plan, then counts it.
     let duration = "\u{2248} 13 s";
     assert!(rig.shows("Start is empty"), "{:?}", rig.labels());
     assert!(!rig.shows(duration));
@@ -239,7 +247,7 @@ fn live_settings_follow_the_capture_schemas() {
     assert_eq!(settings.reshoot_text, min.to_string());
     assert!(settings.reshoot_can_increment && !settings.reshoot_can_decrement);
 
-    // The range: info panel and NEXT RUN for -10 -> -5 mm at 422.4 um,
+    // The range: rig status and Next run for -10 -> -5 mm at 422.4 um,
     // then an End that is not a number.
     {
         let mut controller = rig.controller.lock().unwrap();
@@ -300,7 +308,7 @@ fn live_settings_follow_the_capture_schemas() {
         "{shown}: {:?}",
         rig.labels()
     );
-    for heading in ["RANGE", "TIMING", "OUTPUT"] {
+    for heading in ["Range", "Timing", "Output"] {
         assert!(rig.shows(heading), "{heading}: {:?}", rig.labels());
     }
     assert!(!rig.labels().iter().any(|l| l.contains("Backlash")));
@@ -347,6 +355,21 @@ fn live_stack_pane_leaves_without_its_card_and_docks_back() {
     }
 }
 
+/// Before its first frame the Live frame pane is labelled "Frame" with no
+/// project open; off the Live stack the same pane shows no label.
+#[test]
+fn live_frame_pane_is_labelled_frame_before_the_first_frame() {
+    let rig = rig_with(AppController::new());
+    rig.press("Take live stack");
+    assert_eq!(rig.controller.lock().unwrap().frame_pane_label(), "Frame");
+
+    let shell = rig.app.global::<Shell>();
+    shell.set_frame_label("Frame".into());
+    assert!(rig.shows("Frame"), "{:?}", rig.labels());
+    shell.set_live_stack_selected(false);
+    assert!(!rig.shows("Frame"), "{:?}", rig.labels());
+}
+
 #[test]
 fn live_stack_output_folder_field_shows_the_whole_path_and_takes_typing() {
     let rig = rig_with(AppController::new());
@@ -366,7 +389,7 @@ fn live_stack_output_folder_field_shows_the_whole_path_and_takes_typing() {
         let wanted = path.to_string();
         ElementQuery::from_root(&rig.app)
             .match_descendants()
-            .match_predicate(|e| e.type_name().as_deref() == Some("FFField"))
+            .match_predicate(|e| e.type_name().as_deref() == Some("FFFolderField"))
             .find_all()
             .into_iter()
             .find(|field| {

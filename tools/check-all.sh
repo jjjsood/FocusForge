@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Usage: tools/check-all.sh [--static|--quick] [--verbose] [--tail N] [--log-dir DIR]
+# Usage: tools/check-all.sh [--static|--quick] [--no-extractor] [--verbose] [--tail N] [--log-dir DIR]
 #
 # Every gate this repository has, in one command, with a pass/fail summary at
 # the end. This script is the canonical build gate: local runs remain required
@@ -17,6 +17,9 @@
 #                `build`, `check (no default features)`, `fixture e2e`,
 #                `host Lua core`, `cargo test --doc`, `rustdoc`, `trace feature`,
 #                `capture backends`, `advisories`.
+#   --no-extractor  the `translations` stage skips its template-freshness rule
+#                (the one that runs slint-tr-extractor); only .githooks/pre-commit
+#                passes it, and a run with it records no green-tree entry.
 #   --verbose    also stream every gate's output to the terminal. Unbounded:
 #                a caller with a fixed output budget will lose the summary.
 #   --tail N     lines of a failing gate's log to print inline (default 40,
@@ -33,8 +36,9 @@
 # Every cargo stage runs with CARGO_BUILD_JOBS=min(24, cores) unless the caller
 # sets it. A cold `cargo build --workspace --all-targets` at 24 jobs peaks at
 # 13.0 GB.
-# `manual book` (mdBook build plus link check) runs only when mdbook is on PATH;
-# otherwise it prints a SKIP line.
+# `manual book` (tools/build-manual.sh, the manual in every language) runs only
+# when mdbook, mdbook-gettext and msgfmt are on PATH; otherwise it prints a SKIP
+# line.
 #
 # Changed paths are those since the merge base with develop (FF_GATE_BASE
 # overrides the branch), committed or not. With --quick the selftests of the
@@ -66,12 +70,13 @@ cd "$REPO"
 ARGS=("$@")
 STATIC_ONLY=0
 QUICK=0
+NO_EXTRACTOR=0
 VERBOSE=0
 TAIL_LINES=40
 LOG_DIR=""
 
 usage() {
-  echo "usage: tools/check-all.sh [--static|--quick] [--verbose] [--tail N] [--log-dir DIR]" >&2
+  echo "usage: tools/check-all.sh [--static|--quick] [--no-extractor] [--verbose] [--tail N] [--log-dir DIR]" >&2
   exit 2
 }
 
@@ -79,6 +84,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --static) STATIC_ONLY=1; shift ;;
     --quick) QUICK=1; shift ;;
+    --no-extractor) NO_EXTRACTOR=1; shift ;;
     --verbose|-v) VERBOSE=1; shift ;;
     --tail) [ "$#" -ge 2 ] || usage; TAIL_LINES="$2"; shift 2 ;;
     --log-dir) [ "$#" -ge 2 ] || usage; LOG_DIR="$2"; shift 2 ;;
@@ -265,19 +271,6 @@ test_tmp_residue() {
   return 1
 }
 
-# The manual build, as book.yml runs it: any mdBook warning fails, then every
-# relative link and anchor in the output is checked. Writes book/ (not committed).
-manual_book() {
-  local out
-  out="$(mdbook build 2>&1)" || { echo "$out"; return 1; }
-  echo "$out"
-  if grep -qE '(WARN|ERROR)' <<<"$out"; then
-    echo "mdBook reported warnings or errors" >&2
-    return 1
-  fi
-  python3 -I tools/check-book-links.py book
-}
-
 # The CLI the stages that run it use: a copy made by `build`, so a later stage
 # that relinks target/debug cannot change the binary under a background run.
 GATE_CLI_DIR=".scratch/gate-cli"
@@ -355,6 +348,11 @@ tool_selftest "generated UI size selftest" python3 tools/check-ui-size.py --self
 tool_selftest "manual screenshot lists" python3 tools/manual-screenshots.py --selftest
 run_gate "manual coverage" python3 tools/check-manual-coverage.py
 tool_selftest "manual coverage selftest" python3 tools/check-manual-coverage.py --selftest
+TR_ARGS=()
+[ "$NO_EXTRACTOR" -eq 1 ] && TR_ARGS=(--no-extractor)
+run_gate "translations" python3 -I tools/check-translations.py ${TR_ARGS+"${TR_ARGS[@]}"}
+tool_selftest "translations selftest" python3 -I tools/check-translations.py --selftest
+tool_selftest "book build comparison selftest" python3 tools/compare-book-builds.py --selftest
 
 if [ "$STATIC_ONLY" -eq 0 ]; then
   # Type-checks the no-GPU path, test targets included, and writes no binary.
@@ -480,12 +478,17 @@ if [ "$STATIC_ONLY" -eq 0 ]; then
   # to block a commit through the pre-commit hook.
   [ "$QUICK" -eq 1 ] || run_gate "advisories"     tools/check-licenses.sh --advisories
 
-  # Needs the mdbook pinned in .github/workflows/book.yml; without it the book
-  # job in CI is the only check.
-  if command -v mdbook >/dev/null 2>&1; then
-    run_gate "manual book"  manual_book
-  else
+  # Needs the mdbook and mdbook-i18n-helpers versions pinned in
+  # .github/workflows/book.yml, and gettext; without them the book job in CI is
+  # the only check.
+  if ! command -v mdbook >/dev/null 2>&1; then
     echo "SKIP manual book: mdbook not on PATH (see MDBOOK_VERSION in .github/workflows/book.yml)"
+  elif ! command -v mdbook-gettext >/dev/null 2>&1; then
+    echo "SKIP manual book: mdbook-gettext not on PATH (install mdbook-i18n-helpers, see MDBOOK_I18N_HELPERS_VERSION in .github/workflows/book.yml)"
+  elif ! command -v msgfmt >/dev/null 2>&1; then
+    echo "SKIP manual book: msgfmt not on PATH (install gettext)"
+  else
+    run_gate "manual book"  tools/build-manual.sh
   fi
 
   runlog_join || true
@@ -493,7 +496,7 @@ fi
 
 runlog_summary gate
 
-if [ "$RUNLOG_FAILED" -eq 0 ] && [ -n "$CLEAN_TREE" ] && [ "$MODE" != static ] \
+if [ "$RUNLOG_FAILED" -eq 0 ] && [ -n "$CLEAN_TREE" ] && [ "$MODE" != static ] && [ "$NO_EXTRACTOR" -eq 0 ] \
   && [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse 'HEAD^{tree}')" = "$CLEAN_TREE" ]; then
   rec_mode="$MODE"
   [ "$MODE" = full ] && { [ "$UI_CHANGED" -eq 0 ] || [ "${FOCUSFORGE_WITHOUT_LIGHTROOM:-}" = 1 ]; } && rec_mode=full-partial

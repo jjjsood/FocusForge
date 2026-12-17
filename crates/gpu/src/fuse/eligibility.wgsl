@@ -21,7 +21,7 @@ struct Params {
 
 @compute @workgroup_size(64)
 fn exclude(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+    let i = linear_index(global_id);
     if (i >= params.len) {
         return;
     }
@@ -32,7 +32,7 @@ fn exclude(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn mean_by_count(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+    let i = linear_index(global_id);
     if (i >= params.len) {
         return;
     }

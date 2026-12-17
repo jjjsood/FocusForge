@@ -4,6 +4,7 @@
 // read and invoke them.
 
 import { StageTile } from "components/ff_stage_view.slint";
+import { ShortcutChord } from "components/ff_shortcut_row.slint";
 import { GapCellMark, GapLabelMark, GapTag } from "components/ff_gap_cell.slint";
 import { RunSummaryLine, RunSummaryGap, RunSummaryRow } from "components/ff_run_summary.slint";
 import { FlyoutRow } from "components/ff_function_flyout.slint";
@@ -57,7 +58,7 @@ export struct ImageRowView {
     full-name: string,
     time-text: string,
     warning: string,
-    capture-stamp: string,
+    position-text: string,
     excluded: bool,
     unresolved: bool,
     selected: bool,
@@ -141,13 +142,13 @@ export struct LiveSettings {
     output-folder-invalid: bool,
     // The muted line under the output folder; empty while there is none.
     output-folder-note: string,
-    // The NEXT RUN rows; empty while the range is not valid.
+    // The Next run rows; empty while the range is not valid.
     summary: [RunSummaryRow],
 }
 
 export struct LiveInfo {
     position: string,
-    // `estimated` for a rail that counts its steps; empty otherwise.
+    // `Counted` for a rail that counts its steps; empty otherwise.
     chip: string,
     connected: bool,
     frames: string,
@@ -205,6 +206,8 @@ export struct CheckpointEntryView {
     flash: bool,
     // Whether the row offers its delete control.
     deletable: bool,
+    // The checkpoint's colour; unset on a separator.
+    chip: color,
 }
 
 /// The day header pinned over the list's top, placed in Rust: the separator
@@ -230,11 +233,14 @@ export struct SettingsRow {
     section: string,
     id: string,
     label: string,
+    help: string,
     value-text: string,
     fraction: float,
     choices: [string],
     choice-ids: [string],
     selected: string,
+    // Where `selected` stands in `choice-ids`, `0` on a row without choices.
+    selected-index: int,
     menu-open: bool,
     heading-state: string,
     top: length,
@@ -295,8 +301,9 @@ export struct RigFieldView {
     required: bool,
     // `field`, `toggle` or `enum`.
     control: string,
-    // An enum's variant labels and the selected one's label.
+    // An enum's variant labels, their ids and the selected one's id.
     segments: [string],
+    segment-ids: [string],
     selected: string,
     on: bool,
     removable: bool,
@@ -327,12 +334,16 @@ export struct RigColumnView {
     // The chosen kind's id; empty is the rail's own.
     kind: string,
     kind-label: string,
+    // Muted text in the kind menu while `kind-label` is empty.
+    placeholder: string,
     choices: [string],
     choice-ids: [string],
     // The refusal under the kind menu; empty while valid.
     error: string,
     // Frames naming the trigger's kind: its note, else empty.
     linked-note: string,
+    // Why the column is locked, while it is; empty otherwise.
+    hint: string,
     takes-rows: bool,
     fields: [RigFieldView],
     rows: [RigSettingRowView],
@@ -385,6 +396,7 @@ export struct FunctionChipView {
     icon: image,
     show-dot: bool,
     dot-diameter: length,
+    dot-color: color,
     value-text: string,
     active: bool,
     muted: bool,
@@ -399,12 +411,17 @@ export struct NotificationRowView {
     kind: string,
     title: string,
     context: string,
+    time: string,
+    // `FFNotificationRow.new`.
+    new: bool,
     message: string,
     selected: bool,
     expanded: bool,
     // `FFNotificationRow.crash-state`.
     crash-state: string,
     crash-error: string,
+    // `FFNotificationRow.action`.
+    action: string,
 }
 
 export struct AnalyticsRowView {
@@ -420,6 +437,7 @@ export struct AnalyticsRowView {
 
 export struct CalculatorFieldView {
     label: string,
+    help: string,
     text: string,
     // The violation line shown under the field; empty while the entry is valid.
     error: string,
@@ -444,6 +462,9 @@ export struct ProjectCardView {
     fusing-fraction: float,
     project-name: string,
     meta-text: string,
+    badge-text: string,
+    badge-unsure: bool,
+    time-span: string,
     headline: string,
     stage: string,
     reason: string,
@@ -475,15 +496,21 @@ export struct UpdateControlsState {
     save-error: string,
 }
 
-export struct InputRow {
-    input: string,
-    stacking: string,
-    editor: string,
+export struct ShortcutRow {
+    label: string,
+    chords: [ShortcutChord],
+    // The caps a `pending` row replaces.
+    previous: [ShortcutChord],
+    // The input table row behind an editable row, else -1.
+    binding: int,
+    // "idle" | "listening" | "pending" | "refused" | "read-only".
+    state: string,
+    message: string,
 }
 
-export struct InputGroup {
+export struct ShortcutArea {
     heading: string,
-    rows: [InputRow],
+    rows: [ShortcutRow],
 }
 
 export struct PerformanceCap {
@@ -505,17 +532,22 @@ export struct PerformanceState {
     note: string,
 }
 
-export struct StoragePathState {
-    path: string,
-    missing: bool,
-    available: bool,
+export struct FolderFieldState {
+    text: string,
+    status: string,
+    // "none" | "success" | "warning" | "failure".
+    status-tone: string,
+    // A saved folder waits for the next start: the line ends in `Undo`.
+    pending: bool,
+    // Changes whenever the field must show `text` over its typed text.
+    reset: int,
 }
 
 export struct StorageState {
-    settings-file: StoragePathState,
-    logs: StoragePathState,
-    crashes: StoragePathState,
-    scratch: StoragePathState,
+    settings: FolderFieldState,
+    logs: FolderFieldState,
+    crashes: FolderFieldState,
+    working: FolderFieldState,
     clear-enabled: bool,
     status: string,
     // "none" | "success" | "warning" | "failure".
@@ -546,6 +578,7 @@ export struct RigTestView {
 export struct ExportRowView {
     id: string,
     label: string,
+    help: string,
     value-text: string,
     fraction: float,
     choices: [string],
@@ -653,7 +686,7 @@ export global Shell {
     in property <[ImageRowView]> live-frames: [];
     in property <[[GapTag]]> live-frame-flags: [];
     in property <length> live-frames-content-height: 0px;
-    in property <string> live-frames-header: "";
+    in property <string> live-frames-count: "";
     in property <string> live-frames-note: "";
     in-out property <length> live-frames-viewport-y: 0px;
     in-out property <bool> live-frames-at-end: true;
@@ -764,7 +797,7 @@ export global Shell {
     in property <bool> composite-ready: false;
     // The Composite pane's label and live stage view, set from
     // `src/bridge.rs::push_stage_view`.
-    in property <string> composite-label: "Composite";
+    in property <string> composite-label: @tr("Composite pane, label" => "Composite");
     in property <bool> stage-visible: false;
     in property <image> stage-source;
     in property <length> stage-image-x;
@@ -779,8 +812,13 @@ export global Shell {
     // The checkpoints panel's own line -- the active tab's checkpoint
     // count, or the empty-state wording. Set from Rust alongside
     // `composite-ready` in `src/bridge.rs::push_projects`.
-    in property <string> checkpoint-line: "None yet — fuse a stack";
+    in property <string> checkpoint-line: @tr("Checkpoint panel, empty-state line" => "None yet — fuse a stack");
     in property <bool> checkpoint-export-enabled: false;
+    // The number of checkpoint rows, day separators not counted.
+    in property <int> checkpoint-count: 0;
+    // The `Checkpoints` heading folds the line or list away.
+    in property <bool> checkpoints-folded: false;
+    callback checkpoints-fold-toggled();
     // The `Checkpoints` panel: pushed from `AppController::checkpoints_panel`
     // (`src/bridge.rs`) on every `ShellEvent::CheckpointsChanged`.
     in property <[CheckpointEntryView]> checkpoint-rows: [];
@@ -863,7 +901,8 @@ export global Shell {
     // (`src/bridge.rs`) on every `ShellEvent::ImagesChanged`.
     in property <[ImageRowView]> images-rows: [];
     in property <length> images-content-height: 0px;
-    in property <string> images-header-text: "";
+    in property <string> images-header-count: "";
+    in property <string> images-header-note: "";
     in property <string> images-presentation: "list";
     in-out property <length> images-list-viewport-y: 0px;
     in property <string> images-sort: "";
@@ -919,7 +958,17 @@ export global Shell {
     in property <[SearchGroupView]> function-search-groups: [];
     in property <string> function-search-empty-text: "";
     in property <string> function-search-footer-text: "";
-    in property <[string]> function-search-key-caps: ["Ctrl", "K"];
+    in property <[string]> function-search-key-caps: [@tr("keyboard key" => "Ctrl"), @tr("keyboard key" => "K")];
+    // The caps of each control's shortcut for its tooltip, empty while unbound.
+    in property <[string]> undo-shortcut: [];
+    in property <[string]> redo-shortcut: [];
+    in property <[string]> jog-back-shortcut: [];
+    in property <[string]> jog-forward-shortcut: [];
+    in property <[string]> jog-back-fine-shortcut: [];
+    in property <[string]> jog-forward-fine-shortcut: [];
+    in property <[string]> jog-stop-shortcut: [];
+    in property <[string]> overlay-shortcut: [];
+    in property <[string]> overlay-mode-shortcut: [];
     in property <string> flyout-title;
     in property <[string]> flyout-key-caps: [];
     in property <string> flyout-how-to: "";
@@ -936,7 +985,12 @@ export global Shell {
     // (`src/main.rs`, `--settings-section`) and toggled through
     // `AppController::open_settings`/`close_settings`.
     in property <bool> settings-open: false;
-    in property <[InputGroup]> input-groups: [];
+    in property <[ShortcutArea]> shortcut-areas: [];
+    in property <bool> shortcut-listening: false;
+    callback shortcut-row-clicked(int);
+    callback shortcut-applied();
+    callback shortcut-cancelled();
+    callback shortcut-key-pressed(string, bool, bool, bool) -> bool;
     in property <string> input-source: "";
     in property <[string]> input-problems: [];
     in-out property <length> input-map-viewport-y: 0px;
@@ -950,10 +1004,11 @@ export global Shell {
     in property <bool> notification-center-open: false;
     callback bell-activated();
     in property <[NotificationRowView]> notification-rows: [];
-    in property <string> notification-count-text: "";
+    in property <int> notification-count: 0;
     callback notification-row-clicked(int);
     callback notification-acknowledge-requested(int);
     callback notification-diagnostics-requested(int);
+    callback notification-storage-requested(int);
     callback notification-selection-moved(int);
     callback notification-expansion-toggled();
     callback notification-center-close-requested();
@@ -968,7 +1023,7 @@ export global Shell {
     callback performance-vram-unit-toggled();
     callback performance-host-unit-selected(string);
     callback performance-vram-unit-selected(string);
-    callback performance-unit-dismissed();
+    callback settings-lists-dismissed();
     in property <string> appearance-presentation: "image-list";
     in property <bool> appearance-menu-open: false;
     in property <bool> appearance-menu-focused: false;
@@ -978,28 +1033,41 @@ export global Shell {
     callback appearance-presentation-selected(string);
     callback appearance-reduce-motion-toggled(bool);
     callback appearance-menu-toggled();
+    // Position in the Language menu: system, en, de, fr, es, it.
+    in property <int> appearance-language-index: 0;
+    in property <bool> appearance-language-menu-open: false;
+    in property <bool> appearance-language-restart: false;
+    callback appearance-language-selected(string);
+    callback appearance-language-menu-toggled();
     in property <StorageState> storage;
     callback storage-clear-requested();
-    callback storage-open-requested(string);
+    // The folder fields of the Storage tab, each named by its folder id
+    // (`settings`, `logs`, `crashes`, `working`).
+    callback storage-folder-edited(string, string);
+    callback storage-folder-committed(string);
+    callback storage-folder-choose-requested(string);
+    callback storage-folder-undo-requested(string);
     in property <AboutState> about;
     in property <UpdateControlsState> update-controls;
     callback update-check-on-start-toggled(bool);
     callback update-check-now-requested();
     callback update-skip-requested();
     callback update-page-requested();
+    callback source-page-requested();
     in property <[FFManifestRow]> diagnostics-rows: [];
     in property <string> diagnostics-note: "";
     in property <bool> diagnostics-include-minidumps: false;
     in property <string> diagnostics-destination: "";
     in property <string> diagnostics-status: "idle";
     in property <string> diagnostics-message: "";
-    in property <string> diagnostics-primary-label: "Create support file";
+    in property <string> diagnostics-primary-label: @tr("Support file, button" => "Create support file");
     in property <bool> diagnostics-busy: false;
     in property <bool> diagnostics-loading: false;
     in property <length> diagnostics-manifest-scroll-offset: 0px;
     in property <length> diagnostics-manifest-content-height: 0px;
     callback diagnostics-minidumps-toggled(bool);
     callback diagnostics-destination-edited(string);
+    callback diagnostics-folder-requested();
     callback diagnostics-primary-clicked();
     callback diagnostics-manifest-scrollbar-pointer(int, length);
     callback diagnostics-manifest-scrollbar-dragged(length);
@@ -1027,19 +1095,33 @@ export global Shell {
     // above it.
     in property <string> overlay-mode-label: "";
     in property <[string]> overlay-mode-choices: [];
+    in property <string> overlay-mode-id: "";
+    in property <[string]> overlay-mode-ids: [];
     in property <bool> overlay-mode-menu-open: false;
     callback overlay-mode-menu-toggled();
     callback overlay-mode-chosen(string);
     // The projects overlay's gallery: pushed from `AppController::project_cards`
     // on every `ShellEvent::OverlayChanged`.
-    in property <string> gallery-heading: "Open projects";
+    in property <string> gallery-heading: @tr("Project gallery, heading" => "Open projects");
     in property <string> gallery-count-text: "";
+    // Muted at the heading's trailing edge; empty draws none.
+    in property <string> gallery-note: "";
+    // A line under the heading; empty draws none.
+    in property <string> gallery-notice: "";
+    // The card being dragged and the one it would land on, -1 for none, and
+    // how far the dragged one has travelled.
+    in property <int> gallery-dragged-card: -1;
+    in property <int> gallery-drop-target: -1;
+    in property <length> gallery-drag-offset-x: 0px;
+    in property <length> gallery-drag-offset-y: 0px;
     in property <[ProjectCardView]> project-cards: [];
     in property <length> gallery-content-height: 0px;
     in property <length> gallery-scroll-y: 0px;
     callback projects-card-clicked(int);
     callback projects-card-action-clicked(int);
     callback projects-card-close-clicked(int);
+    // Card, press / release / movement, and the pointer in grid coordinates.
+    callback projects-card-drag-pointer(int, int, length, length);
     callback gallery-scrolled(length);
     callback gallery-scrollbar-pointer(int, length);
     callback gallery-scrollbar-dragged(length);
@@ -1055,7 +1137,10 @@ export global Shell {
     in property <bool> calculator-open: false;
     in property <bool> calculator-objective: false;
     in property <[string]> calculator-optics-labels: [];
+    in property <[string]> calculator-optics-ids: [];
+    // The selected optics' id.
     in property <string> calculator-optics-selected: "";
+    in property <string> calculator-optics-help: "";
     in property <[CalculatorFieldView]> calculator-fields: [];
     in property <[SummaryCell]> calculator-entered: [];
     in property <[SummaryCell]> calculator-calculated: [];
@@ -1088,22 +1173,27 @@ export global Shell {
     callback rig-driver-declined();
     callback rig-profile-deleted();
     callback rig-profile-delete-cancelled();
-    // The loading indicator's wording: "Loading…" for a load, "Saving…" for a save.
-    in property <string> load-caption: "Loading…";
+    // The loading indicator's wording:
+    // "Loading…" for a load, "Saving…" for a save.
+    in property <string> load-caption: @tr("Loading indicator, caption" => "Loading…");
     // The one grouping question and the two refusals the entry path can
     // produce.
     in property <bool> question-open: false;
     in property <string> question-body;
     in property <int> question-project-count: 0;
+    in property <bool> question-mixed-kinds: false;
     callback question-open-as-one();
     callback question-open-as-many();
     callback question-cancelled();
     in property <bool> refusal-open: false;
     in property <string> refusal-title: "";
     in property <string> refusal-body: "";
-    in property <string> refusal-dismiss-label: "Close";
+    in property <string> refusal-dismiss-label: @tr("Refusal dialog, dismiss button" => "Close");
     // Empty for a refusal that offers nothing beyond closing.
     in property <string> refusal-confirm-label: "";
+    in property <string> refusal-dismiss-tooltip;
+    in property <string> refusal-confirm-tooltip;
+    in property <bool> refusal-closable: false;
     callback refusal-dismissed();
     callback refusal-confirmed();
     // A saved project's source content disagrees with its recorded
@@ -1127,6 +1217,8 @@ export global Shell {
     in property <[string]> export-refusal-lines: [];
     in property <[string]> export-format-segments: [];
     in property <string> export-format-selected: "";
+    // The label of every setting of every format, for the dialog's label column.
+    in property <[string]> export-labels: [];
     in property <string> export-settings-heading: "";
     in property <string> export-settings-note: "";
     in property <[ExportRowView]> export-rows: [];
@@ -1139,7 +1231,6 @@ export global Shell {
     callback export-menu-toggled(string);
     callback export-option-chosen(string, string);
     callback export-quality-changed(float);
-    callback export-chroma-chosen(string, string);
     callback export-metadata-toggled();
     // The id of the export row whose option list is open, or "".
     in property <string> export-open-menu: "";
@@ -1149,18 +1240,29 @@ export global Shell {
     // "info" | "warning" | "failure" | "crash".
     in property <string> toast-kind: "info";
     in property <string> toast-title: "";
-    in property <string> toast-link-label: "Open notification";
+    // `FFToast.context` and `FFToast.action`.
+    in property <string> toast-context: "";
+    in property <string> toast-action: "";
     callback toast-dismissed();
     callback toast-activated(int);
+    callback toast-action-activated(int);
     // The pointer or the keyboard is on the toast.
     callback toast-hold-changed(bool);
+    in property <bool> merge-open: false;
+    in property <string> merge-title: "";
+    in property <string> merge-body: "";
+    callback merge-cancelled();
+    callback merge-confirmed();
     // The one warning a frame-set change (add/reorder/remove) raises once
     // its project already carries a checkpoint.
     in property <bool> frame-warning-open: false;
     in property <string> frame-warning-title: "";
     in property <string> frame-warning-body: "";
     in property <string> frame-warning-info: "";
-    in property <string> frame-warning-confirm-label: "Confirm";
+    in property <string> frame-warning-confirm-label: @tr("Frame change dialog, confirm button" => "Confirm");
+    in property <string> frame-warning-confirm-tooltip;
+    in property <string> frame-warning-secondary-tooltip;
+    in property <string> frame-warning-tertiary-tooltip;
     in property <string> frame-warning-secondary-label: "";
     in property <string> frame-warning-tertiary-label: "";
     callback frame-warning-cancelled();
@@ -1173,12 +1275,13 @@ export global Shell {
     callback divergence-discarded();
     callback divergence-kept();
     in property <bool> close-guard-open: false;
-    in property <string> close-guard-title: "Save this state first?";
+    in property <string> close-guard-title: @tr("Close guard, title" => "Save this state first?");
     in property <string> close-guard-context: "";
     in property <string> close-guard-body: "";
-    in property <string> close-guard-info: "";
-    in property <string> close-guard-secondary-label: "Save and close";
-    in property <string> close-guard-confirm-label: "Close without saving";
+    in property <string> close-guard-secondary-label: @tr("Close guard, secondary button" => "Save and close");
+    in property <string> close-guard-confirm-label: @tr("Close guard, confirm button" => "Close without saving");
+    in property <string> close-guard-secondary-tooltip;
+    in property <string> close-guard-confirm-tooltip;
     callback close-guard-cancelled();
     callback close-guard-secondary-pressed();
     callback close-guard-confirmed();
@@ -1219,4 +1322,15 @@ export global Shell {
     in property <string> checkpoint-delete-body: "";
     callback checkpoint-delete-cancelled();
     callback checkpoint-delete-confirmed();
+    // The folder row whose confirmation is open, "" when none; `existing`
+    // is the settings row's second question.
+    in property <string> folder-change-row: "";
+    in property <bool> folder-change-existing: false;
+    in property <string> folder-change-context: "";
+    in property <string> folder-change-body: "";
+    in property <string> folder-change-info: "";
+    // The first and the second action button, and Cancel, each with the row id.
+    callback folder-change-kept(string);
+    callback folder-change-deleted(string);
+    callback folder-change-cancelled(string);
 }

@@ -21,6 +21,7 @@ use focusforge_core::zmap::source_color;
 
 use crate::images::file_name;
 use crate::live_stack::millimetres;
+use crate::texts::{Text, TextKey};
 
 /// How far a row's count is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,7 @@ pub struct OverlapSegment {
     /// The whole-percent share with its unit; empty without data.
     pub percent: String,
     /// Two lines: the pair, then what its share says.
-    pub tooltip: String,
+    pub tooltip: [Text; 2],
 }
 
 /// What the overlay shows.
@@ -79,7 +80,7 @@ pub enum AnalyticsView {
     Failed(String),
     /// The last capture-range sweep: one row per swept position and the
     /// proposed range line, empty when the sweep proposed none.
-    Capture(Vec<AnalyticsRow>, String),
+    Capture(Vec<AnalyticsRow>, Text),
 }
 
 /// How hard the live count works.
@@ -141,9 +142,15 @@ pub(crate) fn capture_view(visits: &[Visit], range: Option<Range>) -> AnalyticsV
         row.mm_text = mm(visit.position_nm);
         row.tinted = visit.subject_cells > 0;
     }
-    let proposal = range.map_or_else(String::new, |(from, to)| {
-        format!("Proposed range {} to {}", mm(from), mm(to))
-    });
+    let proposal = range.map_or_else(
+        || Text::plain(""),
+        |(from, to)| {
+            let number = |nm: i64| millimetres(nm as f64 / 1e6);
+            Text::new(TextKey::AnalyticsProposedRange)
+                .value(number(from))
+                .value(number(to))
+        },
+    );
     AnalyticsView::Capture(rows, proposal)
 }
 
@@ -175,26 +182,26 @@ pub(crate) fn build_segments(frames: &[PathBuf], overlaps: &[PairOverlap]) -> Ve
             let share = overlap.share();
             let percent = share.map_or_else(String::new, |s| format!("{} %", (s * 100.0).round()));
             let dimmed = overlap.either < SMALL_UNION;
+            let shared = |key| Text::new(key).value(percent.as_str());
             let verdict = match share {
-                None => "No sharp areas in either image".to_owned(),
-                Some(_) if dimmed => format!("{percent} \u{2013} too few sharp areas to be sure"),
-                Some(s) if s < GAP_SHARE => {
-                    format!("{percent} \u{2013} likely a gap in focus here")
-                }
-                Some(_) => format!("{percent} of their sharp areas overlap"),
+                None => Text::new(TextKey::AnalyticsNoSharpAreas),
+                Some(_) if dimmed => shared(TextKey::AnalyticsTooFew),
+                Some(s) if s < GAP_SHARE => shared(TextKey::AnalyticsGap),
+                Some(_) => shared(TextKey::AnalyticsOverlap),
             };
             OverlapSegment {
                 scale: share.map_or(0.0, overlap_scale),
                 has_data: share.is_some(),
                 dimmed,
                 percent,
-                tooltip: format!(
-                    "Images {} and {} \u{b7} {}, {}\n{verdict}",
-                    k + 1,
-                    k + 2,
-                    file_name(&pair[0]),
-                    file_name(&pair[1]),
-                ),
+                tooltip: [
+                    Text::new(TextKey::AnalyticsPair)
+                        .value((k + 1).to_string())
+                        .value((k + 2).to_string())
+                        .value(file_name(&pair[0]))
+                        .value(file_name(&pair[1])),
+                    verdict,
+                ],
             }
         })
         .collect()
@@ -272,6 +279,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::texts::english;
 
     fn frames(n: usize) -> Vec<PathBuf> {
         (0..n)
@@ -310,7 +318,13 @@ mod tests {
         let AnalyticsView::Capture(rows, proposal) = view else {
             panic!("a capture view: {view:?}");
         };
-        assert_eq!(proposal, "Proposed range 5.150 mm to 1.250 mm");
+        assert_eq!(
+            proposal,
+            Text::new(TextKey::AnalyticsProposedRange)
+                .value("5.150")
+                .value("1.250")
+        );
+        assert_eq!(english(&proposal), "Proposed range 5.150 \u{2013} 1.250 mm");
         let mm: Vec<&str> = rows.iter().map(|r| r.mm_text.as_str()).collect();
         assert_eq!(mm, ["5.150 mm", "3.200 mm", "1.250 mm", "\u{2212}0.600 mm"]);
         assert_eq!(
@@ -326,7 +340,7 @@ mod tests {
         assert!(rows.iter().all(|r| r.value == RowValue::Final));
         assert!(matches!(
             capture_view(&visits, None),
-            AnalyticsView::Capture(_, ref line) if line.is_empty()
+            AnalyticsView::Capture(_, ref line) if *line == Text::plain("")
         ));
     }
 
@@ -544,12 +558,35 @@ mod tests {
             &frames,
             &overlaps(&[(0, 0), (2, 2), (0, 16), (1, 40), (1, 30), (30, 40)]),
         );
-        let lines: Vec<(&str, &str)> = segments
+        let percent_key = |key, percent: &str| Text::new(key).value(percent);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|s| s.tooltip[1].clone())
+                .collect::<Vec<_>>(),
+            [
+                Text::new(TextKey::AnalyticsNoSharpAreas),
+                percent_key(TextKey::AnalyticsTooFew, "100 %"),
+                percent_key(TextKey::AnalyticsGap, "0 %"),
+                percent_key(TextKey::AnalyticsGap, "5 %"),
+                percent_key(TextKey::AnalyticsOverlap, "6 %"),
+                percent_key(TextKey::AnalyticsOverlap, "86 %"),
+            ]
+        );
+        assert_eq!(
+            segments[3].tooltip[0],
+            Text::new(TextKey::AnalyticsPair)
+                .value("4")
+                .value("5")
+                .value("03.tif")
+                .value("04.tif")
+        );
+        let lines: Vec<[String; 2]> = segments
             .iter()
-            .map(|s| s.tooltip.split_once('\n').expect("two lines"))
+            .map(|s| s.tooltip.each_ref().map(english))
             .collect();
         assert_eq!(
-            lines.iter().map(|l| l.1).collect::<Vec<_>>(),
+            lines.iter().map(|l| l[1].as_str()).collect::<Vec<_>>(),
             [
                 "No sharp areas in either image",
                 "100 % \u{2013} too few sharp areas to be sure",
@@ -559,7 +596,7 @@ mod tests {
                 "86 % of their sharp areas overlap",
             ]
         );
-        assert_eq!(lines[3].0, "Images 4 and 5 \u{b7} 03.tif, 04.tif");
+        assert_eq!(lines[3][0], "Images 4 and 5 \u{b7} 03.tif, 04.tif");
         assert_eq!(
             segments
                 .iter()
@@ -576,8 +613,8 @@ mod tests {
             [false, true, true, true, true, true]
         );
         // The no-data line is the one copy allowed to say "either".
-        for (i, segment) in segments.iter().enumerate() {
-            let text = segment.tooltip.to_lowercase();
+        for (i, line) in lines.iter().enumerate() {
+            let text = line.join("\n").to_lowercase();
             for word in ["cell", "union", "dice", "both"] {
                 assert!(!text.contains(word), "{word:?} in {text:?}");
             }

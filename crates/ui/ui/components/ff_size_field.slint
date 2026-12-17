@@ -9,8 +9,11 @@ import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFTextField } from "ff_text_field.slint";
 import { FFMenu } from "ff_menu.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFSizeField inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
     in property <string> text: "";
     in property <string> placeholder: "";
     in property <string> unit: "GiB"; // "MiB" | "GiB"
@@ -33,31 +36,31 @@ export component FFSizeField inherits Rectangle {
     callback unit-accepted();
     callback unit-dismissed();
 
-    width: ShellGeometry.settings-size-field-width;
+    width: max(ShellGeometry.settings-size-field-width,
+        2 * Theme.space-2 + hint.preferred-width + Theme.space-1 + root.unit-width);
     height: ShellGeometry.field-height;
     forward-focus: number;
 
-    // The number grows by 2 px on every edge when emphasised; its slot keeps
-    // the unemphasised size.
-    Rectangle {
+    // The placeholder's own width; draws nothing.
+    hint := Text {
+        visible: false;
+        text: root.unavailable ? @tr("Size field, placeholder" => "Unavailable") : root.placeholder;
+        font-size: Theme.text-value.size;
+        font-weight: Theme.text-value.weight;
+    }
+
+    number := FFTextField {
         x: 0px;
         y: 0px;
-        width: root.unavailable ? root.width : root.unit-x - Theme.space-1;
-        height: parent.height;
-
-        number := FFTextField {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            text: root.unavailable ? "" : root.text;
-            placeholder: root.unavailable ? "Unavailable" : root.placeholder;
-            tone: root.tone;
-            enabled: !root.unavailable;
-            input-type: InputType.number;
-            takes-pushed-text-on-commit: true;
-            field-width: parent.width;
-            edited(text) => { root.edited(text); }
-            committed => { root.committed(); }
-        }
+        text: root.unavailable ? "" : root.text;
+        placeholder: root.unavailable ? @tr("Size field, placeholder" => "Unavailable") : root.placeholder;
+        tone: root.tone;
+        enabled: !root.unavailable;
+        input-type: InputType.number;
+        takes-pushed-text-on-commit: true;
+        field-width: root.unavailable ? root.width : root.unit-x - Theme.space-1;
+        edited(text) => { root.edited(text); }
+        committed => { root.committed(); }
     }
 
     public function take-pushed-text() { number.take-pushed-text(); }
@@ -67,8 +70,8 @@ export component FFSizeField inherits Rectangle {
         width: root.unit-width;
         chevron-inset: Theme.space-1;
         name: root.unit-name;
-        label: root.unit;
-        choices: ["MiB", "GiB"];
+        label: root.unit == "MiB" ? @tr("Size field, unit" => "MiB") : @tr("Size field, unit" => "GiB");
+        choices: [@tr("Size field, unit" => "MiB"), @tr("Size field, unit" => "GiB")];
         choice-ids: ["MiB", "GiB"];
         show-choice-ids: false;
         selected: root.unit;
@@ -84,5 +87,9 @@ export component FFSizeField inherits Rectangle {
         next-requested => { root.unit-next-requested(); }
         accepted => { root.unit-accepted(); }
         dismissed => { root.unit-dismissed(); }
+    }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// The Live stack dock's rig status at its bottom edge: position and the planned run.
+
+import { ShellGeometry } from "../../geometry.slint";
+import { FFReadout } from "../../components/ff_readout.slint";
+import { FFWidestText } from "../../components/ff_widest_text.slint";
+import { FFDivider } from "../../components/ff_divider.slint";
+import { FFSectionHeading } from "../../components/ff_section_heading.slint";
+import { Theme } from "../../theme.slint";
+import { Shell } from "../../shell_state.slint";
+
+export component FFRigStatus inherits Rectangle {
+    property <string> position-label: @tr("Rig status, readout label" => "Position");
+    property <string> frames-label: @tr("Rig status, readout label" => "Frames");
+    property <string> duration-label: @tr("Rig status, readout label" => "Duration");
+    property <string> planned-run-label: @tr("Rig status, readout label" => "Planned run");
+    property <string> depth-range-label: @tr("Rig status, readout label" => "Depth range");
+    // One column for all rows, so it holds still when a plan error replaces two.
+    property <length> label-width: max(ShellGeometry.row-label-width, labels.preferred-width + Theme.space-2);
+
+    height: ShellGeometry.rig-status-height;
+
+    labels := FFWidestText {
+        texts: [root.position-label, root.frames-label, root.duration-label,
+            root.planned-run-label, root.depth-range-label];
+        weight: Theme.text-body.weight;
+    }
+
+    rule := FFDivider {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+    }
+
+    FFSectionHeading {
+        x: ShellGeometry.dock-divider-width;
+        y: rule.height + ShellGeometry.rig-status-heading-top;
+        width: parent.width - self.x;
+        group: true;
+        collapsible: false;
+        inset: ShellGeometry.dock-title-inset;
+        label: @tr("Rig status, heading" => "Rig");
+        note: Shell.live-info.chip;
+    }
+
+    VerticalLayout {
+        x: ShellGeometry.dock-divider-width + ShellGeometry.dock-title-inset;
+        y: ShellGeometry.rig-status-rows-top;
+        width: parent.width - self.x - ShellGeometry.dock-title-inset;
+        height: parent.height - self.y;
+        alignment: start;
+
+        FFReadout {
+            label: root.position-label;
+            label-width: root.label-width;
+            value: Shell.live-info.position;
+            large: true;
+            tone: Shell.live-info.connected ? "primary" : "disabled";
+        }
+        if Shell.live-info.plan-error == "": FFReadout {
+            label: root.frames-label;
+            label-width: root.label-width;
+            value: Shell.live-info.frames;
+        }
+        if Shell.live-info.plan-error == "": FFReadout {
+            label: root.duration-label;
+            label-width: root.label-width;
+            value: Shell.live-info.duration;
+        }
+        if Shell.live-info.plan-error != "": FFReadout {
+            label: root.planned-run-label;
+            label-width: root.label-width;
+            value: Shell.live-info.plan-error;
+            tone: "warning";
+        }
+        FFReadout {
+            label: root.depth-range-label;
+            label-width: root.label-width;
+            value: Shell.live-info.depth-range;
+        }
+    }
+}

@@ -47,15 +47,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rayon::prelude::*;
-
 use crate::algorithm::{
     AlgorithmError, AlignAlgorithm, AlignContext, AlignOutcome, AlignStatus, TileReader,
 };
-use crate::align::Transform;
 use crate::align::ecc_algorithm::{
     level0_cache_bytes, retained_template_bytes, seed_scratch_bytes, solve_scratch_bytes,
 };
+use crate::align::{Transform, TransformSlots};
 use crate::display::preview::AlignedFrameSink;
 use crate::gpu::{AlignBackend, EccMomentSession, EccSessionRequest};
 use crate::job::{ControlState, JobControl};
@@ -171,11 +169,13 @@ pub struct AlignDriverOptions<'a> {
     /// [`Self::on_pause`] is set, the same boundary calls the hook and
     /// re-checks after it returns, holding again while the state is still
     /// `PauseRequested`. With no hook a pause is not honoured at all: the
-    /// run registers straight through it.
+    /// run registers straight through it. The control is also read once after
+    /// the last registration returns, before the driver returns, so a pause
+    /// or cancel raised in the last registration is not missed.
     pub control: Option<Arc<JobControl>>,
-    /// Called once per pause, at the same frame boundary as `control`,
-    /// **on the thread that called [`align_stack_with`]** -- never from a
-    /// pool worker.
+    /// Called once per pause, at the same frame boundary as `control` and
+    /// at the final read after the last registration, **on the thread that
+    /// called [`align_stack_with`]** -- never from a pool worker.
     pub on_pause: Option<&'a (dyn Fn(&JobControl) + Sync)>,
     /// An accelerator the registration may offer its large solves to; `None`
     /// solves everything on the CPU.
@@ -183,6 +183,10 @@ pub struct AlignDriverOptions<'a> {
     /// Receives each non-reference frame's final transform as its
     /// registration completes; `None` records nothing.
     pub preview: Option<&'a AlignedFrameSink>,
+    /// Receives every frame's final transform as it exists, the reference's
+    /// identity included, so a reader can use a frame before the run ends.
+    /// Invalidated before the CPU rerun that follows a lost accelerator.
+    pub publish: Option<&'a TransformSlots>,
 }
 
 impl Default for AlignDriverOptions<'_> {
@@ -194,6 +198,7 @@ impl Default for AlignDriverOptions<'_> {
             on_pause: None,
             align_backend: None,
             preview: None,
+            publish: None,
         }
     }
 }
@@ -375,10 +380,14 @@ fn credit_frame_done(counter: Option<&AtomicUsize>) {
     }
 }
 
-/// Tells the preview sink, if any, that `frame` registered with `transform`.
+/// Tells the preview sink and the transform slots, if any, that `frame`
+/// registered with `transform`.
 fn record_preview(options: &AlignDriverOptions<'_>, frame: usize, transform: Transform) {
     if let Some(sink) = options.preview {
         sink.complete(frame, transform);
+    }
+    if let Some(slots) = options.publish {
+        slots.publish(frame, transform);
     }
 }
 
@@ -387,7 +396,8 @@ fn record_preview(options: &AlignDriverOptions<'_>, frame: usize, transform: Tra
 /// reads `CancelRequested`; a hold, calling `options.on_pause` and
 /// re-checking, for as long as it reads `PauseRequested` and a hook is set.
 /// A `control` with no hook set does not hold -- see
-/// [`AlignDriverOptions::on_pause`].
+/// [`AlignDriverOptions::on_pause`]. The driver makes the same check once
+/// more on the calling thread after the last registration has returned.
 fn wait_at_boundary(options: &AlignDriverOptions<'_>) -> Result<(), AlgorithmError> {
     let Some(control) = options.control.as_deref() else {
         return Ok(());
@@ -530,7 +540,7 @@ fn build_align_pool(workers: usize) -> Result<rayon::ThreadPool, AlgorithmError>
 }
 
 /// Solves every chain hop on a pool of `workers` threads and composes them on the calling thread,
-/// one cursor over the visiting list (upper leg ascending, then lower leg descending): a hop is
+/// one cursor over the visiting list (lower leg descending, then upper leg ascending): a hop is
 /// folded once it and every hop before it are solved, so previews, progress credits and the first
 /// error arrive in the serial run's order. Returns the peak number of hops in flight.
 #[allow(clippy::too_many_arguments)]
@@ -546,10 +556,12 @@ fn run_chain_pooled(
     prepared: Option<&(dyn std::any::Any + Send + Sync)>,
     options: &AlignDriverOptions<'_>,
 ) -> Result<usize, AlgorithmError> {
-    // (frame, its raw neighbour, whether it opens a leg), in serial visiting order.
-    let visits: Vec<(usize, usize, bool)> = ((reference + 1)..stack.frame_count)
-        .map(|i| (i, i - 1, i == reference + 1))
-        .chain((0..reference).rev().map(|i| (i, i + 1, i + 1 == reference)))
+    // (frame, its raw neighbour, whether it opens a leg), in serial visiting order: the lower leg
+    // first, since a fuse reads frame 0 first.
+    let visits: Vec<(usize, usize, bool)> = (0..reference)
+        .rev()
+        .map(|i| (i, i + 1, i + 1 == reference))
+        .chain(((reference + 1)..stack.frame_count).map(|i| (i, i - 1, i == reference + 1)))
         .collect();
     let pool = build_align_pool(workers)?;
     let live = AtomicUsize::new(0);
@@ -714,6 +726,9 @@ pub fn align_stack_with(
         Err(lost @ AlgorithmError::BackendLost { .. }) => {
             let reason = lost.to_string();
             tracing::warn!(%reason, "rerunning the whole align stage on the CPU");
+            if let Some(slots) = options.publish {
+                slots.invalidate();
+            }
             if let Some(control) = &options.control {
                 control.restart_align();
             }
@@ -749,6 +764,7 @@ fn rebound<'a>(
         on_pause: options.on_pause,
         align_backend: backend,
         preview: options.preview,
+        publish: options.publish,
     }
 }
 
@@ -775,6 +791,44 @@ impl AlignBackend for CountingBackend<'_> {
     }
 }
 
+/// The bytes a pass holds live once and the bytes each worker adds: for an
+/// anchor run the shared reference data and one registration, for a chain run
+/// one frame build and one hop. One worker's total is what a host-derived
+/// budget must hold.
+fn worker_split(
+    policy: ReferencePolicy,
+    stack: StackContext,
+    reader: &dyn TileReader,
+) -> (u64, u64) {
+    let scratch = reader.read_scratch_bytes(stack.width, DEFAULT_TILE_SIZE);
+    match policy {
+        ReferencePolicy::Anchor => (
+            bytes_shared_reference(stack),
+            bytes_per_registration(stack, DEFAULT_TILE_SIZE) + scratch,
+        ),
+        ReferencePolicy::Chain => (
+            bytes_per_frame_build(stack),
+            bytes_per_chain_hop(stack, DEFAULT_TILE_SIZE) + scratch,
+        ),
+    }
+}
+
+/// The host bytes one align worker needs under `cfg`'s policy, the sum the run
+/// refuses to start below; `None` when frame 0 is composed last (a chain run
+/// from the last frame), where no frame becomes available before the end.
+pub fn align_overlap_bytes(
+    cfg: &ParamValues,
+    stack: StackContext,
+    reader: &dyn TileReader,
+) -> Option<u64> {
+    let policy = reference_policy_from_cfg(cfg);
+    if policy == ReferencePolicy::Chain && reference_frame_from_cfg(cfg) == ReferenceFrame::Last {
+        return None;
+    }
+    let (fixed, per_worker) = worker_split(policy, stack, reader);
+    Some(fixed + per_worker)
+}
+
 /// One pass over the stack with `options.align_backend` as given.
 fn align_stack_once(
     algorithm: &dyn AlignAlgorithm,
@@ -794,8 +848,10 @@ fn align_stack_once(
         record_timing(TimingCounter::AllocationOperations, 1);
     }
     frames[reference] = Some(identity_alignment(reference));
+    if let Some(slots) = options.publish {
+        slots.publish(reference, Transform::identity());
+    }
 
-    let shared_bytes = bytes_shared_reference(stack);
     let available_parallelism = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -803,8 +859,7 @@ fn align_stack_once(
     let budget_bytes = options.budget.bytes();
     let (worker_limit, peak_workers, accounted_bytes) = match policy {
         ReferencePolicy::Anchor => {
-            let registration_bytes = bytes_per_registration(stack, DEFAULT_TILE_SIZE)
-                + reader.read_scratch_bytes(stack.width, DEFAULT_TILE_SIZE);
+            let (shared_bytes, registration_bytes) = worker_split(policy, stack, reader);
             if options.budget.refuses_below_one_tile()
                 && budget_bytes < shared_bytes + registration_bytes
             {
@@ -872,55 +927,61 @@ fn align_stack_once(
                     (0..stack.frame_count).filter(|&i| i != reference).collect();
 
                 loop {
-                    // One `Result` per still-pending frame, `collect()`ed in
-                    // `pending`'s own (ascending) order, so the scan below
-                    // matches what the serial loop's `?` would have hit
-                    // first.
-                    let outcomes: Vec<Option<Result<FrameAlignment, AlgorithmError>>> = pool
-                        .install(|| {
-                            pending
-                                .par_iter()
-                                .map(|&i| {
-                                    let cur = reserve_live(&live, options.control.as_deref());
-                                    match options.control.as_deref().map(JobControl::state) {
-                                        Some(ControlState::CancelRequested) => {
-                                            live.fetch_sub(1, Ordering::SeqCst);
-                                            Some(Err(AlgorithmError::Cancelled))
-                                        }
-                                        Some(ControlState::PauseRequested)
-                                            if options.on_pause.is_some() =>
-                                        {
-                                            live.fetch_sub(1, Ordering::SeqCst);
-                                            None
-                                        }
-                                        _ => {
-                                            let frame_span = tracing::debug_span!(
-                                                parent: &parent,
-                                                "frame",
-                                                index = i
-                                            );
-                                            let _frame = frame_span.enter();
-                                            peak.fetch_max(cur, Ordering::SeqCst);
-                                            let _solve = measurement_scope("align_solve");
-                                            let result = algorithm.align_frame(&ctx, i, cfg).map(
-                                                |outcome| anchored_alignment(i, outcome, failure),
-                                            );
-                                            live.fetch_sub(1, Ordering::SeqCst);
-                                            if let Ok(alignment) = &result {
-                                                record_preview(options, i, alignment.transform);
-                                            }
-                                            credit_frame_done(options.frames_done.as_deref());
-                                            Some(result)
-                                        }
+                    // One `Result` per still-pending frame, in `pending`'s own
+                    // (ascending) order, so the scan below matches what the
+                    // serial loop's `?` would have hit first. Workers claim
+                    // frames from an ascending cursor, so claims are in frame
+                    // order; the starts that follow can interleave.
+                    let next = AtomicUsize::new(0);
+                    let claimed = pool.broadcast(|_| {
+                        let mut done = Vec::new();
+                        loop {
+                            let position = next.fetch_add(1, Ordering::SeqCst);
+                            let Some(&i) = pending.get(position) else {
+                                break;
+                            };
+                            let cur = reserve_live(&live, options.control.as_deref());
+                            let outcome = match options.control.as_deref().map(JobControl::state) {
+                                Some(ControlState::CancelRequested) => {
+                                    live.fetch_sub(1, Ordering::SeqCst);
+                                    Some(Err(AlgorithmError::Cancelled))
+                                }
+                                Some(ControlState::PauseRequested)
+                                    if options.on_pause.is_some() =>
+                                {
+                                    live.fetch_sub(1, Ordering::SeqCst);
+                                    None
+                                }
+                                _ => {
+                                    let frame_span =
+                                        tracing::debug_span!(parent: &parent, "frame", index = i);
+                                    let _frame = frame_span.enter();
+                                    peak.fetch_max(cur, Ordering::SeqCst);
+                                    let _solve = measurement_scope("align_solve");
+                                    let result = algorithm
+                                        .align_frame(&ctx, i, cfg)
+                                        .map(|outcome| anchored_alignment(i, outcome, failure));
+                                    live.fetch_sub(1, Ordering::SeqCst);
+                                    if let Ok(alignment) = &result {
+                                        record_preview(options, i, alignment.transform);
                                     }
-                                })
-                                .collect()
-                        });
+                                    credit_frame_done(options.frames_done.as_deref());
+                                    Some(result)
+                                }
+                            };
+                            done.push((position, outcome));
+                        }
+                        done
+                    });
+                    let mut outcomes: Vec<Option<Result<FrameAlignment, AlgorithmError>>> =
+                        pending.iter().map(|_| None).collect();
+                    for (position, outcome) in claimed.into_iter().flatten() {
+                        outcomes[position] = outcome;
+                    }
 
                     // A device loss reaches concurrent workers in different
                     // shapes; any frame that saw it as one makes the whole
                     // batch rerunnable, whichever frame failed first.
-                    let mut outcomes = outcomes;
                     if let Some(lost) = outcomes.iter().position(|outcome| {
                         matches!(outcome, Some(Err(AlgorithmError::BackendLost { .. })))
                     }) && let Some(Err(err)) = outcomes.swap_remove(lost)
@@ -956,9 +1017,7 @@ fn align_stack_once(
         ReferencePolicy::Chain => {
             // Each hop builds its own neighbour reference, so one hop is charged the shared data
             // too, and the frame store holds the reference frame's build on top of the hops'.
-            let hop_bytes = bytes_per_chain_hop(stack, DEFAULT_TILE_SIZE)
-                + reader.read_scratch_bytes(stack.width, DEFAULT_TILE_SIZE);
-            let frame_bytes = bytes_per_frame_build(stack);
+            let (frame_bytes, hop_bytes) = worker_split(policy, stack, reader);
             if options.budget.refuses_below_one_tile() && budget_bytes < frame_bytes + hop_bytes {
                 return Err(AlgorithmError::HostMemoryTooSmall {
                     budget_bytes,
@@ -991,7 +1050,7 @@ fn align_stack_once(
                     cfg,
                     failure,
                     &mut frames,
-                    (reference + 1)..stack.frame_count,
+                    (0..reference).rev(),
                     reference,
                     prepared.as_deref(),
                     options,
@@ -1003,7 +1062,7 @@ fn align_stack_once(
                     cfg,
                     failure,
                     &mut frames,
-                    (0..reference).rev(),
+                    (reference + 1)..stack.frame_count,
                     reference,
                     prepared.as_deref(),
                     options,
@@ -1026,6 +1085,10 @@ fn align_stack_once(
             }
         }
     };
+
+    // A pause or cancel raised in the last registration is read here, on the
+    // calling thread, before the run returns.
+    wait_at_boundary(options)?;
 
     let frames = frames
         .into_iter()
@@ -1058,6 +1121,7 @@ mod tests {
 
     use super::*;
     use crate::algorithm::AlignOutcome;
+    use crate::align::TransformSlots;
     use crate::params::ParamDesc;
     use crate::tile::Rect;
 
@@ -1490,6 +1554,52 @@ mod tests {
                 algo.seen.lock().unwrap().is_empty(),
                 "{policy}: no registration ran"
             );
+        }
+    }
+
+    #[test]
+    fn align_overlap_bytes_is_the_one_worker_refusal_sum_and_none_for_chain_last() {
+        let stack = anchor_stack();
+        for (policy, frame) in [
+            ("anchor", "first"),
+            ("anchor", "middle"),
+            ("anchor", "last"),
+            ("chain", "first"),
+            ("chain", "middle"),
+            ("chain", "last"),
+        ] {
+            let cfg = cfg_with(policy, frame);
+            let overlap = align_overlap_bytes(&cfg, stack, &NullReader);
+            if (policy, frame) == ("chain", "last") {
+                assert_eq!(overlap, None, "frame 0 is composed last");
+                continue;
+            }
+            let facts = crate::host::HostFacts::new(
+                1 << 31,
+                crate::tile::HOST_FIXED_BYTES + 100,
+                None,
+                None,
+                4,
+            );
+            let refusal = align_stack_with(
+                &RecordingAlign {
+                    counter: Arc::new(AtomicUsize::new(0)),
+                    seen: Mutex::new(Vec::new()),
+                },
+                stack,
+                &NullReader,
+                &cfg,
+                FailurePolicy::Strict,
+                &AlignDriverOptions {
+                    budget: HostBudget::host_derived(&facts),
+                    ..Default::default()
+                },
+            )
+            .expect_err("a budget of 65 B cannot hold one registration");
+            let AlgorithmError::HostMemoryTooSmall { required_bytes, .. } = refusal else {
+                panic!("{policy}/{frame}: {refusal:?}");
+            };
+            assert_eq!(overlap, Some(required_bytes), "{policy}/{frame}");
         }
     }
 
@@ -1975,6 +2085,103 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_in_the_last_registration_is_held_before_the_driver_returns() {
+        let reader = NullReader;
+        let stack = StackContext::new(13, 8, 8, 1);
+        let last = stack.frame_count - 1;
+        let two_workers = bytes_shared_reference(stack) as usize
+            + 2 * bytes_per_registration(stack, DEFAULT_TILE_SIZE) as usize;
+        let arms = [
+            ("anchor", 1usize),
+            ("anchor", two_workers),
+            ("chain", 1usize),
+            ("chain", chain_budget(stack, 2)),
+        ];
+        for (policy, max_bytes_in_flight) in arms {
+            let budget = HostBudget::explicit(max_bytes_in_flight as u64);
+            let baseline = align_stack_with(
+                &PausingAlign::new(JobControl::new(), usize::MAX),
+                stack,
+                &reader,
+                &cfg_with(policy, "middle"),
+                FailurePolicy::Strict,
+                &AlignDriverOptions {
+                    budget,
+                    ..Default::default()
+                },
+            )
+            .expect("the unpaused run must not error")
+            .alignment;
+
+            let control = JobControl::new();
+            let algo = PausingAlign::new(Arc::clone(&control), last);
+            let hook_entries = AtomicUsize::new(0);
+            let on_pause = |control: &JobControl| {
+                hook_entries.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    algo.calls(),
+                    last,
+                    "{policy} at {max_bytes_in_flight} bytes: the hold must come after the last \
+                     registration"
+                );
+                control.clear();
+            };
+            let resumed = align_stack_with(
+                &algo,
+                stack,
+                &reader,
+                &cfg_with(policy, "middle"),
+                FailurePolicy::Strict,
+                &AlignDriverOptions {
+                    budget,
+                    control: Some(control),
+                    on_pause: Some(&on_pause),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|err| {
+                panic!("{policy} at {max_bytes_in_flight} bytes must not error: {err}")
+            })
+            .alignment;
+            assert_eq!(
+                hook_entries.load(Ordering::SeqCst),
+                1,
+                "{policy} at {max_bytes_in_flight} bytes: a pause raised in the last registration \
+                 must be held once before the driver returns"
+            );
+            assert_eq!(
+                resumed, baseline,
+                "{policy} at {max_bytes_in_flight} bytes: the resumed run must equal the unpaused one"
+            );
+
+            let control = JobControl::new();
+            let algo = CancellingAlign {
+                control: Arc::clone(&control),
+                cancel_on: last,
+                calls: AtomicUsize::new(0),
+            };
+            let result = align_stack_with(
+                &algo,
+                stack,
+                &reader,
+                &cfg_with(policy, "middle"),
+                FailurePolicy::Strict,
+                &AlignDriverOptions {
+                    budget,
+                    control: Some(control),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                matches!(result, Err(AlgorithmError::Cancelled)),
+                "{policy} at {max_bytes_in_flight} bytes: a cancel raised in the last registration \
+                 must end the run, got {:?}",
+                result.as_ref().err()
+            );
+        }
+    }
+
+    #[test]
     fn align_progress_is_visible_mid_stage() {
         // The serial arm (`max_bytes_in_flight: 1`) over a 6-frame stack
         // anchored on the middle frame (index 2): the reference is credited
@@ -2151,9 +2358,11 @@ mod tests {
     /// Translates each frame by its index after a per-frame delay, so a hop
     /// composed on the wrong predecessor changes the result and a slow hop
     /// lets later ones finish first. Fails the frames in `failing` (on a device
-    /// run only when `device_only`) and loses the device on `lost_on`.
+    /// run only when `device_only`) and loses the device on `lost_on`. Logs the
+    /// frames in the order their solves start.
     struct HopStub {
         delays_ms: HashMap<usize, u64>,
+        started: Mutex<Vec<usize>>,
         failing: Vec<usize>,
         device_only: bool,
         lost_on: Option<usize>,
@@ -2165,6 +2374,7 @@ mod tests {
         fn new(delays_ms: &[(usize, u64)], failing: &[usize]) -> Self {
             HopStub {
                 delays_ms: delays_ms.iter().copied().collect(),
+                started: Mutex::new(Vec::new()),
                 failing: failing.to_vec(),
                 device_only: false,
                 lost_on: None,
@@ -2175,6 +2385,10 @@ mod tests {
 
         fn peak(&self) -> usize {
             self.peak.load(Ordering::SeqCst)
+        }
+
+        fn started(&self) -> Vec<usize> {
+            self.started.lock().expect("no panic while logging").clone()
         }
     }
 
@@ -2194,6 +2408,10 @@ mod tests {
             frame: usize,
             _cfg: &ParamValues,
         ) -> Result<AlignOutcome, AlgorithmError> {
+            self.started
+                .lock()
+                .expect("no panic while logging")
+                .push(frame);
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(
@@ -2218,7 +2436,7 @@ mod tests {
 
     #[test]
     fn parallel_chain_reports_the_serial_first_error() {
-        // Reference 4: the upper leg visits 5..=8, then the lower leg 3..=0.
+        // Reference 4: the lower leg visits 3..=0, then the upper leg 5..=8.
         // The failing frames finish in the opposite order to the visit.
         let stack = StackContext::new(9, 8, 8, 1);
         let cfg = cfg_with("chain", "middle");
@@ -2238,7 +2456,7 @@ mod tests {
             )
             .expect_err("three hops fail");
             assert!(
-                matches!(&error, AlgorithmError::Failed { detail, .. } if detail == "frame 6"),
+                matches!(&error, AlgorithmError::Failed { detail, .. } if detail == "frame 1"),
                 "{hops} hops in flight: {error:?}"
             );
             assert_eq!(stub.peak() > 1, hops > 1, "{hops} hops in flight");
@@ -2296,7 +2514,101 @@ mod tests {
         assert_eq!(serial_peak, 1);
         assert!(parallel_peak > 1, "the hops must overlap");
         let order: Vec<usize> = serial.iter().map(|(frame, _)| *frame).collect();
-        assert_eq!(order, [5, 6, 7, 8, 3, 2, 1, 0]);
+        assert_eq!(order, [3, 2, 1, 0, 5, 6, 7, 8]);
         assert_eq!(parallel, serial);
+    }
+
+    /// An explicit budget that holds the shared reference and `workers` anchor registrations.
+    fn anchor_budget(stack: StackContext, workers: u64) -> usize {
+        let registration = bytes_per_registration(stack, DEFAULT_TILE_SIZE)
+            + NullReader.read_scratch_bytes(stack.width, DEFAULT_TILE_SIZE);
+        (bytes_shared_reference(stack) + workers * registration) as usize
+    }
+
+    #[test]
+    fn anchor_pool_starts_frames_in_ascending_order() {
+        let stack = StackContext::new(24, 8, 8, 1);
+        let delays: Vec<(usize, u64)> = (0..24).map(|frame| (frame, 10)).collect();
+        for workers in [1, 2, 8] {
+            let stub = HopStub::new(&delays, &[]);
+            let run = align_stack_with(
+                &stub,
+                stack,
+                &NullReader,
+                &cfg_with("anchor", "first"),
+                FailurePolicy::Strict,
+                &AlignDriverOptions {
+                    budget: HostBudget::explicit(anchor_budget(stack, workers) as u64),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let started = stub.started();
+            assert_eq!(started.len(), 23, "{workers} workers");
+            // Frame `f` is the `f - 1`th claim; the workers that claim together
+            // may log in either order, but none logs a frame a full round early.
+            for (position, &frame) in started.iter().enumerate() {
+                assert!(
+                    position.abs_diff(frame - 1) < run.worker_limit,
+                    "{workers} workers: frame {frame} started at position {position} in {started:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn published_transforms_are_the_alignments_for_every_policy_and_reference() {
+        let stack = StackContext::new(9, 8, 8, 1);
+        for policy in ["anchor", "chain"] {
+            for (name, reference) in [("first", 0usize), ("middle", 4), ("last", 8)] {
+                for workers in [1u64, 4] {
+                    let slots = TransformSlots::new(9);
+                    let budget = if policy == "chain" {
+                        chain_budget(stack, workers)
+                    } else {
+                        anchor_budget(stack, workers)
+                    };
+                    let run = align_stack_with(
+                        &HopStub::new(&[(1, 20), (7, 20)], &[]),
+                        stack,
+                        &NullReader,
+                        &cfg_with(policy, name),
+                        FailurePolicy::Strict,
+                        &AlignDriverOptions {
+                            budget: HostBudget::explicit(budget as u64),
+                            publish: Some(&slots),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert!(slots.all_published(), "{policy}/{name}/{workers}");
+                    for (i, frame) in run.alignment.frames.iter().enumerate() {
+                        // Each stub hop translates by its frame index; a chain
+                        // sums the hops between the frame and the reference.
+                        let expected = if i == reference {
+                            Transform::identity()
+                        } else if policy == "anchor" {
+                            Transform::translation(i as f64, 0.0)
+                        } else {
+                            let hops = if i > reference {
+                                reference + 1..=i
+                            } else {
+                                i..=reference - 1
+                            };
+                            Transform::translation(hops.map(|hop| hop as f64).sum(), 0.0)
+                        };
+                        assert_eq!(
+                            frame.transform, expected,
+                            "{policy}/{name}/{workers} frame {i}"
+                        );
+                        assert_eq!(
+                            slots.get(i),
+                            Some(expected),
+                            "{policy}/{name}/{workers} slot {i}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

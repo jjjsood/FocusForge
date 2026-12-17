@@ -174,6 +174,10 @@ pub struct ParamDesc {
     /// `advanced == false`.
     #[serde(default)]
     pub advanced: bool,
+    /// The id of a `Bool` entry of the same schema. A front end greys this
+    /// setting while that entry is off; the setting has no effect then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_by: Option<String>,
     /// Not data, so never serialized: dropped to `None` on deserialize.
     #[serde(skip)]
     pub auto: Option<AutoFn>,
@@ -233,6 +237,7 @@ impl ParamDesc {
             kind,
             default,
             advanced: false,
+            enabled_by: None,
             auto: None,
             host_default: None,
             stack_max: None,
@@ -263,6 +268,7 @@ impl fmt::Debug for ParamDesc {
             .field("kind", &self.kind)
             .field("default", &self.default)
             .field("advanced", &self.advanced)
+            .field("enabled_by", &self.enabled_by)
             .field("auto", &self.auto.as_ref().map(|_| "..."))
             .field("host_default", &self.host_default.as_ref().map(|_| "..."))
             .field("stack_max", &self.stack_max.as_ref().map(|_| "..."))
@@ -278,6 +284,7 @@ impl PartialEq for ParamDesc {
             && self.kind == other.kind
             && self.default == other.default
             && self.advanced == other.advanced
+            && self.enabled_by == other.enabled_by
     }
 }
 
@@ -543,6 +550,38 @@ pub fn validate(schema: &[ParamDesc], values: &ParamValues) -> Result<(), ParamE
     }
 }
 
+/// Parses and validates `key=value` `pairs` against `schema`, returning every
+/// setting or every violation (all pairs are visited, so several bad settings
+/// make one report). A repeated key is last-wins.
+/// [`ParamViolation::UnknownKey`] is built here; every other rejection is
+/// [`ParamValue::parse`]'s own.
+pub fn parse_settings(
+    schema: &[ParamDesc],
+    pairs: &[(String, String)],
+) -> Result<ParamValues, Vec<ParamViolation>> {
+    let mut values = ParamValues::new();
+    let mut violations = Vec::new();
+    for (key, text) in pairs {
+        match schema.iter().find(|d| &d.id == key) {
+            Some(desc) => match ParamValue::parse(desc, text) {
+                Ok(value) => {
+                    values.insert(key.clone(), value);
+                }
+                Err(err) => violations.extend(err.into_violations()),
+            },
+            None => violations.push(ParamViolation::UnknownKey {
+                key: key.clone(),
+                declared: schema.iter().map(|d| d.id.clone()).collect(),
+            }),
+        }
+    }
+    if violations.is_empty() {
+        Ok(values)
+    } else {
+        Err(violations)
+    }
+}
+
 /// Resolves a schema plus a partial set of explicit values plus a
 /// [`StackContext`] into a complete set in which every entry knows where it
 /// came from: an explicit value wins, `auto` wins over the plain default,
@@ -682,6 +721,7 @@ mod tests {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         }
     }
@@ -696,6 +736,7 @@ mod tests {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         }
     }
@@ -710,6 +751,7 @@ mod tests {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         }
     }
@@ -732,6 +774,7 @@ mod tests {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         }
     }
@@ -1069,6 +1112,7 @@ mod tests {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         }
     }

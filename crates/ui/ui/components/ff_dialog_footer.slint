@@ -8,13 +8,17 @@ import { Theme } from "../theme.slint";
 import { FFButton } from "ff_button.slint";
 
 export component FFDialogFooter inherits Rectangle {
-    in property <string> cancel-label: "Cancel";
+    in property <string> cancel-label: @tr("Dialog, button" => "Cancel");
+    in property <string> cancel-tooltip: @tr("Dialog, cancel tooltip" => "Leave this dialog and change nothing");
     in property <string> secondary-label: "";
+    in property <string> secondary-tooltip: "";
     // A second secondary button, drawn before the secondary one.
     in property <string> tertiary-label: "";
-    // The secondary button's width, for a label longer than the default holds.
+    in property <string> tertiary-tooltip: "";
+    // The secondary button's least width; a longer label widens it.
     in property <length> secondary-width: 160px;
-    in property <string> confirm-label: "Confirm";
+    in property <string> confirm-label: @tr("Dialog, button" => "Confirm");
+    in property <string> confirm-tooltip: @tr("Dialog, confirm tooltip" => "Carry out what this dialog asks");
     // "primary" | "danger" -- the confirm button's own tone.
     in property <string> confirm-kind: "primary";
     // Halves the footer's opacity without touching its buttons' own
@@ -27,17 +31,22 @@ export component FFDialogFooter inherits Rectangle {
     callback confirmed();
 
     height: 34px;
+    // The width that holds every button at its own size and a gap between
+    // the cancel button and the group at the right.
+    preferred-width: row.preferred-width;
 
     Rectangle {
         opacity: root.dimmed ? 0.5 : 1.0;
 
-        HorizontalLayout {
+        row := HorizontalLayout {
             alignment: space-between;
+            spacing: Theme.space-2;
 
             FFButton {
-                width: 70px;
+                width: max(70px, self.preferred-width);
                 kind: "quiet";
                 text: root.cancel-label;
+                tooltip: root.cancel-tooltip;
                 clicked => { root.cancelled(); }
             }
 
@@ -45,21 +54,24 @@ export component FFDialogFooter inherits Rectangle {
                 spacing: Theme.space-2;
 
                 if root.tertiary-label != "": FFButton {
-                    width: 160px;
+                    width: max(160px, self.preferred-width);
                     kind: "default";
                     text: root.tertiary-label;
+                    tooltip: root.tertiary-tooltip;
                     clicked => { root.tertiary-pressed(); }
                 }
                 if root.secondary-label != "": FFButton {
-                    width: root.secondary-width;
+                    width: max(root.secondary-width, self.preferred-width);
                     kind: "default";
                     text: root.secondary-label;
+                    tooltip: root.secondary-tooltip;
                     clicked => { root.secondary-pressed(); }
                 }
                 if root.confirm-label != "": FFButton {
-                    width: 160px;
+                    width: max(160px, self.preferred-width);
                     kind: root.confirm-kind;
                     text: root.confirm-label;
+                    tooltip: root.confirm-tooltip;
                     clicked => { root.confirmed(); }
                 }
             }

@@ -96,13 +96,20 @@
 //! GPU twin's compensated `f32` pair stays within 1 LSB at 16-bit. At 5 levels the residual is 1/32
 //! resolution, so uncorrected drift is a fraction of one residual pixel -- too small to ghost.
 //!
+//! With `featureless-smoothing = t > 0`, a level-0 pixel whose best score is at most
+//! `(1 + t)` times the eligible mean score takes the eligible frames' mean
+//! coefficients (`f64`, ascending frame order). Winners, the Z-Map and coarser
+//! levels stay the argmax: coarse gating moves thin lines. The GPU twin has no
+//! gate: a gated run fuses on the host.
+//!
 //! # Memory
 //!
 //! Streaming, never `frame_count` pyramids at once: frame 0's pyramid
 //! becomes the running best, and every later frame's pyramid is built,
 //! compared level by level, and dropped. Peak live is two pyramids plus one
 //! `f32` score plane and one `u16` winner plane per level -- independent of
-//! `frame_count`.
+//! `frame_count`. Featureless smoothing adds, for level 0, an `f64` sum per sample and
+//! an `f64` sum and `u32` count per pixel.
 //!
 //! # Tiling
 //!
@@ -126,6 +133,12 @@
 //! smaller margin is exact. [`score_radius`] keeps reading the pyramid-only
 //! [`crate::tile::plan::margin_for_levels`].
 //!
+//! With `range-projection` on, the composite also depends on the opening
+//! (`range-projection-radius` on each side of a pixel) and on the 3 x 3 vote
+//! after it, so the reach grows by `2r + 1` px: at the default `r = 4` (9 px)
+//! 41 at `N = 3` (margin 48), 77 at 4 (80), 149 at 5 (160); at the largest
+//! `r = 8` (17 px) 49 (56), 85 (96), 157 (160).
+//!
 //! | level `k` | cone at fixed radius 1, `62 + 2^k` | cone with `W = 6`, `62 + 2^k * r_k` |
 //! |---|---|---|
 //! | 0 | 63 | 68 |
@@ -138,9 +151,13 @@ use std::sync::{Arc, LazyLock};
 
 use crate::algorithm::{AlgorithmError, Sharpness, StackAlgorithm, TileCtx, TileOutput};
 use crate::fuse::error::{algorithm_error, missing_key};
-use crate::fuse::pyramid::build_reusing;
-use crate::fuse::sharpness::eligible;
+use crate::fuse::pyramid::{build_reusing, build_reusing_with};
+use crate::fuse::range_projection::{
+    self, LumaRange, RANGE_OPEN_RADIUS, RANGE_OPEN_RADIUS_BOUNDS, project,
+};
+use crate::fuse::sharpness::uncovered_distance;
 use crate::fuse::{Plane, Pyramid, max_levels};
+use crate::gpu::FuseMethod;
 use crate::params::{ParamDesc, ParamKind, ParamValue, ParamValues, StackContext};
 use crate::tile::plan::{
     DEFAULT_TILE_SIZE, MAX_LEVELS, TileSupport, margin_for_levels, max_levels_for_tile,
@@ -162,8 +179,89 @@ fn auto_levels(ctx: &StackContext) -> ParamValue {
     ParamValue::Int(by_resolution.min(by_tile_geometry).max(1) as i64)
 }
 
+/// The `featureless-smoothing` parameter `laplacian` and `depth-map` declare.
+pub(crate) fn featureless_smoothing_param() -> ParamDesc {
+    ParamDesc {
+        advanced: true,
+        ..ParamDesc::float(
+            "featureless-smoothing",
+            "Smooth featureless areas",
+            "Blends the frames where none is clearly sharper than the others, such as \
+             clear sky, out-of-focus background or smooth surfaces, instead of keeping \
+             the noisiest one; 0 turns it off (the default), 0.3 is a sensible value \
+             and higher values blend more areas but can soften real detail.",
+            (0.0, 1.0, 0.05),
+            false,
+            0.0,
+        )
+    }
+}
+
+/// The resolved `featureless-smoothing`; `0`, its default, is off.
+pub(crate) fn featureless_smoothing(cfg: &ParamValues) -> f64 {
+    cfg.get("featureless-smoothing")
+        .and_then(ParamValue::as_f64)
+        .unwrap_or(0.0)
+}
+
+/// The working bytes per pixel [`GateSums`] adds while the gate is on.
+pub(crate) fn featureless_smoothing_bytes(cfg: &ParamValues, samples_per_pixel: u32) -> u64 {
+    if featureless_smoothing(cfg) > 0.0 {
+        8 * u64::from(samples_per_pixel) + 12
+    } else {
+        0
+    }
+}
+
+/// What featureless smoothing needs from every eligible frame: per pixel the sum and
+/// count of the scores, per sample the sum of the values. Frames are added in
+/// ascending order, so the `f64` sums are independent of tiling and threads.
+pub(crate) struct GateSums {
+    score: Vec<f64>,
+    count: Vec<u32>,
+    values: Vec<f64>,
+}
+
+impl GateSums {
+    pub(crate) fn new(pixels: usize, samples_per_pixel: usize) -> Self {
+        GateSums {
+            score: vec![0.0; pixels],
+            count: vec![0; pixels],
+            values: vec![0.0; pixels * samples_per_pixel],
+        }
+    }
+
+    /// Adds one eligible frame's score and samples at pixel `p`.
+    pub(crate) fn add<S: Sample>(&mut self, p: usize, score: f32, samples: &[S]) {
+        self.score[p] += f64::from(score);
+        self.count[p] += 1;
+        for (sum, sample) in self.values[p * samples.len()..].iter_mut().zip(samples) {
+            *sum += f64::from(sample.widen());
+        }
+    }
+
+    /// The mean of the eligible frames' samples at pixel `p` when the gate
+    /// fires there: `best`, the greatest score, is at most `1 + t` times the
+    /// mean score. `None` keeps the winner.
+    pub(crate) fn smooth(
+        &self,
+        p: usize,
+        best: f32,
+        t: f64,
+    ) -> Option<impl Iterator<Item = f32> + '_> {
+        let count = f64::from(self.count[p]);
+        let gated = self.count[p] > 0 && f64::from(best) <= (1.0 + t) * self.score[p] / count;
+        let samples_per_pixel = self.values.len() / self.count.len();
+        gated.then(|| {
+            self.values[p * samples_per_pixel..(p + 1) * samples_per_pixel]
+                .iter()
+                .map(move |&sum| (sum / count) as f32)
+        })
+    }
+}
+
 static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
-    vec![ParamDesc {
+    let levels = ParamDesc {
         id: "levels".to_string(),
         label: "Detail levels".to_string(),
         help: "How many layers of detail are compared and blended; the automatic \
@@ -177,10 +275,51 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         advanced: true,
         auto: Some(Arc::new(auto_levels)),
         host_default: None,
+        enabled_by: None,
         stack_max: Some(Arc::new(|ctx: &StackContext| {
             i64::from(max_levels(ctx.width, ctx.height).max(1))
         })),
-    }]
+    };
+    let range_projection = ParamDesc {
+        id: "range-projection".to_string(),
+        label: "Range projection".to_string(),
+        help: "Pulls the result back into the brightness range of the source frames \
+               where it falls outside it over a wide area, such as the dark ring \
+               around a bright subject, at the cost of a slower fusion that uses \
+               more memory."
+            .to_string(),
+        kind: ParamKind::Bool,
+        default: ParamValue::Bool(false),
+        advanced: true,
+        auto: None,
+        host_default: None,
+        enabled_by: None,
+        stack_max: None,
+    };
+    let range_projection_radius = ParamDesc {
+        id: "range-projection-radius".to_string(),
+        label: "Range projection radius".to_string(),
+        help: "Radius in pixels of the smallest area outside the source brightness \
+               range that range projection corrects; smaller values also correct \
+               thinner rims but change more pixels in noisy images."
+            .to_string(),
+        kind: ParamKind::Int {
+            min: RANGE_OPEN_RADIUS_BOUNDS.0,
+            max: RANGE_OPEN_RADIUS_BOUNDS.1,
+        },
+        default: ParamValue::Int(i64::from(RANGE_OPEN_RADIUS)),
+        advanced: true,
+        auto: None,
+        host_default: None,
+        enabled_by: Some("range-projection".to_string()),
+        stack_max: None,
+    };
+    vec![
+        levels,
+        featureless_smoothing_param(),
+        range_projection,
+        range_projection_radius,
+    ]
 });
 
 /// Clamp-to-edge on one axis, the same rule
@@ -392,16 +531,15 @@ pub struct EligibleMasks {
 impl EligibleMasks {
     /// `covered` is the row-major `width * height` coverage of one frame.
     pub fn new(covered: &[bool], width: u32, height: u32, levels: u32) -> Self {
+        let distance = uncovered_distance(covered, width, height);
         let sampled = |reach: u32, k: u32| {
-            let eroded = eligible(covered, width, height, reach);
             let (level_width, level_height) = (width.div_ceil(1 << k), height.div_ceil(1 << k));
             let mut out = Vec::with_capacity(level_width as usize * level_height as usize);
             for y in 0..level_height {
                 let row = clamp_edge(i64::from(y) << k, height) as usize * width as usize;
-                out.extend(
-                    (0..level_width)
-                        .map(|x| eroded[row + clamp_edge(i64::from(x) << k, width) as usize]),
-                );
+                out.extend((0..level_width).map(|x| {
+                    distance[row + clamp_edge(i64::from(x) << k, width) as usize] > reach
+                }));
             }
             out
         };
@@ -422,6 +560,8 @@ struct Running {
     winner: Vec<Vec<u16>>,
     residual_sum: Vec<f64>,
     residual_count: Vec<u32>,
+    /// The level-0 sums while featureless smoothing is on.
+    gate: Option<GateSums>,
 }
 
 /// The Laplacian Pyramid fusion algorithm. See the module docs for the
@@ -467,29 +607,61 @@ impl StackAlgorithm for Laplacian {
     /// frame's, `4/3` for the levels), a half-plane scratch, the collapse's
     /// scratch or the `u16` output, and the residual's `f64` sum and `u32`
     /// count. Per pixel: the `i64` score rows, a best score and a winner per
-    /// level, and the current score. An `f32` output adds 2 B per sample.
+    /// level, and the current score. An `f32` output adds 2 B per sample. Featureless
+    /// smoothing adds an `f64` sum per sample and, per pixel, the score sum and
+    /// count (12 B).
+    /// Range projection adds two `f32` luma bounds and two `u16` frame
+    /// indices per pixel.
     fn working_bytes_per_pixel(
         &self,
-        _cfg: &ParamValues,
+        cfg: &ParamValues,
         samples_per_pixel: u32,
         format: SampleFormat,
     ) -> u64 {
         let per_sample = if format == SampleFormat::F32 { 17 } else { 15 };
-        per_sample * u64::from(samples_per_pixel) + 20
+        let range = if range_projection::requested(cfg) {
+            12
+        } else {
+            0
+        };
+        per_sample * u64::from(samples_per_pixel)
+            + 20
+            + featureless_smoothing_bytes(cfg, samples_per_pixel)
+            + range
+    }
+
+    fn host_only(&self, cfg: &ParamValues) -> Option<String> {
+        (featureless_smoothing(cfg) > 0.0).then(|| {
+            "featureless smoothing has no GPU kernel; continuing on the CPU path".to_string()
+        })
     }
 
     /// The composite's dependency cone (`composite_reach`) on the `levels`
-    /// decimation grid.
+    /// decimation grid, widened by the opening and the vote's neighbourhood
+    /// when range projection is on.
     fn tile_support(&self, cfg: &ParamValues) -> TileSupport {
         let levels = cfg
             .get("levels")
             .and_then(ParamValue::as_i64)
             .map(|levels| levels.max(0) as u32)
             .unwrap_or(0);
+        let projection = if range_projection::requested(cfg) {
+            2 * range_projection::opening_radius(cfg) + 1
+        } else {
+            0
+        };
         TileSupport {
-            reach_px: composite_reach(levels),
+            reach_px: composite_reach(levels) + projection,
             decimation_levels: levels,
         }
+    }
+
+    fn device_method(&self, cfg: &ParamValues) -> Option<FuseMethod> {
+        Some(FuseMethod::Laplacian {
+            levels: self.tile_support(cfg).decimation_levels,
+            range_projection: range_projection::requested(cfg)
+                .then(|| range_projection::opening_radius(cfg)),
+        })
     }
 
     /// A level-0 score sums `|L|` (at most 65535) over a `(2r + 1)`-square
@@ -518,6 +690,7 @@ impl Laplacian {
             .get("levels")
             .and_then(ParamValue::as_i64)
             .ok_or_else(|| missing_key("laplacian", "levels"))? as u32;
+        let gate_t = featureless_smoothing(cfg);
 
         let rect = ctx.rect();
         let width = rect.width;
@@ -536,6 +709,11 @@ impl Laplacian {
         let frame_count = ctx.frame_count();
         let spp = ctx.samples_per_pixel()?;
         let spp_usize = spp as usize;
+        let projecting = range_projection::requested(cfg);
+        if projecting {
+            range_projection::check_channels(spp)?;
+        }
+        let mut range = projecting.then(|| LumaRange::new(width as usize * height as usize));
 
         // Frame 0's pyramid seeds the running best -- streaming, never
         // `frame_count` pyramids at once.
@@ -547,15 +725,27 @@ impl Laplacian {
         let mut score_scratch = ScoreScratch::default();
         let mut current_score: Vec<f32> = Vec::new();
         ctx.for_each_frame_as::<S>(|f, samples, covered| {
-            let current = build_reusing(
-                samples,
-                width,
-                height,
-                spp,
-                levels,
-                spare.take(),
-                &mut scratch,
-            )
+            let current = match range.as_mut() {
+                Some(range) => build_reusing_with(
+                    samples.len(),
+                    width,
+                    height,
+                    spp,
+                    levels,
+                    spare.take(),
+                    &mut scratch,
+                    |data| range.fold_widening(f, samples, covered, data),
+                ),
+                None => build_reusing(
+                    samples,
+                    width,
+                    height,
+                    spp,
+                    levels,
+                    spare.take(),
+                    &mut scratch,
+                ),
+            }
             .map_err(algorithm_error("laplacian"))?;
             let masks = covered.map(|covered| EligibleMasks::new(covered, width, height, levels));
 
@@ -612,12 +802,23 @@ impl Laplacian {
                         }
                     }
                 }
+                let gate = (gate_t > 0.0).then(|| {
+                    let mut sums = GateSums::new(winner[0].len(), spp_usize);
+                    let plane = best.levels()[0].data();
+                    for (p, samples) in plane.chunks_exact(spp_usize).enumerate() {
+                        if winner[0][p] != NO_SOURCE {
+                            sums.add(p, best_scores[0][p], samples);
+                        }
+                    }
+                    sums
+                });
                 running = Some(Running {
                     best,
                     best_scores,
                     winner,
                     residual_sum,
                     residual_count,
+                    gate,
                 });
                 return Ok(());
             };
@@ -646,6 +847,12 @@ impl Laplacian {
                     if masks.as_ref().is_some_and(|m| !m.levels[k][p]) {
                         continue;
                     }
+                    if k == 0
+                        && let Some(sums) = run.gate.as_mut()
+                    {
+                        let samples = &current_level.data()[p * spp_usize..(p + 1) * spp_usize];
+                        sums.add(p, score, samples);
+                    }
                     // Strictly greater: frame 0 (or the lowest-indexed
                     // frame reaching this score first) wins an exact tie.
                     if score > run.best_scores[k][p] {
@@ -667,7 +874,7 @@ impl Laplacian {
             winner,
             residual_sum,
             residual_count,
-            ..
+            gate,
         } = running.expect("samples_per_pixel succeeded, so frame 0 seeded the running best");
 
         for (out, (sum, &count)) in best
@@ -683,8 +890,26 @@ impl Laplacian {
             };
         }
 
+        // Gated pixels take the mean; winners and scores stay the argmax.
+        if let Some(sums) = &gate {
+            let finest = best.level_mut(0).data_mut();
+            for (p, out) in finest.chunks_exact_mut(spp_usize).enumerate() {
+                if let Some(mean) = sums.smooth(p, best_scores[0][p], gate_t) {
+                    out.iter_mut().zip(mean).for_each(|(o, v)| *o = v);
+                }
+            }
+        }
+
         let collapsed = best.into_collapsed();
-        let samples: Vec<O> = collapsed.data().iter().map(|&v| O::narrow(v)).collect();
+        let mut samples: Vec<O> = collapsed.data().iter().map(|&v| O::narrow(v)).collect();
+        if let Some(range) = &range {
+            project::<S, O>(
+                ctx,
+                &mut samples,
+                range,
+                range_projection::opening_radius(cfg),
+            )?;
+        }
 
         // Level-0 winner is the Z-Map; `levels >= 1` is enforced by the
         // schema, so `winner` always has at least one entry.
@@ -713,7 +938,9 @@ impl Laplacian {
 mod tests {
     use super::*;
     use crate::fuse::build;
+    use crate::fuse::sharpness::eligible;
     use crate::fuse::test_support::{checkerboard, tile_of};
+    use crate::test_algorithms::MemStack;
     use crate::tile::Rect;
     use crate::tile::plan::TilePlan;
 
@@ -1204,6 +1431,56 @@ mod tests {
     }
 
     #[test]
+    fn eligible_masks_from_one_distance_match_per_level_erosion() {
+        let mut state = 0x2545_f491u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for (w, h) in [(37u32, 21u32), (64, 64)] {
+            let len = (w * h) as usize;
+            let mut holes: Vec<bool> = (0..len).map(|_| next() % 100 >= 2).collect();
+            // Every fifth row of the right column and one pixel of the left column are uncovered.
+            for y in 0..h {
+                holes[(y * w + w - 1) as usize] = y % 5 != 0;
+            }
+            holes[(h / 2 * w) as usize] = false;
+            for covered in [vec![true; len], vec![false; len], holes] {
+                for levels in 1..=max_levels(w, h).min(MAX_LEVELS) {
+                    let masks = EligibleMasks::new(&covered, w, h, levels);
+                    let per_level = |reach: u32, k: u32| {
+                        let eroded = eligible(&covered, w, h, reach);
+                        let (lw, lh) = (w.div_ceil(1 << k), h.div_ceil(1 << k));
+                        let mut out = Vec::new();
+                        for y in 0..lh {
+                            for x in 0..lw {
+                                let (sx, sy) = (
+                                    clamp_edge(i64::from(x) << k, w),
+                                    clamp_edge(i64::from(y) << k, h),
+                                );
+                                out.push(eroded[(sy * w + sx) as usize]);
+                            }
+                        }
+                        out
+                    };
+                    for k in 0..levels {
+                        assert!(
+                            masks.levels[k as usize] == per_level(level_reach(levels, k), k),
+                            "{w}x{h} levels {levels} level {k}"
+                        );
+                    }
+                    assert!(
+                        masks.residual == per_level(residual_reach(levels), levels),
+                        "{w}x{h} levels {levels} residual"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn score_radius_halves_with_level() {
         // levels = 5: headroom = 96 - 62 = 34, so W = min(6, 34) = 6
         // (unclamped), and r_k = max(1, W >> k) halves each level.
@@ -1549,5 +1826,466 @@ mod tests {
             "second frame"
         );
         assert_ne!(score_bits(&out), score_bits(&score_plane(&first, radius)));
+    }
+
+    fn cfg_projecting(levels: i64, on: bool) -> ParamValues {
+        let mut cfg = cfg_with_levels(levels);
+        cfg.insert("range-projection".to_string(), ParamValue::Bool(on));
+        cfg
+    }
+
+    fn param(id: &str) -> &'static ParamDesc {
+        Laplacian
+            .params()
+            .iter()
+            .find(|d| d.id == id)
+            .unwrap_or_else(|| panic!("no laplacian parameter {id}"))
+    }
+
+    #[test]
+    fn range_projection_is_a_declared_bool_off_by_default() {
+        let desc = param("range-projection");
+        assert!(matches!(desc.kind, ParamKind::Bool));
+        assert_eq!(desc.default, ParamValue::Bool(false));
+        assert!(desc.advanced);
+        assert_eq!(Laplacian.params()[0].id, "levels");
+
+        for (text, expected) in [("true", true), ("false", false), ("TRUE", true)] {
+            assert_eq!(
+                ParamValue::parse(desc, text).unwrap(),
+                ParamValue::Bool(expected),
+                "{text}"
+            );
+        }
+        let violations = ParamValue::parse(desc, "maybe")
+            .unwrap_err()
+            .into_violations();
+        assert!(
+            matches!(
+                violations.as_slice(),
+                [crate::params::ParamViolation::Unparsable { id, kind: "bool", .. }]
+                    if id == "range-projection"
+            ),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn range_projection_radius_is_an_advanced_int_entry() {
+        let desc = param("range-projection-radius");
+        assert!(matches!(desc.kind, ParamKind::Int { min: 2, max: 8 }));
+        assert_eq!(desc.default, ParamValue::Int(4));
+        assert!(desc.advanced);
+        assert!(desc.auto.is_none() && desc.stack_max.is_none());
+        assert_eq!(desc.enabled_by.as_deref(), Some("range-projection"));
+        assert!(param("range-projection").enabled_by.is_none());
+
+        for radius in 2..=8i64 {
+            assert_eq!(
+                ParamValue::parse(desc, &radius.to_string()).unwrap(),
+                ParamValue::Int(radius)
+            );
+        }
+        for (text, value) in [("1", 1.0), ("9", 9.0)] {
+            let violations = ParamValue::parse(desc, text).unwrap_err().into_violations();
+            assert!(
+                matches!(
+                    violations.as_slice(),
+                    [crate::params::ParamViolation::OutOfRange { id, value: v, min, max }]
+                        if id == "range-projection-radius"
+                            && (*v, *min, *max) == (value, 2.0, 8.0)
+                ),
+                "{text}: {violations:?}"
+            );
+        }
+        let violations = ParamValue::parse(desc, "4.5")
+            .unwrap_err()
+            .into_violations();
+        assert!(
+            matches!(
+                violations.as_slice(),
+                [crate::params::ParamViolation::Unparsable { id, kind: "int", .. }]
+                    if id == "range-projection-radius"
+            ),
+            "{violations:?}"
+        );
+    }
+
+    fn cfg_projecting_at(levels: i64, on: bool, radius: i64) -> ParamValues {
+        let mut cfg = cfg_projecting(levels, on);
+        cfg.insert(
+            "range-projection-radius".to_string(),
+            ParamValue::Int(radius),
+        );
+        cfg
+    }
+
+    #[test]
+    fn range_projection_widens_the_tile_reach() {
+        for (levels, reach, margin) in [(3i64, 41, 48), (4, 77, 80), (5, 149, 160)] {
+            let on = Laplacian.tile_support(&cfg_projecting(levels, true));
+            assert_eq!((on.reach_px, on.margin()), (reach, margin), "on, {levels}");
+            assert_eq!(on.decimation_levels, levels as u32);
+        }
+        // Reach is the cone plus 2r + 1; the margin is that rounded up to the
+        // 2^levels grid, and at 5 levels stays at 160 px for every radius.
+        for (levels, cone) in [(3i64, 32u32), (4, 68), (5, 140)] {
+            for radius in 2..=8i64 {
+                let reach = cone + 2 * radius as u32 + 1;
+                let on = Laplacian.tile_support(&cfg_projecting_at(levels, true, radius));
+                assert_eq!(
+                    (on.reach_px, on.margin()),
+                    (reach, reach.next_multiple_of(1 << levels)),
+                    "on, {levels} levels, radius {radius}"
+                );
+                assert_eq!(on.decimation_levels, levels as u32);
+            }
+        }
+        for (levels, radius, reach, margin) in [
+            (3i64, 2, 37, 40),
+            (4, 2, 73, 80),
+            (5, 2, 145, 160),
+            (3, 8, 49, 56),
+            (4, 8, 85, 96),
+            (5, 8, 157, 160),
+        ] {
+            let on = Laplacian.tile_support(&cfg_projecting_at(levels, true, radius));
+            assert_eq!(
+                (on.reach_px, on.margin()),
+                (reach, margin),
+                "{levels} levels, radius {radius}"
+            );
+        }
+        for (levels, reach, margin) in [(3i64, 32, 32), (4, 68, 80), (5, 140, 160)] {
+            for cfg in [
+                cfg_with_levels(levels),
+                cfg_projecting(levels, false),
+                cfg_projecting_at(levels, false, 2),
+                cfg_projecting_at(levels, false, 8),
+            ] {
+                let off = Laplacian.tile_support(&cfg);
+                assert_eq!(
+                    (off.reach_px, off.margin()),
+                    (reach, margin),
+                    "off, {levels}"
+                );
+            }
+        }
+    }
+
+    fn both_outputs(ctx: &TileCtx<'_>, cfg: &ParamValues) -> (TileOutput, TileOutput<f32>) {
+        (
+            Laplacian.fuse(ctx, cfg).unwrap(),
+            Laplacian.fuse_f32(ctx, cfg).unwrap(),
+        )
+    }
+
+    #[test]
+    fn range_projection_off_matches_an_absent_param_on_every_layout() {
+        let (w, h) = (64u32, 64u32);
+        for spp in [1u32, 2, 3, 4] {
+            let frames: Vec<Vec<u16>> = (1..=3).map(|seed| textured(w, h, spp, seed)).collect();
+            let wide: Vec<Vec<f32>> = frames
+                .iter()
+                .map(|f| f.iter().map(|&v| f32::from(v)).collect())
+                .collect();
+            let narrow = MemStack::new(w, h, spp, frames.clone());
+            let widened = MemStack::new(w, h, spp, wide);
+            let tiles: Vec<Tile> = frames
+                .iter()
+                .map(|f| tile_of(w, h, spp, f.clone()))
+                .collect();
+            let masks = [None, columns_uncovered_below(w, h, 9), None];
+            let rect = Rect::new(0, 0, w, h);
+            let readers: [(&str, TileCtx<'_>); 4] = [
+                ("u16", TileCtx::on_demand(rect, 3, spp, &narrow)),
+                ("f32", TileCtx::on_demand(rect, 3, spp, &widened)),
+                ("resident", TileCtx::new(rect, &tiles)),
+                ("masked", TileCtx::new(rect, &tiles).with_coverage(&masks)),
+            ];
+            for (input, ctx) in &readers {
+                let absent = both_outputs(ctx, &cfg_with_levels(3));
+                let off = both_outputs(ctx, &cfg_projecting(3, false));
+                assert!(absent.0 == off.0, "{input} {spp} channels: u16 output");
+                assert!(absent.1 == off.1, "{input} {spp} channels: f32 output");
+            }
+        }
+    }
+
+    /// A bright disc of radius 10 at (`cx`, `cy`) on dark ground, in three
+    /// gray frames of `spp` equal samples per pixel: sharp in frame 0,
+    /// box-blurred by 6 and 14 px in the others.
+    fn ring_stack(size: u32, cx: u32, cy: u32, spp: usize) -> MemStack<u16> {
+        let side = size as i64;
+        let sharp: Vec<f32> = (0..side * side)
+            .map(|p| {
+                let (dx, dy) = (p % side - i64::from(cx), p / side - i64::from(cy));
+                if dx * dx + dy * dy <= 100 {
+                    60000.0
+                } else {
+                    20000.0
+                }
+            })
+            .collect();
+        let blur = |plane: &[f32], radius: i64, horizontal: bool| -> Vec<f32> {
+            (0..side * side)
+                .map(|p| {
+                    let (x, y) = (p % side, p / side);
+                    let sum: f32 = (-radius..=radius)
+                        .map(|d| {
+                            let (sx, sy) = if horizontal { (x + d, y) } else { (x, y + d) };
+                            plane[(sy.clamp(0, side - 1) * side + sx.clamp(0, side - 1)) as usize]
+                        })
+                        .sum();
+                    sum / (2 * radius + 1) as f32
+                })
+                .collect()
+        };
+        let frames = [
+            sharp.clone(),
+            blur(&blur(&sharp, 6, true), 6, false),
+            blur(&blur(&sharp, 14, true), 14, false),
+        ]
+        .iter()
+        .map(|plane| {
+            plane
+                .iter()
+                .flat_map(|&v| vec![v.round() as u16; spp])
+                .collect()
+        })
+        .collect();
+        MemStack::new(size, size, spp as u32, frames)
+    }
+
+    #[test]
+    fn range_projection_off_reads_each_frame_once() {
+        let (size, rect) = (96u32, Rect::new(0, 0, 96, 96));
+        let stack = ring_stack(size, 48, 48, 3);
+        let off = cfg_projecting(3, false);
+        let on = cfg_projecting(3, true);
+
+        for cfg in [cfg_with_levels(3), off.clone()] {
+            let ctx = TileCtx::on_demand(rect, 3, 3, &stack);
+            Laplacian.fuse(&ctx, &cfg).unwrap();
+            assert_eq!(ctx.frames_read(), 3, "u16 output");
+            let ctx = TileCtx::on_demand(rect, 3, 3, &stack);
+            Laplacian.fuse_f32(&ctx, &cfg).unwrap();
+            assert_eq!(ctx.frames_read(), 3, "f32 output");
+        }
+        for (spp, bytes) in [(1, 35), (2, 50), (3, 65), (4, 80)] {
+            assert_eq!(
+                Laplacian.working_bytes_per_pixel(&off, spp, SampleFormat::U16),
+                bytes
+            );
+            assert_eq!(
+                Laplacian.working_bytes_per_pixel(&on, spp, SampleFormat::U16),
+                bytes + 12
+            );
+        }
+
+        // Nothing opened: one pass. Something opened: only the frames the opened pixels name are read again.
+        let flat = MemStack::new(
+            size,
+            size,
+            3,
+            vec![vec![30000u16; 96 * 96 * 3], vec![30000u16; 96 * 96 * 3]],
+        );
+        let ctx = TileCtx::on_demand(rect, 2, 3, &flat);
+        Laplacian.fuse(&ctx, &on).unwrap();
+        assert_eq!(ctx.frames_read(), 2, "nothing opened");
+
+        let ctx = TileCtx::on_demand(rect, 3, 3, &stack);
+        let projected = Laplacian.fuse(&ctx, &on).unwrap();
+        assert_eq!(ctx.frames_read(), 4, "something opened: one frame again");
+        let ctx = TileCtx::on_demand(rect, 3, 3, &stack);
+        assert!(
+            projected.tile.samples != Laplacian.fuse(&ctx, &off).unwrap().tile.samples,
+            "the stack opens something"
+        );
+    }
+
+    #[test]
+    fn range_projection_rejects_other_channel_counts() {
+        for spp in [0u32, 5, 6] {
+            let tiles = [
+                tile_of(32, 32, spp, flat(32, 32, spp, 100)),
+                tile_of(32, 32, spp, flat(32, 32, spp, 200)),
+            ];
+            let cfg = cfg_projecting(2, true);
+            for f32_output in [false, true] {
+                let ctx = TileCtx::new(Rect::new(0, 0, 32, 32), &tiles);
+                let err = if f32_output {
+                    Laplacian.fuse_f32(&ctx, &cfg).unwrap_err()
+                } else {
+                    Laplacian.fuse(&ctx, &cfg).unwrap_err()
+                };
+                match err {
+                    AlgorithmError::Failed { algorithm, detail } => {
+                        assert_eq!(algorithm, "laplacian");
+                        assert!(
+                            detail.contains(
+                                "range projection supports stacks with 1, 2, 3 or 4 samples"
+                            ),
+                            "{spp} channels: {detail}"
+                        );
+                    }
+                    other => panic!("{spp} channels: expected a named failure, got {other:?}"),
+                }
+                assert_eq!(ctx.frames_read(), 0, "{spp} channels: no frame is read");
+            }
+        }
+    }
+
+    /// Frame 0 is a 30000 field with a full-height stripe of `(x, width,
+    /// amplitude)` added per entry; frames 1 and 2 are the bare field.
+    fn stripe_stack(width: u32, height: u32, stripes: &[(u32, u32, u32)]) -> MemStack<u16> {
+        let plane = |column: &dyn Fn(u32) -> u16| -> Vec<u16> {
+            (0..height)
+                .flat_map(|_| (0..width).flat_map(|x| [column(x); 3]))
+                .collect()
+        };
+        let striped = plane(&|x| {
+            let added: u32 = stripes
+                .iter()
+                .filter(|&&(at, wide, _)| (at..at + wide).contains(&x))
+                .map(|&(_, _, amplitude)| amplitude)
+                .sum();
+            (30000 + added) as u16
+        });
+        MemStack::new(
+            width,
+            height,
+            3,
+            vec![striped, plane(&|_| 30000), plane(&|_| 30000)],
+        )
+    }
+
+    /// Whether the u16 composite, the f32 composite and the Z-Map stitched
+    /// from `plan`'s tiles each equal the untiled run's.
+    fn tiled_equals_untiled(
+        stack: &MemStack<u16>,
+        plan: &TilePlan,
+        cfg: &ParamValues,
+    ) -> [bool; 3] {
+        let (width, height, spp) = (stack.width, stack.height, stack.spp as usize);
+        let run = |rect: Rect| both_outputs(&TileCtx::on_demand(rect, 3, stack.spp, stack), cfg);
+        let (untiled, untiled_f32) = run(Rect::new(0, 0, width, height));
+        let mut stitched = vec![0u16; untiled.tile.samples.len()];
+        let mut stitched_f32 = vec![0f32; stitched.len()];
+        let mut zmap = vec![0u16; (width * height) as usize];
+        for tile in plan.tiles() {
+            let (read, interior) = (tile.read(), tile.interior());
+            let (out, out_f32) = run(read);
+            for y in interior.y..interior.y + interior.height {
+                let src = ((y - read.y) * read.width + (interior.x - read.x)) as usize;
+                let dst = (y * width + interior.x) as usize;
+                let n = interior.width as usize;
+                stitched[dst * spp..(dst + n) * spp]
+                    .copy_from_slice(&out.tile.samples[src * spp..(src + n) * spp]);
+                stitched_f32[dst * spp..(dst + n) * spp]
+                    .copy_from_slice(&out_f32.tile.samples[src * spp..(src + n) * spp]);
+                zmap[dst..dst + n].copy_from_slice(&out.zmap[src..src + n]);
+            }
+        }
+        [
+            stitched == untiled.tile.samples,
+            stitched_f32 == untiled_f32.tile.samples,
+            zmap == untiled.zmap,
+        ]
+    }
+
+    /// With the ring on the first interior edge of a tiled plan, range
+    /// projection changes pixels on both sides of it and the tiled run equals
+    /// the untiled one: u16 composite, f32 composite, Z-Map.
+    fn assert_tiled_across_the_interior_edge(spp: usize, radius: i64) {
+        let (size, levels) = (200u32, 3i64);
+        let off = cfg_projecting(levels, false);
+        let on = cfg_projecting_at(levels, true, radius);
+        let support = Laplacian.tile_support(&on);
+        let plan = TilePlan::new(size, size, support.min_tile_size() + 24, support).unwrap();
+        assert!(
+            plan.tiles().len() > 1,
+            "{spp} samples, radius {radius}: the frame is tiled"
+        );
+        let first = plan.tiles()[0].interior();
+        let edge = first.x + first.width;
+        let stack = ring_stack(size, edge, edge, spp);
+
+        let run = |cfg: &ParamValues| {
+            both_outputs(
+                &TileCtx::on_demand(Rect::new(0, 0, size, size), 3, stack.spp, &stack),
+                cfg,
+            )
+            .0
+        };
+        let (untiled, plain) = (run(&on), run(&off));
+        let column_differs = |x: u32| {
+            (0..size).any(|y| {
+                let p = (y * size) as usize * spp + x as usize * spp;
+                untiled.tile.samples[p..p + spp] != plain.tile.samples[p..p + spp]
+            })
+        };
+        assert!(
+            column_differs(edge - 1) && column_differs(edge),
+            "{spp} samples, radius {radius}: range projection changes pixels on both sides of the interior edge at x = {edge}"
+        );
+        assert_eq!(
+            tiled_equals_untiled(&stack, &plan, &on),
+            [true; 3],
+            "{spp} samples, radius {radius}: u16 composite, f32 composite, Z-Map"
+        );
+    }
+
+    #[test]
+    fn range_projection_channel_layouts_tiled_equals_untiled() {
+        for spp in [1, 2, 4] {
+            for radius in [2, 4, 8] {
+                assert_tiled_across_the_interior_edge(spp, radius);
+            }
+        }
+    }
+
+    #[test]
+    fn range_projection_tiled_equals_untiled() {
+        let levels = 3i64;
+        for radius in 2..=8i64 {
+            assert_tiled_across_the_interior_edge(3, radius);
+        }
+
+        // The opening and the vote reach 2r + 1 px past the composite's cone.
+        // A faint stripe just inside the interior edge violates a band
+        // narrower than the opening disc; a bright stripe in the first column
+        // the cone alone does not read widens that band to the disc's width,
+        // so the interior pixels beside the faint stripe are opened only by a
+        // tile that reads it.
+        let (width, height, interior) = (288u32, 48u32, 96u32);
+        let on = cfg_projecting_at(levels, true, 8);
+        let cone_only = TileSupport {
+            reach_px: composite_reach(levels as u32),
+            decimation_levels: levels as u32,
+        };
+        let stack = stripe_stack(
+            width,
+            height,
+            &[
+                (interior - 6, 2, 300),
+                (interior + cone_only.margin(), 1, 25000),
+            ],
+        );
+        let tiled = |support: TileSupport| {
+            let plan =
+                TilePlan::new(width, height, interior + 2 * support.margin(), support).unwrap();
+            assert_eq!(plan.tiles()[0].interior().width, interior);
+            tiled_equals_untiled(&stack, &plan, &on)
+        };
+        assert_eq!(
+            tiled(Laplacian.tile_support(&on)),
+            [true; 3],
+            "radius 8: u16 composite, f32 composite, Z-Map"
+        );
+        assert!(
+            !tiled(cone_only)[0],
+            "radius 8: the cone's margin alone opens different pixels"
+        );
     }
 }

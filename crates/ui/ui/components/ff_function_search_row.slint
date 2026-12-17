@@ -2,7 +2,6 @@
 //
 // One editor function in the search palette: glyph or size dot, label, and at
 // the right its reason when muted, its key caps and optionally a pin button.
-// The keyboard-selected row is outlined.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
@@ -33,17 +32,17 @@ export component FFFunctionSearchRow inherits Rectangle {
         ? root.width - ShellGeometry.search-palette-inset - ShellGeometry.search-pin-button - ShellGeometry.search-pin-gap
         : root.width - ShellGeometry.search-palette-inset;
 
-    property <color> glyph-ink: root.muted ? Theme.text-disabled
+    property <color> muted-ink: root.selected ? Theme.text-secondary : Theme.text-disabled;
+    property <color> glyph-ink: root.muted ? root.muted-ink
         : root.show-dot ? Theme.text-primary : Theme.text-secondary;
 
     height: ShellGeometry.search-row;
 
-    if root.selected: selected-edge := Rectangle {
+    if root.selected: tint := Rectangle {
         x: ShellGeometry.search-selected-inset;
         width: parent.width - 2 * ShellGeometry.search-selected-inset;
         height: parent.height;
-        border-width: 1px;
-        border-color: Theme.accent-default;
+        background: Theme.row-tint-neutral;
     }
     Rectangle {
         x: ShellGeometry.search-palette-inset;
@@ -70,9 +69,9 @@ export component FFFunctionSearchRow inherits Rectangle {
         x: ShellGeometry.search-palette-label-x;
         height: parent.height;
         text: root.label;
-        color: root.muted ? Theme.text-disabled : Theme.text-primary;
-        font-size: Theme.text-value-strong.size;
-        font-weight: Theme.text-value-strong.weight;
+        color: root.muted ? root.muted-ink : Theme.text-primary;
+        font-size: Theme.text-section-title.size;
+        font-weight: Theme.text-section-title.weight;
         vertical-alignment: center;
     }
     caps := HorizontalLayout {
@@ -85,7 +84,7 @@ export component FFFunctionSearchRow inherits Rectangle {
         x: caps.x - (root.key-caps.length > 0 ? ShellGeometry.search-row-reason-gap : 0px) - self.width;
         height: parent.height;
         text: root.reason;
-        color: Theme.text-muted;
+        color: root.selected ? Theme.text-secondary : Theme.text-muted;
         font-size: Theme.text-body.size;
         font-weight: Theme.text-body.weight;
         vertical-alignment: center;

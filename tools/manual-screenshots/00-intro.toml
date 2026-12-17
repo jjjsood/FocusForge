@@ -18,5 +18,5 @@ out   = "assets/manual/intro/landing.png"
 [[shot]]
 name  = "main-window"
 args  = ["--open", "fixtures/mantis-512/frames"]
-steps = [["wait-id", "FFToolbar::fuse-button"], ["wait-text", "8 frames"], ["pause", "1500"]]
+steps = [["wait-id", "FFToolbar::fuse-button"], ["wait-text", "0 excluded"], ["pause", "1500"]]
 out   = "assets/manual/first-stack/main-window.png"

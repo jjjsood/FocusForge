@@ -43,17 +43,9 @@ impl ExportFormat {
     /// The format `path`'s extension names, or `None` for an unrecognised
     /// or absent extension.
     pub fn from_extension(path: &Path) -> Option<ExportFormat> {
-        if io::has_extension(path, io::TIFF_EXTENSIONS) {
-            Some(ExportFormat::Tiff)
-        } else if io::has_extension(path, io::PNG_EXTENSIONS) {
-            Some(ExportFormat::Png)
-        } else if io::has_extension(path, io::JPEG_EXTENSIONS) {
-            Some(ExportFormat::Jpeg)
-        } else if io::has_extension(path, io::DNG_EXTENSIONS) {
-            Some(ExportFormat::Dng)
-        } else {
-            None
-        }
+        [Self::Tiff, Self::Png, Self::Jpeg, Self::Dng]
+            .into_iter()
+            .find(|format| io::has_extension(path, format.extensions()))
     }
 
     pub fn id(&self) -> &'static str {
@@ -63,6 +55,41 @@ impl ExportFormat {
             ExportFormat::Jpeg => "jpeg",
             ExportFormat::Dng => "dng",
         }
+    }
+
+    /// The extensions this format's files carry, the preferred one first.
+    pub fn extensions(&self) -> &'static [&'static str] {
+        match self {
+            ExportFormat::Tiff => io::TIFF_EXTENSIONS,
+            ExportFormat::Png => io::PNG_EXTENSIONS,
+            ExportFormat::Jpeg => io::JPEG_EXTENSIONS,
+            ExportFormat::Dng => io::DNG_EXTENSIONS,
+        }
+    }
+
+    /// The extension a proposed file name carries.
+    pub fn extension(&self) -> &'static str {
+        self.extensions()[0]
+    }
+}
+
+/// The file name an export of `title`, stacked by `algorithm`, is proposed
+/// under: `<title>-<algorithm>.<ext>`. The id is left out when `title`
+/// already ends in it, or when it is not made of `a-z`, `0-9` and `-` alone:
+/// it can come from a project file and must not shape a path.
+pub fn proposed_export_name(title: &str, algorithm: &str, format: ExportFormat) -> String {
+    let plain = !algorithm.is_empty()
+        && algorithm
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'));
+    let named = title
+        .strip_suffix(algorithm)
+        .is_some_and(|rest| rest.ends_with('-'));
+    let extension = format.extension();
+    if plain && !named {
+        format!("{title}-{algorithm}.{extension}")
+    } else {
+        format!("{title}.{extension}")
     }
 }
 
@@ -159,12 +186,13 @@ pub static TIFF_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
             id: "tiff-compression".to_string(),
             label: "Compression".to_string(),
-            help: "None keeps every strip uncompressed; LZW and Deflate are both \
+            help: "None keeps every strip uncompressed; LZW and ZIP are both \
                    lossless."
                 .to_string(),
             kind: ParamKind::Enum {
@@ -187,6 +215,7 @@ pub static TIFF_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
     ]
@@ -216,6 +245,7 @@ pub static PNG_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -242,6 +272,7 @@ pub static PNG_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
     ]
@@ -252,12 +283,13 @@ pub static JPEG_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         ParamDesc {
             id: "jpeg-quality".to_string(),
             label: "Quality".to_string(),
-            help: "1 is smallest and worst; 100 is largest and best. Always 8-bit.".to_string(),
+            help: "1 gives the smallest file at the lowest quality and 100 the largest at the best, always in 8-bit.".to_string(),
             kind: ParamKind::Int { min: 1, max: 100 },
             default: ParamValue::Int(95),
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -282,6 +314,7 @@ pub static JPEG_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
     ]
@@ -312,6 +345,7 @@ pub static METADATA_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -326,6 +360,7 @@ pub static METADATA_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -341,6 +376,7 @@ pub static METADATA_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -354,6 +390,7 @@ pub static METADATA_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
     ]
@@ -1647,6 +1684,39 @@ mod tests {
                 ExportFormat::from_extension(Path::new(name)),
                 expected,
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn proposed_export_name_appends_the_algorithm_and_the_preferred_extension() {
+        for (format, extension) in [
+            (ExportFormat::Tiff, "tif"),
+            (ExportFormat::Png, "png"),
+            (ExportFormat::Jpeg, "jpg"),
+            (ExportFormat::Dng, "dng"),
+        ] {
+            assert_eq!(format.extension(), extension);
+            assert_eq!(
+                proposed_export_name("mantis 512-fused", "depth-map", format),
+                format!("mantis 512-fused-depth-map.{extension}")
+            );
+        }
+    }
+
+    #[test]
+    fn proposed_export_name_leaves_the_title_alone_when_the_id_adds_nothing_safe() {
+        for (title, algorithm) in [
+            ("stack-depth-map", "depth-map"),
+            ("stack", ""),
+            ("stack", "../x"),
+            ("stack", "a b"),
+            ("stack", "Laplacian"),
+        ] {
+            assert_eq!(
+                proposed_export_name(title, algorithm, ExportFormat::Png),
+                format!("{title}.png"),
+                "{title:?} with {algorithm:?}"
             );
         }
     }

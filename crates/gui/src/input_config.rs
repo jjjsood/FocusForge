@@ -14,6 +14,7 @@ use toml::Spanned;
 
 use crate::input_map::{Action, Binding, DEFAULT_BINDINGS, InputTable, Trigger};
 use crate::settings;
+use crate::texts::{Text, TextKey};
 
 /// Where the active table came from, shown as the settings modal's one
 /// section-level provenance line.
@@ -65,12 +66,54 @@ pub enum ConfigError {
         first_line: usize,
         trigger: String,
     },
-    #[error("{path}: could not save the defaults: {source}")]
+    #[error("{path}: could not be saved: {source}")]
     CouldNotWrite {
         path: PathBuf,
         #[source]
         source: Box<settings::WriteError>,
     },
+}
+
+impl ConfigError {
+    /// The settings modal's line; `Display` words the same problem in English
+    /// for the log.
+    pub fn text(&self) -> Text {
+        let at = |key, path: &Path| Text::new(key).value(path.display().to_string());
+        match self {
+            Self::Parse { path, source } => {
+                at(TextKey::ShortcutsNotToml, path).value(source.to_string())
+            }
+            Self::CouldNotRead { path, source } => {
+                at(TextKey::ShortcutsUnreadable, path).value(source.to_string())
+            }
+            Self::UnknownTrigger {
+                path,
+                line,
+                spelling,
+            } => at(TextKey::ShortcutsUnknownTrigger, path)
+                .value(line.to_string())
+                .value(format!("{spelling:?}")),
+            Self::UnknownAction {
+                path,
+                line,
+                spelling,
+            } => at(TextKey::ShortcutsUnknownAction, path)
+                .value(line.to_string())
+                .value(format!("{spelling:?}")),
+            Self::DuplicateTrigger {
+                path,
+                line,
+                first_line,
+                trigger,
+            } => at(TextKey::ShortcutsDuplicate, path)
+                .value(line.to_string())
+                .value(format!("{trigger:?}"))
+                .value(first_line.to_string()),
+            Self::CouldNotWrite { path, source } => {
+                at(TextKey::ShortcutsNotSaved, path).value(source.to_string())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,49 +184,60 @@ pub fn load(config_dir: &Path) -> Loaded {
     }
 }
 
+/// One `[[input.bindings]]` row that parsed.
+struct ReadRow {
+    trigger: Trigger,
+    spelling: String,
+    stacking: Option<Action>,
+    editor: Option<Action>,
+    line: usize,
+    trigger_line: usize,
+}
+
+impl ReadRow {
+    fn pair(&self) -> (Option<Action>, Option<Action>) {
+        (self.stacking, self.editor)
+    }
+
+    fn is_key(&self) -> bool {
+        matches!(self.trigger, Trigger::Key { .. })
+    }
+}
+
+fn pair_of(binding: &Binding) -> (Option<Action>, Option<Action>) {
+    (binding.stacking, binding.editor)
+}
+
+/// How many rows of `table` differ from the shipped defaults.
+pub(crate) fn count_overridden(table: &InputTable) -> usize {
+    table
+        .bindings
+        .iter()
+        .zip(InputTable::default().bindings.iter())
+        .filter(|(a, b)| a != b)
+        .count()
+}
+
 /// The validation rules the `[input]` table of `settings.toml` must pass.
 /// `path` is the file every [`ConfigError`] and the success [`Provenance`]
 /// report.
+///
+/// Each row replaces one default row, placed in four passes so a rebound key
+/// loads back: equal to a default; a keyboard row on no default's trigger, by
+/// its actions; a row on a default's trigger; a leftover keyboard row, by its
+/// actions. A row no pass places is a duplicate of the row that took its
+/// default, or an unknown trigger.
 fn validate(parsed: ConfigFile, src: &str, path: PathBuf) -> Loaded {
     let mut problems = Vec::new();
-    let mut bindings = InputTable::default().bindings;
-    let mut seen: Vec<(Trigger, usize)> = Vec::new();
+    let mut rows: Vec<ReadRow> = Vec::new();
 
     for row in parsed.bindings.iter() {
-        let row_line = line_of(src, row.span().start);
         let inner = row.get_ref();
-
-        let trigger = match inner.trigger.get_ref().parse::<Trigger>() {
-            Ok(trigger) => trigger,
-            Err(_) => {
-                problems.push(ConfigError::UnknownTrigger {
-                    path: path.clone(),
-                    line: line_of(src, inner.trigger.span().start),
-                    spelling: inner.trigger.get_ref().clone(),
-                });
-                continue;
-            }
-        };
-
-        // A row is matched against `DEFAULT_BINDINGS` **by trigger
-        // identity**, never by its position within the file: the file is
-        // not required to be a full, in-order transcript of the defaults,
-        // and a partial or out-of-order file must never shift or delete an
-        // unrelated row.
-        //
-        // A trigger that parses but names none of the table's known
-        // triggers is refused the same way an unparseable spelling is: this
-        // table's rows are display-indexed (`InputTable::display_groups`,
-        // `DEFAULT_BINDINGS`'s fixed layout), so a trigger this
-        // table has no row for cannot be shown in the settings modal, and
-        // silently accepting it would show a table that does not match the
-        // active bindings. Refusing is final -- "rebind" means reassigning
-        // one of the shipped triggers' action, not naming a device none of
-        // them already uses.
-        let Some(default_index) = DEFAULT_BINDINGS.iter().position(|b| b.trigger == trigger) else {
+        let trigger_line = line_of(src, inner.trigger.span().start);
+        let Ok(trigger) = inner.trigger.get_ref().parse::<Trigger>() else {
             problems.push(ConfigError::UnknownTrigger {
                 path: path.clone(),
-                line: line_of(src, inner.trigger.span().start),
+                line: trigger_line,
                 spelling: inner.trigger.get_ref().clone(),
             });
             continue;
@@ -205,44 +259,118 @@ fn validate(parsed: ConfigFile, src: &str, path: PathBuf) -> Loaded {
                 },
             }
         };
-
         let Ok(stacking) = resolve_action(&inner.stacking) else {
             continue;
         };
         let Ok(editor) = resolve_action(&inner.editor) else {
             continue;
         };
-
-        if let Some((_, first_line)) = seen.iter().find(|(t, _)| *t == trigger) {
-            problems.push(ConfigError::DuplicateTrigger {
-                path: path.clone(),
-                line: row_line,
-                first_line: *first_line,
-                trigger: inner.trigger.get_ref().clone(),
-            });
-            continue;
-        }
-        seen.push((trigger, row_line));
-
-        bindings[default_index] = Binding {
+        rows.push(ReadRow {
             trigger,
+            spelling: inner.trigger.get_ref().clone(),
             stacking,
             editor,
+            line: line_of(src, row.span().start),
+            trigger_line,
+        });
+    }
+
+    let key_default_with_pair = |default: &Binding, row: &ReadRow| {
+        row.is_key()
+            && matches!(default.trigger, Trigger::Key { .. })
+            && pair_of(default) == row.pair()
+    };
+    let on_default_trigger =
+        |row: &ReadRow| DEFAULT_BINDINGS.iter().any(|d| d.trigger == row.trigger);
+    let mut taken_by: Vec<Option<usize>> = vec![None; DEFAULT_BINDINGS.len()];
+    let mut placed: Vec<Option<usize>> = vec![None; rows.len()];
+    for pass in 0..4 {
+        for (r, row) in rows.iter().enumerate() {
+            if placed[r].is_some() {
+                continue;
+            }
+            let default = DEFAULT_BINDINGS
+                .iter()
+                .enumerate()
+                .position(|(d, default)| {
+                    taken_by[d].is_none()
+                        && match pass {
+                            0 => default.trigger == row.trigger && pair_of(default) == row.pair(),
+                            1 => !on_default_trigger(row) && key_default_with_pair(default, row),
+                            2 => default.trigger == row.trigger,
+                            _ => key_default_with_pair(default, row),
+                        }
+                });
+            if let Some(d) = default {
+                taken_by[d] = Some(r);
+                placed[r] = Some(d);
+            }
+        }
+    }
+
+    for (r, row) in rows
+        .iter()
+        .enumerate()
+        .filter(|(r, _)| placed[*r].is_none())
+    {
+        let first = DEFAULT_BINDINGS
+            .iter()
+            .zip(&taken_by)
+            .filter(|(default, _)| {
+                default.trigger == row.trigger || key_default_with_pair(default, row)
+            })
+            .find_map(|(_, taker)| *taker);
+        problems.push(match first {
+            Some(first) => ConfigError::DuplicateTrigger {
+                path: path.clone(),
+                line: rows[r].line,
+                first_line: rows[first].line,
+                trigger: row.spelling.clone(),
+            },
+            None => ConfigError::UnknownTrigger {
+                path: path.clone(),
+                line: row.trigger_line,
+                spelling: row.spelling.clone(),
+            },
+        });
+    }
+
+    let mut bindings = InputTable::default().bindings;
+    let mut read: Vec<(&ReadRow, Binding)> = Vec::new();
+    for (row, default) in rows.iter().zip(&placed) {
+        let Some(default) = *default else { continue };
+        let binding = Binding {
+            trigger: row.trigger,
+            stacking: row.stacking,
+            editor: row.editor,
         };
+        bindings[default] = binding;
+        read.push((row, binding));
+    }
+
+    // Two rows may share a trigger only when they have no mode in common.
+    for (i, (row, binding)) in read.iter().enumerate() {
+        if let Some((first, _)) = read[..i]
+            .iter()
+            .find(|(other, b)| other.trigger == row.trigger && b.shares_a_mode_with(binding))
+        {
+            problems.push(ConfigError::DuplicateTrigger {
+                path: path.clone(),
+                line: row.line,
+                first_line: first.line,
+                trigger: row.spelling.clone(),
+            });
+        }
     }
 
     if !problems.is_empty() {
         return defaults_with(problems);
     }
 
-    let overridden = bindings
-        .iter()
-        .zip(InputTable::default().bindings.iter())
-        .filter(|(a, b)| a != b)
-        .count();
-
+    let table = InputTable { bindings };
+    let overridden = count_overridden(&table);
     Loaded {
-        table: InputTable { bindings },
+        table,
         provenance: Provenance::File { path, overridden },
         problems: Vec::new(),
     }
@@ -263,8 +391,7 @@ struct SerializedBinding {
 }
 
 impl SerializedConfig {
-    fn defaults() -> Self {
-        let table = InputTable::default();
+    fn from_table(table: &InputTable) -> Self {
         SerializedConfig {
             bindings: table
                 .bindings
@@ -282,9 +409,12 @@ impl SerializedConfig {
 const HEADER: &str = "\
 # FocusForge input map.
 #
-# Each `trigger` must be one of the bindings listed below; rebind by
-# changing its actions. A trigger this table does not already list is
-# refused.
+# Each row is one trigger and the action it fires in stacking and in editor
+# mode. Change a row's actions to rebind them. A keyboard row's `trigger` may
+# name another key (`ctrl+`, `shift+` or `alt+` before one character, or
+# `arrow-left`, `arrow-right`, `esc`, `f8`) if its actions stay the same; any
+# other trigger this table does not list is refused. `ctrl` is Command on
+# macOS. Two rows may share a trigger only when they have no mode in common.
 #
 # Accepted actions: zoom-at-cursor, step-source-frame, pan-horizontal, pan,
 # brush-size, brush-softness, undo, redo, pick-source-under-pointer, paint,
@@ -296,25 +426,77 @@ const HEADER: &str = "\
 # Omit `stacking` or `editor` to leave that mode with no binding.
 ";
 
-/// Writes the shipped defaults as `settings.toml`'s `[input]` table,
-/// creating `config_dir` if needed. An I/O failure here is **not** fatal
-/// to the caller -- it returns `Err` so the caller can record one
-/// [`ConfigError::CouldNotWrite`] and keep running on the in-memory
-/// defaults.
-pub fn write_defaults(config_dir: &Path) -> Result<PathBuf, ConfigError> {
-    let mut table = settings::to_table(&SerializedConfig::defaults());
-    table.decor_mut().set_prefix(HEADER);
-    settings::write_table(config_dir, "input", table).map_err(|source| ConfigError::CouldNotWrite {
+/// Writes `table` as `settings.toml`'s `[input]` table, creating `config_dir`
+/// if needed and leaving every other table of the file as it was. An I/O
+/// failure is **not** fatal to the caller -- it returns `Err` so the caller
+/// can report one [`ConfigError::CouldNotWrite`] and keep running on the
+/// table it has.
+pub fn save(config_dir: &Path, table: &InputTable) -> Result<PathBuf, ConfigError> {
+    let mut toml = settings::to_table(&SerializedConfig::from_table(table));
+    toml.decor_mut().set_prefix(HEADER);
+    settings::write_table(config_dir, "input", toml).map_err(|source| ConfigError::CouldNotWrite {
         path: config_dir.join(settings::FILE_NAME),
         source: Box::new(source),
     })
 }
 
-/// `directories::ProjectDirs::from("", "", "focusforge").config_dir()` --
-/// `$XDG_CONFIG_HOME/focusforge` on Linux, the platform equivalent
-/// elsewhere. The only function in the crate that reads the environment;
-/// no test calls it: `std::env::set_var` is `unsafe` in edition 2024 and
-/// the workspace denies `unsafe_code`.
+/// Writes the shipped defaults with [`save`].
+pub fn write_defaults(config_dir: &Path) -> Result<PathBuf, ConfigError> {
+    save(config_dir, &InputTable::default())
+}
+
+/// Where `settings.toml` lives without `--config-dir`: the portable
+/// configuration folder when there is a `focusforge-data` folder beside the
+/// executable, else `$XDG_CONFIG_HOME/focusforge` on Linux and the platform
+/// equivalent elsewhere. `FOCUSFORGE_CONFIG_DIR` does not move it.
 pub fn default_config_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "focusforge").map(|d| d.config_dir().to_path_buf())
+    focusforge_diagnostics::config_dir_in(None, focusforge_diagnostics::portable_root().as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::texts::english;
+
+    #[test]
+    fn every_config_problem_reads_the_same_in_the_window_and_the_log() {
+        let path = || PathBuf::from("/c/{1} \u{dc}bersicht/settings.toml");
+        let io = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "{0} denied");
+        let spelling = || "{1}-drag".to_string();
+        for problem in [
+            ConfigError::Parse {
+                path: path(),
+                source: toml::from_str::<toml::Value>("[x").expect_err("not TOML"),
+            },
+            ConfigError::CouldNotRead {
+                path: path(),
+                source: io(),
+            },
+            ConfigError::UnknownTrigger {
+                path: path(),
+                line: 3,
+                spelling: spelling(),
+            },
+            ConfigError::UnknownAction {
+                path: path(),
+                line: 4,
+                spelling: spelling(),
+            },
+            ConfigError::DuplicateTrigger {
+                path: path(),
+                line: 9,
+                first_line: 2,
+                trigger: spelling(),
+            },
+            ConfigError::CouldNotWrite {
+                path: path(),
+                source: Box::new(settings::WriteError::Write {
+                    path: path(),
+                    source: io(),
+                }),
+            },
+        ] {
+            assert_eq!(english(&problem.text()), problem.to_string(), "{problem:?}");
+        }
+    }
 }

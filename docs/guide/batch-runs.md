@@ -3,8 +3,8 @@
 FocusForge keeps every [stack](../glossary.md#stack) you open as a [project](../glossary.md#project)
 in a tab of its own, so you can work on several at once. This chapter shows
 how to keep track of them in the **Projects** overview, what happens when you
-open a folder that holds several stacks, how to fuse several projects one
-after another, what the cards of a failed or cancelled run mean, where the
+open a folder that holds several stacks, how to merge two projects, how to
+fuse several projects one after another, what the cards of a failed or cancelled run mean, where the
 window keeps its messages, and what it asks before you close a project or quit
 with unsaved work.
 
@@ -13,7 +13,7 @@ with unsaved work.
 The overview lists every open project as a card and holds the file actions:
 new, open, save and close.
 
-![The Projects overview with two cards: a saved project "mantis-512-fused" with one checkpoint, and an unsaved folder "frames" marked UNSAVED and CURRENT. The rail on the left lists New project, Open project…, Save project, Close project and one RECENT entry.](../assets/manual/projects/overview.png)
+![The Projects overview with two cards: a saved project "mantis-512-fused" with one checkpoint, and an unsaved folder "frames" marked manual, Unsaved and Current. The rail on the left lists New project, Open project…, Save project and Close project, and under Recent one entry.](../assets/manual/projects/overview.png)
 
 *The Projects overview: one card per open project, the file actions and the recent list on the left.*
 
@@ -21,8 +21,8 @@ new, open, save and close.
 
 1. Click **Projects**, the square-grid button at the left end of the tab strip.
    The overview covers everything below the tab strip.
-2. To close it, click **Projects** again or press Escape. The header says so
-   too: "The same button closes it again; Esc does too."
+2. To close it, click **Projects** again or press Escape. The header shows
+   "Esc closes".
 
 While the overview is open, the toolbar, the canvas and the dock are hidden
 behind it. The tab strip stays usable: you can still select or close a tab.
@@ -31,24 +31,40 @@ The overview does not open while a dialog, such as the
 
 ### Read a project card
 
-Each card shows a picture of the project, its name and a second line with the
+Each card shows a picture of the project, its name, a second line with the
 number of frames and [checkpoints](../glossary.md#checkpoint), for example
-"8 frames · 1 checkpoint" or "8 frames · no checkpoint yet". While the
-project is fusing, the second line names the stage instead, such as
-"8 frames · aligning, 6 of 8", and a thin progress bar runs along the bottom of
-the picture.
+"8 frames · 1 checkpoint" or "8 frames · no checkpoint yet", and a third line
+with the time the frames were shot. While the project is fusing, the second
+line names the stage instead, such as "8 frames · aligning, 6 of 8", and a thin
+progress bar runs along the bottom of the picture.
 
-Two small labels can sit beside the name:
+The third line shows the first and last capture time ("10:00:00 – 10:02:30"),
+a single time when both are the same, and the dates too when the frames run
+over two days. It is empty when the frames record no capture time.
+
+A project opened from a folder also shows the kind of capture beside its name,
+for example **focus bracket 1-15**, where the numbers are the camera's own shot
+numbers. The other kinds are **burst**, **Pro Capture**, **exposure bracket**,
+**in-camera stacked**, **singles** and **manual** (no camera sequence
+recorded). A warning mark beside the kind means FocusForge is
+[unsure](open-and-fuse.md#how-sure-focusforge-is) about this stack. The kind is
+shown only while the project holds exactly the frames FocusForge proposed: add
+or remove a frame, or merge another project into it, and it goes. Projects
+opened from files you picked, with **Open as one project** or from a project
+file have none.
+
+Two more labels can appear:
 
 | Label | Meaning |
 |---|---|
-| **UNSAVED** | The project has no project file yet, or holds work that is not in its file: a checkpoint, brush strokes or a deletion you have not saved. A folder you have just opened always carries it. The tab shows the same label. |
-| **CURRENT** | This is the project of the selected tab. |
+| **Unsaved** | The project has no project file yet, or holds work that is not in its file: a checkpoint, brush strokes or a deletion you have not saved. A folder you have just opened always carries it. The tab shows the same label. |
+| **Current** | This is the project of the selected tab. |
 
-Above the cards, the heading reads "Open projects" with a count such as
-"2 open". Once a folder could not be opened as a project at all (see
+Above the cards, the heading reads "Open projects", followed by the number
+of cards. Once a folder could not be opened as a project at all (see
 [Cards that need attention](#cards-that-need-attention)), the heading reads
-"Projects" and the count names both, for example "4 · 1 did not open".
+"Projects", and a note at its right end counts the folders that failed, for
+example "1 did not open".
 
 ### Switch to another project
 
@@ -79,16 +95,16 @@ work anywhere in the window, also while the overview is closed:
 | **Save project** | Ctrl+S | Saves the current project. Dimmed while the current project has nothing to write. See [Saving a project](history.md#saving-a-project) for where a first save goes. |
 | **Close project** | Ctrl+W | Closes the current project, asking first if it would lose work. |
 
-These four shortcuts are fixed: they are not part of the keyboard bindings you
+These four shortcuts are fixed: they are not part of the keyboard shortcuts you
 can change in the settings window (see
-[Default bindings](settings-window.md#default-bindings)), and they do nothing while a question or the
+[Default shortcuts](settings-window.md#default-shortcuts)), and they do nothing while a question or the
 settings window is open.
 
 ### Reopen a recent project
 
-Under **RECENT**, the rail lists the last five projects you saved or opened
+Under **Recent**, the rail lists the last five projects you saved or opened
 from a project file, newest first. Each row shows the project's name, when you
-last used it ("today", "yesterday" or a date such as "21 Aug") and its
+last used it ("Today", "Yesterday" or a date such as "21 Aug") and its
 folder. Click a row to open that project, or to switch to its tab if it is
 already open; the overview closes. The list is kept between sessions.
 
@@ -97,32 +113,31 @@ already open; the overview closes. The list is kept between sessions.
 A card that could not do its job shows a coloured headline, a short reason and,
 where there is something to do, a button.
 
-![Three cards that need attention: "Did not stack" with the error and a Run again button, "Sources missing" with a Locate frames… button, and "Not a project" for a subfolder named notes, beside an ordinary project card.](../assets/manual/projects/failure-cards.png)
+![Three cards that need attention: "Stacking failed" with "Failed while aligning", the error and a Run again button, "Frames missing" with a Find frames… button, and "Not a project" for a subfolder named notes, beside an ordinary project card.](../assets/manual/projects/failure-cards.png)
 
 *A failed run, a project whose frames moved, and a subfolder that holds no stack.*
 
 | Headline | Second line on the card | What happened | Button |
 |---|---|---|---|
-| Did not stack | FAILED WHILE ALIGNING (or the stage it failed in) | The last fuse of this project failed. The card shows the error. | **Run again** |
-| Cancelled | STOPPED WHILE FUSING (or the stage you stopped in) | You cancelled the fuse: "You stopped this one. Nothing was written." | **Run again** |
-| Sources missing | NOTHING TO SHOW | The saved project cannot find its frames: "A project remembers its frames by path. 3 of 3 cannot be found in this location." | **Locate frames…** |
-| Not a project | LEFT ALONE | A folder that holds no stack, such as a subfolder with notes in it: "This folder holds something else. Nothing was read and nothing was changed." | none |
+| Stacking failed | Failed while aligning (or the stage it failed in) | The last fuse of this project failed. The card shows the error. | **Run again** |
+| Cancelled | Stopped while fusing (or the stage you stopped in) | You cancelled the fuse: "Nothing was saved." | **Run again** |
+| Frames missing | none | The saved project cannot find its frames: "3 of 3 frames are missing." | **Find frames…** |
+| Not a project | none | A folder that holds no stack, such as a subfolder with notes in it: "No stack images in this folder." | none |
 
-"Did not stack", "Cancelled" and "Sources missing" belong to an open project:
+"Stacking failed", "Cancelled" and "Frames missing" belong to an open project:
 the card still switches to its tab when you click it. A "Not a project" card
 has no project behind it; clicking it does nothing, and it disappears once the
 same folder opens successfully.
 
-**Locate frames…** asks for the folder where the frames are now and checks
+**Find frames…** asks for the folder where the frames are now and checks
 that they are the same frames before the project uses them; see
-[Locate frames…](open-and-fuse.md#locate-frames) in *Opening and fusing in detail*.
+[Find frames…](open-and-fuse.md#find-frames) in *Opening and fusing in detail*.
 
 ### Run a stack again
 
-**Run again** on a "Did not stack" or "Cancelled" card starts that project's
+**Run again** on a "Stacking failed" or "Cancelled" card starts that project's
 fuse again, from the beginning, with the frames and settings of the run that
-stopped. It does not continue where the earlier run stopped, but alignment
-already worked out for the same frames is reused from the cache, so the second
+stopped. It does not continue where the earlier run stopped, but alignment already worked out for the same frames is reused, so the second
 run is often quicker. When it finishes, the usual **Keep this fused result?**
 question appears.
 
@@ -139,21 +154,71 @@ question appears.
 ### A folder with several stacks
 
 When you open a folder that holds more than one stack, the window asks how to
-split it, for example "This folder holds 2 stacks of 3 frames each." The
+split it, for example "This folder holds 2 stacks of 15 frames each." The
 question and its answers are explained in
 [A folder with several stacks](open-and-fuse.md#a-folder-with-several-stacks).
 
 If you answer **Open as 2 projects** (the number follows your folder), each
-stack opens as a project of its own: one tab and one card per stack. A stack
-that sits in its own subfolder takes that subfolder's name. **Open as one
-project** keeps every frame in a single project instead.
+stack opens as a project of its own: one tab and one card per stack. The
+overview then opens by itself, so you can check the split. A line above the
+cards reads, for example, "om-two-brackets-same-second holds 2 stacks, each
+opened as its own project. Drag a card onto another to merge them.", and goes
+when you close the overview. The same text is kept as a notification titled
+"Opened as 2 projects". **Open as one project** keeps every frame in a single
+project instead; it is not offered when the folder mixes RAW, JPEG or TIFF files.
 
-![The Projects overview after opening a folder with two stacks as two projects: cards "a" and "b", each with 3 frames and no checkpoint yet, both marked UNSAVED.](../assets/manual/projects/two-stacks.png)
+![Two project cards, P5140001-5140015 marked Current and P5140016-5140030, each labelled focus bracket 1-15 and Unsaved, with the lines "15 frames · no checkpoint yet" and "10:00:00".](../assets/manual/projects/two-stacks.png)
 
-*One folder, two stacks: each opens as its own project.*
+*One folder, two focus brackets: each opens as its own project.*
 
 You can also open several folders one after another. Each becomes a tab of its
 own, and the last one you opened is the current one.
+
+### Merge two projects
+
+When two cards belong to one stack, drag one onto the other. Only fresh
+stacks can be merged: projects without a result or edits. Excluding or
+reordering frames keeps a stack fresh, so merge before you fuse.
+
+1. Open the Projects overview.
+2. Press on the card whose frames you want to move, drag it onto the card that
+   should receive them (that card lights up) and let go. Both must be open
+   projects.
+3. The window asks "Merge these projects?" and names both, with their number of
+   frames and capture times. Click **Merge**, or **Cancel** to leave everything
+   as it is.
+
+![The question "Merge these projects?" asking to merge "P5140016-5140030" (15 frames, 10:00:00) into "P5140001-5140015" (15 frames, 10:00:00), with the buttons Cancel and Merge.](../assets/manual/projects/merge-question.png)
+
+*Merging the second focus bracket into the first.*
+
+The project you dropped onto becomes the current tab, and the frames of the
+dragged project are added to it, as with
+[Add frames](images-panel.md#add-frames). The dragged project's tab closes once
+its frames are in. Frames you had excluded in it stay behind (the files stay
+where they are).
+
+One more question can follow: "Replace 1 existing image?" (or a higher
+number), when a frame being added is identical to one already there. Its
+answers are explained in [Add frames](images-panel.md#add-frames), and
+**Cancel** leaves both projects as they were. While a question is open, you
+cannot drag another card.
+
+Dropping a card on itself or on empty space does nothing. When a merge cannot
+happen, a message titled "Cannot merge these projects" opens over the overview
+and says why. Click **OK** to close it (the × at its top right and Escape do the
+same). Nothing is added to the notification center.
+
+| Message | Why |
+|---|---|
+| "P5140001-5140015" was already modified. Only fresh stacks can be merged. (it names the project) | One of the two has a checkpoint, saved or not, or a fused result still waiting for **Keep** or **Discard**. |
+| "Adding images waits for the run to finish" | One of the two projects is fusing. |
+| "Merging waits for the save to finish" | The dragged project is still being saved. |
+| "Still checking the last images added" | Frames added a moment ago are still being read. |
+| "Switch to Stacking to add images" | The window is not in Stacking mode. |
+| "Cannot mix camera RAW and TIFF in one stack" (it names the kinds the two hold) | The two projects hold different kinds of file. |
+| "No TIFF, JPEG or RAW images to add" | Every frame of the dragged project is excluded. |
+| "Only open projects can be merged" | You dropped the card on a "Not a project" card. |
 
 ### Fuse several projects one after another
 
@@ -178,7 +243,7 @@ written and the project stays as it was before the run. Its card in the
 overview then reads "Cancelled", with the stage you stopped in and a
 **Run again** button.
 
-![A Cancelled card: "STOPPED WHILE FUSING", "You stopped this one. Nothing was written." and a Run again button above the project name "frames", 8 frames, no checkpoint yet.](../assets/manual/projects/cancelled.png)
+![A Cancelled card: "Stopped while fusing", "Nothing was saved." and a Run again button above the project name "frames", 8 frames, no checkpoint yet.](../assets/manual/projects/cancelled.png)
 
 *A fuse cancelled while fusing. **Run again** starts it again.*
 
@@ -189,11 +254,11 @@ notification: a failed fuse ("Setup failed", "Alignment failed",
 "Preparing failed", "Fusing failed", "Developing failed" or "Writing failed")
 or a failed save ("Save failed"), a notice from a run such as
 "Brightness not fully matched" for each frame whose brightness could not be fully
-matched, "3 frames unaligned" when you keep a result with frames that could not
+matched, "3 frames not aligned" when you keep a result with frames that could not
 be aligned, "Some images were skipped" when an opened folder held something
-else, "Frame not aligned in the live preview" the first time a capture's live
+else, "A frame could not be aligned" the first time a capture's live
 preview cannot line up a frame (the Live stack tab marks each such frame in its
-list), "Live alignment continues on the CPU" when the graphics card stops
+list), "Preview is slower now" when the graphics card stops
 responding during a capture's live alignment, and the crash notice described
 below. Notifications last for the
 session; closing the window clears them.
@@ -209,15 +274,15 @@ disappears once you open the center.
 
 1. Click the bell (**Notifications**). The notification center slides in beside
    the icon bar and lists every notification of the session, newest first.
-2. Click a row to select it. The selected row has an orange outline and shows
+2. Click a row to select it. The selected row has a raised background and shows
    the full message; the other rows show only their title and context line.
 3. To close the center, click the bell again, click the × at its top right
    (**Close notifications**), or press Escape.
 
 Each row has an icon for its kind (information, warning, failure or crash), a
-title and a context line: where it came from ("Import", "Save" or "Startup";
-nothing for a fuse), the project, the frame or file it concerns, and the time,
-for example "Import · 00:19".
+title, the time, and a line below the title saying where it came from
+("Import", "Save" or "Startup"; nothing for a fuse), with the project and the
+frame or file it concerns, for example "Startup · 1 crash report".
 
 ![The notification center with two rows: a selected "Alignment failed" row for the project open-rejected showing its full error message, and a "Some images were skipped" row from Import.](../assets/manual/notifications/center.png)
 
@@ -225,7 +290,7 @@ for example "Import · 00:19".
 
 Opening the center marks every notification as read. Reopening it keeps the
 row you selected last. With no notifications yet, it reads "No notifications
-yet" and "Messages will remain here for this session."
+yet".
 
 You can also use the keyboard once you have clicked a row: Up and Down move the
 selection, Return or Space shows or hides the selected row's message, and
@@ -243,8 +308,7 @@ of the canvas, under the toolbar:
 
 - Pop-up messages appear one at a time, oldest first. Each stays 6 seconds, a
   crash notice 10 seconds. Resting the pointer on one keeps it up.
-- Click the pop-up message or its **Open notification** text to open the center with
-  that notification selected.
+- Click the pop-up message to open the center with that notification selected.
 - Click the × (**Dismiss notification**) to close only the pop-up; the
   notification stays in the center and on the bell's number.
 
@@ -255,12 +319,11 @@ meanwhile is counted on the bell and is not shown as a pop-up later.
 
 Once per start, in the background, FocusForge asks whether a newer release
 exists (see [Updates](settings-window.md#updates)). A newer one adds a
-notification titled "FocusForge `<version>` is available" with the context
-line "Startup · `<time>`" and the message "FocusForge `<version>` has been
-released. Download page: `<link>`". It also appears as a pop-up message with the link
-**Open download page**:
+notification titled "FocusForge `<version>` is available", marked "Startup",
+whose message is the link to the download page. It also appears as a pop-up
+message with the link **Open download page**:
 
-![The pop-up message "FocusForge 0.3.0 is available" with an information icon, the link Open download page and a close icon](../assets/manual/notifications/update-notice.png)
+![The pop-up message "FocusForge 0.4.0 is available" with an information icon, the link Open download page and a close icon](../assets/manual/notifications/update-notice.png)
 
 *The update notice as a pop-up message.*
 
@@ -287,24 +350,22 @@ service there are no banners, and everything else works as usual.
 
 If FocusForge stopped unexpectedly last time and left a
 [crash report](../glossary.md#crash-report), the next start adds a notification
-titled "Previous session stopped", with the context line
+titled "Last session crashed", with the context line
 "Startup · 1 crash report". Select it to read the message and its two buttons.
 
-![The crash notice selected in the notification center: "Previous session stopped", "Startup · 1 crash report", the message "A previous session stopped unexpectedly. One crash report was detected at startup." and the buttons Acknowledge and Diagnostics.](../assets/manual/notifications/crash-notice.png)
+![The crash notice selected in the notification center: "Last session crashed", "Startup · 1 crash report", the message "FocusForge stopped unexpectedly last time." and the buttons Mark as seen and Diagnostics.](../assets/manual/notifications/crash-notice.png)
 
 *The crash notice. Reading it does not mark the report as dealt with; the two buttons do.*
 
 | Button | What it does |
 |---|---|
-| **Acknowledge** | Marks the crash report as dealt with, so the notice does not come back at the next start. The row then reads "Acknowledged" and the button is dimmed. |
-| **Diagnostics** | Acknowledges the report the same way and opens the settings window on its Diagnostics section, where you can package a [bundle](../glossary.md#diagnostics-bundle) to send with a bug report. See [After a crash](diagnostics.md#after-a-crash). |
+| **Mark as seen** | Marks the crash report as dealt with, so the notice does not come back at the next start. The row then reads "Seen" and the button is dimmed. |
+| **Diagnostics** | Marks the report as seen the same way and opens the settings window on its Diagnostics section, where you can package a [support file](../glossary.md#diagnostics-bundle) to send with a bug report. See [After a crash](diagnostics.md#after-a-crash). |
 
 Reading the notice, letting its pop-up run out or closing the center does not
-acknowledge anything: "Reading or closing this notice does not acknowledge the
-report." Until you acknowledge it, the notice returns at every start.
+mark it as seen. Until you do, the notice returns at every start.
 
-If the report cannot be marked, the row says "Could not acknowledge report.
-Evidence remains unreported. Try the explicit action again." If the folder with
+If the report cannot be marked, the row says "Couldn't mark it as seen. Try again." If the folder with
 the crash reports cannot be read at all, the notice is titled
 "Crash reports unavailable", and **Diagnostics** still works.
 
@@ -320,11 +381,9 @@ nothing changed since you last saved it.
 
 A project with work that is not in a project file asks "Save this state
 first?". The dialog names the project ("Closing frames") and what would be
-lost, for example "1 unsaved checkpoint." or "2 unsaved brush strokes". For a
-project that was never saved it adds "Saving asks where to write the project
-file."; for one opened from a file it names that file.
+lost, for example "1 unsaved checkpoint." or "2 unsaved brush strokes".
 
-![The close question: "Save this state first?", "Closing frames", "1 unsaved checkpoint.", the note "Saving asks where to write the project file." and the buttons Cancel, Save and close, and Close anyway.](../assets/manual/close-and-quit/close-tab.png)
+![The close question: "Save this state first?", "Closing frames", "1 unsaved checkpoint." and the buttons Cancel, Save and close, and Close anyway.](../assets/manual/close-and-quit/close-tab.png)
 
 *Closing a fused project that has not been saved yet.*
 
@@ -346,11 +405,11 @@ closes at once.
 
 Otherwise FocusForge asks "Quit without saving?" ("Quitting FocusForge") and
 says how many projects would lose work, for example "2 projects have unsaved
-work. Quitting now loses all of it." A project counts when it holds an unsaved
+work." A project counts when it holds an unsaved
 checkpoint, brush strokes, an unsaved deletion, or a fused result still
 waiting for your **Keep** or **Discard**.
 
-![The quit question: "Quit without saving?", "Quitting FocusForge", "2 projects have unsaved work. Quitting now loses all of it." and the buttons Cancel, Save all and quit, and Quit without saving.](../assets/manual/close-and-quit/quit-question.png)
+![The quit question: "Quit without saving?", "Quitting FocusForge", "2 projects have unsaved work." and the buttons Cancel, Save all and quit, and Quit without saving.](../assets/manual/close-and-quit/quit-question.png)
 
 *Quitting with two projects that hold unsaved work.*
 
@@ -367,7 +426,7 @@ As with the close question, the corner × (**Close dialog**) and Escape act as
 **Cancel**.
 
 > **Tip:** Before a long break, open the Projects overview: every card that
-> carries **UNSAVED** after you have fused or retouched it holds work that
+> carries **Unsaved** after you have fused or retouched it holds work that
 > only exists in memory. Save it with **Save project** (Ctrl+S).
 
 ## From the command line

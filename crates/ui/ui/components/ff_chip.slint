@@ -1,16 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// A bare uppercase status word -- no box, no fill.
+// A status word: the `warning` tone is a fully round pill in the warning
+// tint, `muted` a bare muted word. Centred on the height its parent gives it.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
-export component FFChip inherits Text {
-    // "accent" | "muted".
-    in property <string> tone: "accent";
+export component FFChip inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
+    in property <string> text: "";
+    // "warning" | "muted".
+    in property <string> tone: "warning";
 
-    color: root.tone == "muted" ? Theme.text-muted : Theme.accent-default;
-    font-size: Theme.text-section.size;
-    font-weight: Theme.text-section.weight;
-    letter-spacing: Theme.text-section.letter-spacing;
-    vertical-alignment: center;
+    property <bool> pill: root.tone != "muted";
+
+    preferred-width: label.preferred-width + (root.pill ? 2 * Theme.space-2 : 0px);
+    min-width: self.preferred-width;
+    preferred-height: root.pill ? ShellGeometry.pill-height : label.preferred-height;
+
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: root.pill ? ShellGeometry.pill-height : parent.height;
+        border-radius: Theme.radius-pill;
+        background: root.pill ? Theme.pill-warning-fill : transparent;
+        border-width: root.pill ? 1px : 0px;
+        border-color: Theme.pill-warning-border;
+
+        label := Text {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            text: root.text;
+            color: root.pill ? Theme.pill-warning-text : Theme.text-muted;
+            font-size: Theme.text-pill.size;
+            font-weight: Theme.text-pill.weight;
+        }
+    }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
+    }
 }

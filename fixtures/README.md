@@ -2,7 +2,7 @@
 
 Small crops of the reference focus stack, checked in so `cargo test` has real sensor data to work on without the 16 GB stack being anywhere near the repository.
 
-Generated: 2026-11-16
+Generated: 2026-12-08
 
 ## Sets
 
@@ -53,6 +53,8 @@ Each set holds `frames/NN.tif` in focus order, `reference.tif`, and a `README.md
 `mantis-512-hot-pixels` is the eight frames of `mantis-512` with stuck pixels written in at the positions `hot-pixels.json` lists, deflate-compressed; it has its own README and no `reference.tif`.
 
 `open-two-stacks`, `open-root-and-subfolder` and `open-rejected` are folder shapes for the open paths, copied byte for byte from `mantis-64/frames` (`open-rejected/frames/02.tif` is then cut in half inside its strip data). They have their own READMEs and no `reference.tif`.
+
+`stack-detection/` holds one folder per capture scenario, with camera-style EXIF and MakerNotes and the split a folder open should propose in `expected.toml`.
 
 ## Project files
 

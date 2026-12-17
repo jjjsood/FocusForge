@@ -4,27 +4,36 @@
 //! tiny device budget must serialize `warp_fuse_tile` to one tile in flight
 //! at a time while the pipeline still produces the same result
 //! (`tiny_budget_serializes_tiles_and_keeps_the_result`), and the device's
-//! own allocator report is recorded next to `device_bytes_per_tile`'s
-//! prediction, once, as a diagnostic rather than a bound
-//! (`allocator_report_matches_the_prediction`).
+//! byte model brackets the allocator's own peak for every fuse method, warped
+//! and unwarped, at every tile side the planner picks
+//! (`device_byte_model_matches_the_allocator_for_every_method`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use focusforge_core::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader};
-use focusforge_core::align::Transform;
-use focusforge_core::gpu::TileBackend;
+use focusforge_core::algorithm::{AlgorithmError, ReadBuf, ReadReq, StackAlgorithm, TileReader};
+use focusforge_core::align::{Transform, TransformSlots};
+use focusforge_core::gpu::{FuseMethod, TileBackend};
 use focusforge_core::io::TiffStack;
-use focusforge_core::params::StackContext;
-use focusforge_core::tile::{Rect, SampleFormat, TileConsumer, TileJob, TileScheduler};
-use focusforge_gpu::budget::device_bytes_per_tile;
+use focusforge_core::params::{ParamValue, ParamValues, StackContext};
+use focusforge_core::pipeline::plan_tile_size;
+use focusforge_core::registry::find_stack;
+use focusforge_core::test_algorithms::MemStack;
+use focusforge_core::tile::{
+    HostBudget, Rect, SampleFormat, TileConsumer, TileJob, TilePlan, TileScheduler,
+    TileSchedulerOptions,
+};
+use focusforge_gpu::budget::{
+    INTEGRATED_BUDGET_CAP_BYTES, device_bytes_per_tile, gate_bytes, max_tile_side, permit_bytes,
+    projects_range, range_projection_bytes, resident_frame_bytes,
+};
 use focusforge_gpu::device::SharedDevice;
-use focusforge_gpu::harness::{GpuBackend, gpu_backend};
+use focusforge_gpu::harness::{GpuBackend, gpu_backend, tile_bytes};
 
-use crate::common::{self, non_identity_transforms};
+use crate::common::{self, levels_only, non_identity_transforms};
 
 const LEVELS: u32 = 5;
 
@@ -49,10 +58,14 @@ impl TileConsumer for CollectingConsumer<'_> {
         let output = self.backend.warp_fuse_tile(
             self.reader,
             self.frame,
-            &self.transforms,
+            &TransformSlots::from(self.transforms.as_slice()),
+            rect,
             rect,
             self.samples_per_pixel,
-            self.levels,
+            FuseMethod::Laplacian {
+                levels: self.levels,
+                range_projection: None,
+            },
         )?;
         let key = (rect.x, rect.y, rect.width, rect.height);
         self.out
@@ -140,13 +153,33 @@ fn a_tile_above_the_device_budget_reports_a_shortfall() {
 
     let at_budget = GpuBackend::with_max_device_bytes(bytes).expect("gpu backend");
     assert_eq!(
-        at_budget.tile_budget_shortfall(512, 512, 3, LEVELS, &transforms, SampleFormat::U16),
+        at_budget.tile_budget_shortfall(
+            512,
+            512,
+            3,
+            FuseMethod::Laplacian {
+                levels: LEVELS,
+                range_projection: None
+            },
+            &transforms,
+            SampleFormat::U16
+        ),
         None
     );
 
     let below = GpuBackend::with_max_device_bytes(bytes - 1).expect("gpu backend");
     let message = below
-        .tile_budget_shortfall(512, 512, 3, LEVELS, &transforms, SampleFormat::U16)
+        .tile_budget_shortfall(
+            512,
+            512,
+            3,
+            FuseMethod::Laplacian {
+                levels: LEVELS,
+                range_projection: None,
+            },
+            &transforms,
+            SampleFormat::U16,
+        )
         .expect("a budget one byte short is a shortfall");
     assert!(message.contains(&format!("needs {bytes} B")), "{message}");
     assert!(message.contains("CPU path"), "{message}");
@@ -154,7 +187,17 @@ fn a_tile_above_the_device_budget_reports_a_shortfall() {
     // Identity transforms cost less than warped ones.
     let identity = vec![Transform::identity(); 2];
     assert_eq!(
-        below.tile_budget_shortfall(512, 512, 3, LEVELS, &identity, SampleFormat::U16),
+        below.tile_budget_shortfall(
+            512,
+            512,
+            3,
+            FuseMethod::Laplacian {
+                levels: LEVELS,
+                range_projection: None
+            },
+            &identity,
+            SampleFormat::U16
+        ),
         None
     );
 }
@@ -191,117 +234,70 @@ fn wgpu_alloc_probe_settles_and_reports_provenance() {
     );
 }
 
+/// A warped, non-square tile with range projection on peaks within the model
+/// bytes the projection's buffers raise, on the default budget and on one
+/// that holds every frame beside the tile.
 #[test]
-fn allocator_report_matches_the_prediction() {
+fn range_projection_peak_within_model() {
     let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
         return;
     };
-    let backend = gpu_backend().expect("gpu backend");
-
     let stack = TiffStack::open(common::mantis_512_dir()).expect("open mantis-512 fixture");
     let (width, height) = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
-    let frame_count = stack.len();
-    let transforms = non_identity_transforms(frame_count);
-    let rect = Rect::new(0, 0, width, height);
-    let predicted = device_bytes_per_tile(width, height, spp, LEVELS, true, SampleFormat::U16);
+    let transforms = non_identity_transforms(stack.len());
+    let rect = Rect::new(0, 0, 512, 384);
+    let tile = device_bytes_per_tile(512, 384, spp, LEVELS, true, SampleFormat::U16)
+        + range_projection_bytes(512, 384, true, stack.len());
+    let frame = resident_frame_bytes(512, 384, spp, SampleFormat::U16);
+    let method = FuseMethod::Laplacian {
+        levels: LEVELS,
+        range_projection: Some(4),
+    };
 
-    let (sample, output) = sample_allocator(shared, || {
-        backend
-            .warp_fuse_tile(&stack, (width, height), &transforms, rect, spp, LEVELS)
-            .expect("warp_fuse_tile must succeed")
-    });
-    assert_eq!(output.zmap.len(), (width * height) as usize);
-
-    match sample {
-        Some(sample) => {
-            println!(
-                "allocator report (device-wide, concurrent tests share this device -- a \
-                 measurement, not a bound): baseline={} peak={} delta={} reserved_baseline={} \
-                 reserved_peak={} reserved_delta={} predicted={}",
-                sample.baseline,
-                sample.peak,
-                sample.peak.saturating_sub(sample.baseline),
-                sample.reserved_baseline,
-                sample.reserved_peak,
-                sample
-                    .reserved_peak
-                    .saturating_sub(sample.reserved_baseline),
-                predicted
-            );
+    // An integrated adapter's budget caps the tiles in flight, so the default
+    // budget's room beside a tile is a remainder; the explicit budget fixes it.
+    let roomy = GpuBackend::with_max_device_bytes(tile + stack.len() as u64 * frame)
+        .expect("gpu backend with room for every frame");
+    for (backend, all_frames) in [(gpu_backend().expect("gpu backend"), false), (&roomy, true)] {
+        let kept = backend.budget().resident_frames(tile, frame, stack.len());
+        if all_frames {
+            assert_eq!(kept, stack.len(), "room for every frame beside one tile");
         }
-        None => {
-            println!(
+        let predicted = tile + kept as u64 * frame;
+
+        let (sample, output) = sample_allocator(shared, || {
+            backend
+                .warp_fuse_tile(
+                    &stack,
+                    (width, height),
+                    &TransformSlots::from(transforms.as_slice()),
+                    rect,
+                    rect,
+                    spp,
+                    method,
+                )
+                .expect("warp_fuse_tile must succeed")
+        });
+        assert_eq!(output.zmap.len(), 512 * 384);
+        match sample {
+            Some(sample) => {
+                let delta = sample.peak.saturating_sub(sample.baseline);
+                println!(
+                    "range projection on, {kept} frames kept: allocator delta={delta} \
+                     predicted={predicted}"
+                );
+                assert!(
+                    delta <= predicted,
+                    "{delta} B used against {predicted} B predicted with {kept} frames kept"
+                );
+            }
+            None => println!(
                 "allocator report unavailable: Device::generate_allocator_report() returned \
                  None on this backend (skip reason: the adapter uses the portability path, \
                  not native Vulkan)"
-            );
+            ),
         }
-    }
-}
-
-/// One warped tile at the size a run derives over a 1500 x 1600 canvas stays
-/// within the device model's bytes for that size.
-#[test]
-fn allocator_report_matches_the_prediction_at_the_derived_size() {
-    assert_derived_tile_within_model(true);
-}
-
-/// The same tile with identity transforms, which the model prices without the
-/// coordinate array, the re-upload and the masks.
-#[test]
-fn allocator_report_matches_the_prediction_unwarped_at_the_derived_size() {
-    assert_derived_tile_within_model(false);
-}
-
-fn assert_derived_tile_within_model(warped: bool) {
-    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
-        return;
-    };
-    let backend = gpu_backend().expect("gpu backend");
-    let frames = common::repeating_mantis(&[0, 2, 4, 5], 1500, 1600);
-    let (width, height) = (frames.width, frames.height);
-    let spp = frames.spp;
-    let options = crate::parity_pipeline::laplacian_options(
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("derived_budget"),
-    );
-    let derived = common::derived_tile_size(&options, &frames, (width, height), spp, backend);
-    assert!(derived > 704, "derived {derived} px does not exceed 704");
-    let rect = Rect::new(0, 0, derived, derived);
-    let transforms = if warped {
-        non_identity_transforms(frames.frames.len())
-    } else {
-        vec![Transform::identity(); frames.frames.len()]
-    };
-    let predicted = device_bytes_per_tile(derived, derived, spp, LEVELS, warped, SampleFormat::U16);
-
-    let (sample, output) = sample_allocator(shared, || {
-        backend
-            .warp_fuse_tile(&frames, (width, height), &transforms, rect, spp, LEVELS)
-            .expect("warp_fuse_tile must succeed")
-    });
-    assert_eq!(output.zmap.len(), (derived * derived) as usize);
-
-    match sample {
-        Some(sample) => {
-            let delta = sample.peak.saturating_sub(sample.baseline);
-            let reserved = sample
-                .reserved_peak
-                .saturating_sub(sample.reserved_baseline);
-            println!(
-                "derived {derived} px, warped={warped}: allocator delta={delta} \
-                 reserved delta={reserved} predicted={predicted}"
-            );
-            assert!(
-                delta <= predicted,
-                "{delta} B used against {predicted} B predicted at {derived} px, warped={warped}"
-            );
-        }
-        None => println!(
-            "allocator report unavailable: Device::generate_allocator_report() returned \
-             None on this backend (skip reason: the adapter uses the portability path, \
-             not native Vulkan)"
-        ),
     }
 }
 
@@ -329,7 +325,18 @@ fn allocator_report_over_frames_at_1152_px() {
             };
             let (sample, output) = sample_allocator(shared, || {
                 backend
-                    .warp_fuse_tile(&reader, (width, height), &transforms, rect, spp, LEVELS)
+                    .warp_fuse_tile(
+                        &reader,
+                        (width, height),
+                        &TransformSlots::from(transforms.as_slice()),
+                        rect,
+                        rect,
+                        spp,
+                        FuseMethod::Laplacian {
+                            levels: LEVELS,
+                            range_projection: None,
+                        },
+                    )
                     .expect("warp_fuse_tile must succeed")
             });
             assert_eq!(output.zmap.len(), 1152 * 1152);
@@ -461,7 +468,18 @@ fn device_peak_is_flat_in_frame_count() {
         let transforms = non_identity_transforms(frame_count);
         let (sample, output) = sample_allocator(shared, || {
             backend
-                .warp_fuse_tile(&reader, (width, height), &transforms, rect, spp, LEVELS)
+                .warp_fuse_tile(
+                    &reader,
+                    (width, height),
+                    &TransformSlots::from(transforms.as_slice()),
+                    rect,
+                    rect,
+                    spp,
+                    FuseMethod::Laplacian {
+                        levels: LEVELS,
+                        range_projection: None,
+                    },
+                )
                 .expect("warp_fuse_tile must succeed")
         });
         assert_eq!(output.zmap.len(), (width * height) as usize);
@@ -508,13 +526,13 @@ impl TileReader for UnreadableReader {
 }
 
 #[test]
-fn a_rect_past_the_dispatch_limit_is_refused_by_every_entry_point() {
+fn a_rect_past_the_device_limit_is_refused_by_every_entry_point() {
     if focusforge_gpu::device::shared_device_or_skip().is_none() {
         return;
     }
     let backend = gpu_backend().expect("gpu backend");
     let spp = 3;
-    let side = backend.max_tile_size(spp) + 1;
+    let side = backend.max_tile_size(spp, levels_only(LEVELS)) + 1;
     let rect = Rect::new(0, 0, side, side);
     let transforms = non_identity_transforms(2);
     let reads_before = focusforge_gpu::transfer::readback_count();
@@ -540,10 +558,14 @@ fn a_rect_past_the_dispatch_limit_is_refused_by_every_entry_point() {
                 .warp_fuse_tile(
                     &UnreadableReader,
                     (side, side),
-                    &transforms,
+                    &TransformSlots::from(transforms.as_slice()),
+                    rect,
                     rect,
                     spp,
-                    LEVELS,
+                    FuseMethod::Laplacian {
+                        levels: LEVELS,
+                        range_projection: None,
+                    },
                 )
                 .err()
                 .map(|err| err.to_string()),
@@ -551,9 +573,13 @@ fn a_rect_past_the_dispatch_limit_is_refused_by_every_entry_point() {
     ];
     for (entry, refusal) in refusals {
         let message = refusal.unwrap_or_else(|| panic!("{entry} accepted a {side}x{side} rect"));
+        let shortfall = message
+            .split("; the adapter itself")
+            .next()
+            .expect("split yields at least one part");
         assert!(
-            message.contains("max_compute_workgroups_per_dimension"),
-            "{entry} must name the dispatch limit, got: {message}"
+            shortfall.contains("max_storage_buffer_binding_size"),
+            "{entry} must name the buffer limit it falls short of, got: {message}"
         );
     }
     assert_eq!(focusforge_gpu::transfer::readback_count(), reads_before);
@@ -588,7 +614,18 @@ fn identical_tiles_cost_identical_transfers_and_allocations() {
     for _ in 0..2 {
         let before = focusforge_core::timing::timing_snapshot().expect("accounting is enabled");
         backend
-            .warp_fuse_tile(&stack, (width, height), &transforms, rect, spp, LEVELS)
+            .warp_fuse_tile(
+                &stack,
+                (width, height),
+                &TransformSlots::from(transforms.as_slice()),
+                rect,
+                rect,
+                spp,
+                FuseMethod::Laplacian {
+                    levels: LEVELS,
+                    range_projection: None,
+                },
+            )
             .expect("warp_fuse_tile must succeed");
         let after = focusforge_core::timing::timing_snapshot().expect("accounting is enabled");
         for (stage, (then, now)) in stage_ns(&before).iter().zip(stage_ns(&after)).enumerate() {
@@ -606,14 +643,6 @@ fn identical_tiles_cost_identical_transfers_and_allocations() {
     let (submits, creations, uploads, readbacks) = deltas[0];
     assert!(submits > 0 && creations > 0 && uploads > 0);
     let pixels = u64::from(rect.width) * u64::from(rect.height);
-    let warped_frames = transforms
-        .iter()
-        .filter(|t| **t != Transform::identity())
-        .count() as u64;
-    assert!(
-        uploads >= 12 * pixels * warped_frames,
-        "{uploads} uploaded bytes do not cover the warp coordinates of {warped_frames} frames"
-    );
     let composite = focusforge_gpu::pack::packed_len(pixels as usize * spp as usize) as u64;
     assert_eq!(
         readbacks,
@@ -622,43 +651,53 @@ fn identical_tiles_cost_identical_transfers_and_allocations() {
     );
 }
 
-/// A warp uploads its source footprint, 12 bytes of coordinates per
-/// destination pixel and its 32-byte uniform, and nothing else.
+/// An affine warp uploads its source footprint, 24 bytes per destination row
+/// and its 48-byte uniform, and nothing else.
 #[test]
-fn a_warp_uploads_its_source_and_12_coordinate_bytes_per_pixel() {
+fn a_warp_uploads_its_source_and_per_row_coordinates() {
     let Some(_shared) = focusforge_gpu::device::shared_device_or_skip() else {
         return;
     };
     focusforge_core::timing::enable_trace_accounting();
     let backend = gpu_backend().expect("gpu backend");
-    let stack = TiffStack::open(common::mantis_512_dir()).expect("open mantis-512 fixture");
-    let (width, height) = stack.dimensions();
-    let spp = stack.header(0).samples_per_pixel;
-    let t = Transform::similarity(1.02, 0.03, 1.5, -1.0);
-    let dst = Rect::new(128, 128, 200, 200);
-    let read = match t
-        .source_footprint(dst, (width, height))
-        .expect("the footprint of an in-frame warp")
-    {
-        focusforge_core::align::SourceFootprint::Covers { read, .. } => read,
-        other => panic!("expected a covering footprint, got {other:?}"),
-    };
+    let (width, height, spp) = (400, 400, 3);
+    let samples = vec![0u16; (width * height * spp) as usize];
+    let stack = MemStack::new(width, height, spp, vec![samples]);
+    for (t, dst) in [
+        (
+            Transform::similarity(1.02, 0.03, 1.5, -1.0),
+            Rect::new(128, 128, 200, 200),
+        ),
+        (
+            Transform::translation(3.5, -2.25),
+            Rect::new(64, 64, 160, 96),
+        ),
+    ] {
+        let read = match t
+            .source_footprint(dst, (width, height))
+            .expect("the footprint of an in-frame warp")
+        {
+            focusforge_core::align::SourceFootprint::Covers { read, .. } => read,
+            other => panic!("expected a covering footprint, got {other:?}"),
+        };
 
-    let before = focusforge_core::timing::timing_snapshot().expect("accounting is enabled");
-    backend
-        .warp_tile(&stack, 0, (width, height), spp, dst, &t)
-        .expect("warp_tile must succeed");
-    let after = focusforge_core::timing::timing_snapshot().expect("accounting is enabled");
+        let before = focusforge_core::timing::timing_snapshot().expect("accounting is enabled");
+        backend
+            .warp_tile(&stack, 0, (width, height), spp, dst, &t)
+            .expect("warp_tile must succeed");
+        let after = focusforge_core::timing::timing_snapshot().expect("accounting is enabled");
 
-    let source =
-        focusforge_gpu::pack::packed_len(read.width as usize * read.height as usize * spp as usize)
-            as u64;
-    let coordinates = 12 * u64::from(dst.width) * u64::from(dst.height);
-    assert_eq!(
-        after.upload_bytes - before.upload_bytes,
-        source + coordinates + 32,
-        "a warp uploads the packed source ({source} B), coordinates ({coordinates} B) and a 32 B uniform"
-    );
+        let source = focusforge_gpu::pack::packed_len(
+            read.width as usize * read.height as usize * spp as usize,
+        ) as u64;
+        let rows = 24 * u64::from(dst.height);
+        assert_eq!(
+            after.upload_bytes - before.upload_bytes,
+            source + rows + 48,
+            "{dst:?}: a warp uploads the packed source ({source} B), row records ({rows} B) and \
+             a 48 B uniform"
+        );
+    }
 }
 
 /// One more frame in a warped 256x256 tile adds exactly one submit however
@@ -684,7 +723,18 @@ fn submits_per_frame_do_not_grow_with_pyramid_depth() {
             let transforms = non_identity_transforms(frame_count);
             let before = focusforge_core::timing::timing_snapshot().expect("accounting is enabled");
             backend
-                .warp_fuse_tile(&reader, (width, height), &transforms, rect, spp, levels)
+                .warp_fuse_tile(
+                    &reader,
+                    (width, height),
+                    &TransformSlots::from(transforms.as_slice()),
+                    rect,
+                    rect,
+                    spp,
+                    FuseMethod::Laplacian {
+                        levels,
+                        range_projection: None,
+                    },
+                )
                 .expect("warp_fuse_tile must succeed");
             let after = focusforge_core::timing::timing_snapshot().expect("accounting is enabled");
             (
@@ -802,11 +852,16 @@ fn frame_wait_keeps_the_tile_samples() {
                 &fuse_pipelines,
                 &stack,
                 frame,
-                &transforms,
+                &TransformSlots::from(transforms.as_slice()),
+                rect,
                 rect,
                 spp,
-                LEVELS,
+                FuseMethod::Laplacian {
+                    levels: LEVELS,
+                    range_projection: None,
+                },
                 wait_previous_frame,
+                0,
             )
             .expect("warp_fuse_tile_gpu must succeed")
         };
@@ -814,4 +869,353 @@ fn frame_wait_keeps_the_tile_samples() {
         assert_eq!(waited.tile.samples, free.tile.samples, "{case} composite");
         assert_eq!(waited.zmap, free.zmap, "{case} Z-Map");
     }
+}
+
+/// The frame the matrix plans its tile sides over, as the 45 MP baseline.
+const MATRIX_FRAME: (u32, u32) = (8192, 5464);
+const MATRIX_SPP: u32 = 3;
+/// The side of the 512 px fixture the matrix always includes.
+const FIXTURE_SIDE: u32 = 512;
+
+/// A method of the matrix: the registered algorithm and the parameters its
+/// `FuseMethod` and tile support come from.
+struct Variant {
+    label: &'static str,
+    algorithm: &'static str,
+    cfg: ParamValues,
+}
+
+fn matrix_variants() -> Vec<Variant> {
+    let laplacian = |range_projection: bool| {
+        let mut cfg = ParamValues::new();
+        cfg.insert("levels".to_string(), ParamValue::Int(LEVELS as i64));
+        if range_projection {
+            cfg.insert("range-projection".to_string(), ParamValue::Bool(true));
+        }
+        cfg
+    };
+    vec![
+        Variant {
+            label: "laplacian",
+            algorithm: "laplacian",
+            cfg: laplacian(false),
+        },
+        Variant {
+            label: "laplacian+range-projection",
+            algorithm: "laplacian",
+            cfg: laplacian(true),
+        },
+        Variant {
+            label: "weighted-average",
+            algorithm: "weighted-average",
+            cfg: ParamValues::new(),
+        },
+        Variant {
+            label: "depth-map",
+            algorithm: "depth-map",
+            cfg: ParamValues::new(),
+        },
+    ]
+}
+
+/// The tile sides the planner picks over [`MATRIX_FRAME`] for `method`, on an
+/// integrated and on a discrete adapter: the same arithmetic as
+/// `plan_tile_size` with a host budget that never binds. The integrated side
+/// reads the gate at its cap; the discrete side reads the device term of
+/// `backend`, the running adapter, and a warped run keeps the host's threads
+/// as workers.
+fn planned_sides(
+    algorithm: &dyn StackAlgorithm,
+    cfg: &ParamValues,
+    method: FuseMethod,
+    warped: bool,
+    backend: &GpuBackend,
+) -> (u32, u32) {
+    let limits = wgpu::Limits::downlevel_defaults();
+    let cap = max_tile_side(
+        MATRIX_SPP,
+        projects_range(method),
+        limits.max_storage_buffer_binding_size,
+        limits.max_buffer_size,
+    );
+    let mut options = TileSchedulerOptions::new(scratch_base("planned_sides"));
+    options.budget = HostBudget::explicit(20 << 30);
+    options.apply_support(algorithm.tile_support(cfg));
+    let host_bytes = |side: u32| {
+        let mut at = options.clone();
+        at.tile_size = side;
+        at.tile_bytes(&UnreadableReader, MATRIX_FRAME, MATRIX_SPP)
+    };
+    // The planner's hint holds one transform when warped and none otherwise.
+    let hint = [Transform::translation(1.0, 0.0)];
+    let hint_frames = usize::from(warped);
+    let model = |side: u32| {
+        tile_bytes(
+            side.min(MATRIX_FRAME.0),
+            side.min(MATRIX_FRAME.1),
+            MATRIX_SPP,
+            method,
+            warped,
+            hint_frames,
+            SampleFormat::U16,
+        )
+    };
+    let gate = gate_bytes(INTEGRATED_BUDGET_CAP_BYTES, true);
+    let integrated =
+        options.device_derived_tile_size(MATRIX_FRAME, cap, None, host_bytes, |side| {
+            (gate / permit_bytes(model(side), warped, true).max(1)) as usize
+        });
+    let workers =
+        warped.then(|| std::thread::available_parallelism().map_or(1, |threads| threads.get()));
+    let discrete =
+        options.device_derived_tile_size(MATRIX_FRAME, cap, workers, host_bytes, |side| {
+            backend
+                .device_tiles_in_flight(
+                    side.min(MATRIX_FRAME.0),
+                    side.min(MATRIX_FRAME.1),
+                    MATRIX_SPP,
+                    method,
+                    if warped { &hint } else { &[] },
+                    SampleFormat::U16,
+                )
+                .unwrap_or(0)
+        });
+    (integrated, discrete)
+}
+
+/// Whether `model` is within the upper bound of a cell that peaks at
+/// `allocated`: 1.25 x allocated, except two documented bounds. A tile under
+/// 4 MiB may sit 1 MiB above (the models' constant slack dominates it), and an
+/// unwarped range-projection tile on a discrete adapter may sit 1.28 x above
+/// (one 8 B/px buffer of the projection is freed before the readback peak
+/// there, which the per-frame wait does not prevent).
+fn within_upper_bound(model: u64, allocated: u64, projection_unwarped_on_discrete: bool) -> bool {
+    if allocated < 4 << 20 && model <= allocated + (1 << 20) {
+        return true;
+    }
+    let (num, den) = if projection_unwarped_on_discrete {
+        (128, 100)
+    } else {
+        (5, 4)
+    };
+    model * den <= allocated * num
+}
+
+/// Whether a missing allocator report fails the run: it does when the GPU is
+/// required and the backend is one whose allocator always reports.
+fn missing_report_fails(gpu_required: bool, backend: &str) -> bool {
+    gpu_required && matches!(backend, "Vulkan" | "Dx12")
+}
+
+#[test]
+fn the_matrix_bounds_are_the_band_and_its_two_documented_exceptions() {
+    let big = 100_000_000;
+    assert!(within_upper_bound(big * 5 / 4, big, false));
+    assert!(!within_upper_bound(big * 5 / 4 + 1, big, false), "1.25 x");
+    assert!(within_upper_bound(big * 128 / 100, big, true));
+    assert!(
+        !within_upper_bound(big * 128 / 100 + 1, big, true),
+        "1.28 x"
+    );
+    let small = 1_300_000;
+    assert!(within_upper_bound(small + (1 << 20), small, false));
+    assert!(!within_upper_bound(small + (1 << 20) + 1, small, false));
+    let large = 4 << 20;
+    assert!(!within_upper_bound(large + (1 << 20) + 1, large, false));
+}
+
+#[test]
+fn a_missing_allocator_report_fails_only_a_required_vulkan_or_dx12_run() {
+    assert!(missing_report_fails(true, "Vulkan"));
+    assert!(missing_report_fails(true, "Dx12"));
+    assert!(!missing_report_fails(true, "Metal"), "Metal has no report");
+    assert!(!missing_report_fails(true, "Gl"), "Gl has no report");
+    assert!(
+        !missing_report_fails(false, "Vulkan"),
+        "an optional run skips"
+    );
+}
+
+/// The device byte model brackets the allocator's peak delta for every method,
+/// warped and unwarped, at every planned side and at 512 px, square and as the
+/// plan's bottom-right edge rect: allocated <= model <= 1.25 x allocated, with
+/// the two exceptions of `within_upper_bound`. The per-frame wait is on; a
+/// discrete adapter's no-wait peak is printed only.
+/// Figures are device-wide: run it alone (`--test-threads=1`).
+#[test]
+fn device_byte_model_matches_the_allocator_for_every_method() {
+    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+        return;
+    };
+    let backend_name = &shared.info().backend;
+    if shared.device().generate_allocator_report().is_none() {
+        let set = |name: &str, value: &str| std::env::var(name).is_ok_and(|v| v == value);
+        let required = set("FF_REQUIRE_GPU", "1") || set("NEXTEST_PROFILE", "gpu");
+        assert!(
+            !missing_report_fails(required, backend_name),
+            "the {backend_name} adapter returned no allocator report"
+        );
+        println!("SKIP: the {backend_name} backend has no allocator report");
+        return;
+    }
+    let backend = gpu_backend().expect("gpu backend");
+    let integrated = shared.adapter().get_info().device_type == wgpu::DeviceType::IntegratedGpu;
+    println!("adapter: {} (integrated={integrated})", shared.info());
+
+    struct Cell {
+        variant: &'static str,
+        method: FuseMethod,
+        warped: bool,
+        side: u32,
+        shape: &'static str,
+        rect: Rect,
+    }
+    let mut cells = Vec::new();
+    for variant in matrix_variants() {
+        let algorithm = find_stack(variant.algorithm).expect("a registered stacking algorithm");
+        let method = algorithm
+            .device_method(&variant.cfg)
+            .expect("the algorithm has a device method");
+        let support = algorithm.tile_support(&variant.cfg);
+        for warped in [true, false] {
+            let (integrated_side, discrete_side) =
+                planned_sides(algorithm, &variant.cfg, method, warped, backend);
+            let planned = if integrated {
+                integrated_side
+            } else {
+                discrete_side
+            };
+            let mut options = TileSchedulerOptions::new(scratch_base("plan_cross_check"));
+            options.budget = HostBudget::explicit(20 << 30);
+            options.apply_support(support);
+            let from_planner = plan_tile_size(
+                &options,
+                None,
+                &UnreadableReader,
+                MATRIX_FRAME,
+                MATRIX_SPP,
+                warped,
+                Some((backend, method)),
+            );
+            assert_eq!(
+                from_planner.size, planned,
+                "{} warped={warped}: plan_tile_size picks {} px on this adapter, the matrix's \
+                 side helper {planned} px",
+                variant.label, from_planner.size
+            );
+            let sides: BTreeSet<u32> = [integrated_side, discrete_side, FIXTURE_SIDE].into();
+            for side in sides {
+                let edge = TilePlan::new(MATRIX_FRAME.0, MATRIX_FRAME.1, side, support)
+                    .expect("the planned side has an interior")
+                    .tiles()
+                    .last()
+                    .expect("a plan has a tile")
+                    .read();
+                for (shape, width, height) in [
+                    ("square", side.min(MATRIX_FRAME.0), side.min(MATRIX_FRAME.1)),
+                    ("edge", edge.width, edge.height),
+                ] {
+                    cells.push(Cell {
+                        variant: variant.label,
+                        method,
+                        warped,
+                        side,
+                        shape,
+                        rect: Rect::new(0, 0, width, height),
+                    });
+                }
+            }
+        }
+    }
+
+    let canvas_width = cells.iter().map(|c| c.rect.width).max().expect("cells");
+    let canvas_height = cells.iter().map(|c| c.rect.height).max().expect("cells");
+    let frames = common::repeating_mantis(&[0, 2, 4, 5], canvas_width, canvas_height);
+    let warp_pipelines = focusforge_gpu::warp::WarpPipelines::new();
+    let fuse_pipelines = focusforge_gpu::fuse::FusionPipelines::new();
+
+    let mut outside = Vec::new();
+    let mut worst_ratio = BTreeMap::<&str, f64>::new();
+    for cell in &cells {
+        let transforms = if cell.warped {
+            non_identity_transforms(frames.frames.len())
+        } else {
+            vec![Transform::identity(); frames.frames.len()]
+        };
+        let run = |wait_previous_frame: bool| {
+            let (sample, output) = sample_allocator(shared, || {
+                focusforge_gpu::stack_tile::warp_fuse_tile_gpu::<u16>(
+                    shared,
+                    &warp_pipelines,
+                    &fuse_pipelines,
+                    &frames,
+                    (canvas_width, canvas_height),
+                    &TransformSlots::from(transforms.as_slice()),
+                    cell.rect,
+                    cell.rect,
+                    MATRIX_SPP,
+                    cell.method,
+                    wait_previous_frame,
+                    0,
+                )
+                .expect("warp_fuse_tile_gpu must succeed")
+            });
+            assert_eq!(
+                output.zmap.len(),
+                (cell.rect.width * cell.rect.height) as usize
+            );
+            let sample = sample.expect("the allocator report is present");
+            (
+                sample.peak.saturating_sub(sample.baseline),
+                sample
+                    .reserved_peak
+                    .saturating_sub(sample.reserved_baseline),
+            )
+        };
+        let model = tile_bytes(
+            cell.rect.width,
+            cell.rect.height,
+            MATRIX_SPP,
+            cell.method,
+            cell.warped,
+            frames.frames.len(),
+            SampleFormat::U16,
+        );
+        let projection_unwarped_on_discrete =
+            !integrated && !cell.warped && projects_range(cell.method);
+        let (mut allocated, mut reserved) = run(true);
+        // A pair freed early lowers one run's peak: the largest of three counts.
+        for _ in 0..2 {
+            if within_upper_bound(model, allocated, projection_unwarped_on_discrete) {
+                break;
+            }
+            let (again, again_reserved) = run(true);
+            allocated = allocated.max(again);
+            reserved = reserved.max(again_reserved);
+        }
+        let no_wait = (!integrated).then(|| run(false).0);
+        let ratio = model as f64 / allocated as f64;
+        println!(
+            "cell {} warped={} side={} {} {}x{}: model={model} allocated={allocated} \
+             reserved={reserved} model/allocated={ratio:.3} no_wait_allocated={no_wait:?}",
+            cell.variant, cell.warped, cell.side, cell.shape, cell.rect.width, cell.rect.height
+        );
+        let worst = worst_ratio.entry(cell.variant).or_insert(0.0);
+        *worst = worst.max(ratio);
+        if allocated > model
+            || !within_upper_bound(model, allocated, projection_unwarped_on_discrete)
+        {
+            outside.push(format!(
+                "{} warped={} side={} {} {}x{}: model {model} B, allocated {allocated} B \
+                 (model/allocated {ratio:.3})",
+                cell.variant, cell.warped, cell.side, cell.shape, cell.rect.width, cell.rect.height
+            ));
+        }
+    }
+    println!("highest model/allocated per variant: {worst_ratio:?}");
+    assert!(
+        outside.is_empty(),
+        "cells outside the band (allocated <= model, upper bound per `within_upper_bound`):\n{}",
+        outside.join("\n")
+    );
 }

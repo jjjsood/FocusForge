@@ -4,16 +4,35 @@
 // a control. `accent` draws it in the accent colour.
 
 import { Theme } from "../theme.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFRowText inherits Text {
     in property <bool> muted: false;
     in property <bool> accent: false;
     // A line of explanation under a row: muted, in the body weight.
     in property <bool> hint: false;
+    // A time or a source line: muted, in the caption type.
+    in property <bool> caption: false;
+    // A row's own name: the emphasis type, semibold.
+    in property <bool> name: false;
+    // Shown after the pointer rests on the text; empty shows nothing.
+    in property <string> tooltip: "";
+    // How far the text's unwrapped width exceeds its box; 0 when it fits or wraps.
+    @testable out property <length> text-overflow: root.wrap == TextWrap.no-wrap ? max(0px, root.preferred-width - root.width) : 0px;
+    // How far the middle of the text lies below the middle of the box; 0 when centred.
+    @testable out property <length> centre-offset: root.vertical-alignment == TextVerticalAlignment.top ? (root.preferred-height - root.height) / 2
+        : root.vertical-alignment == TextVerticalAlignment.bottom ? (root.height - root.preferred-height) / 2 : 0px;
 
     color: root.accent ? Theme.accent-default
-        : (root.muted || root.hint) ? Theme.text-muted : Theme.text-primary;
-    font-size: Theme.text-value.size;
-    font-weight: root.hint ? Theme.text-body.weight : Theme.text-value.weight;
+        : (root.muted || root.hint || root.caption) ? Theme.text-muted : Theme.text-primary;
+    font-size: root.name ? Theme.text-emphasis-strong.size
+        : root.caption ? Theme.text-caption.size : Theme.text-value.size;
+    font-weight: root.name ? Theme.text-emphasis-strong.weight
+        : root.caption ? Theme.text-caption.weight
+        : root.hint ? Theme.text-body.weight : Theme.text-value.weight;
     vertical-alignment: center;
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
+    }
 }

@@ -781,7 +781,32 @@ pub(crate) fn build_reusing<S: Sample>(
     spare: Option<Pyramid>,
     scratch: &mut Vec<f32>,
 ) -> Result<Pyramid, PyramidError> {
-    check_buffer(samples.len(), width, height, samples_per_pixel)?;
+    build_reusing_with(
+        samples.len(),
+        width,
+        height,
+        samples_per_pixel,
+        levels,
+        spare,
+        scratch,
+        |data| data.extend(samples.iter().map(|&s| s.widen())),
+    )
+}
+
+/// [`build_reusing`] over `sample_count` samples that `widen` writes, widened,
+/// into the emptied base buffer it is handed.
+#[expect(clippy::too_many_arguments, reason = "build_reusing's, plus the widen")]
+pub(crate) fn build_reusing_with(
+    sample_count: usize,
+    width: u32,
+    height: u32,
+    samples_per_pixel: u32,
+    levels: u32,
+    spare: Option<Pyramid>,
+    scratch: &mut Vec<f32>,
+    widen: impl FnOnce(&mut Vec<f32>),
+) -> Result<Pyramid, PyramidError> {
+    check_buffer(sample_count, width, height, samples_per_pixel)?;
     let mut pool: Vec<Vec<f32>> = spare
         .into_iter()
         .flat_map(|p| {
@@ -794,7 +819,7 @@ pub(crate) fn build_reusing<S: Sample>(
     pool.reverse();
     let mut data = pool.pop().unwrap_or_default();
     data.clear();
-    data.extend(samples.iter().map(|&s| s.widen()));
+    widen(&mut data);
     let base = Plane {
         width,
         height,

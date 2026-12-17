@@ -66,7 +66,8 @@ fn only_an_unconfirmed_device_call_panic_is_reported() {
 
 fn raise_three_panics(data_dir: PathBuf) {
     focusforge_diagnostics::init(&focusforge_diagnostics::Options {
-        data_dir: Some(data_dir),
+        log_dir: Some(focusforge_diagnostics::log_dir(&data_dir)),
+        crash_dir: Some(focusforge_diagnostics::crash_dir(&data_dir)),
         verbosity: 0,
     });
 

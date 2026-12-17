@@ -21,10 +21,10 @@ use focusforge_gui::{
 use slint::ComponentHandle;
 use slint::platform::{PointerEventButton, WindowEvent};
 
-/// `tabs-region` in a strip `window` wide: less the 47 px projects slot,
-/// the 105 px window glyphs and the 32 px cluster gap.
+/// `tabs-region` in a strip `window` wide: less the 44 px projects slot,
+/// the 108 px window glyphs and the 32 px cluster gap.
 fn region(window: f32) -> f32 {
-    window - 47.0 - 105.0 - 32.0
+    window - 44.0 - 108.0 - 32.0
 }
 
 /// Advances mock time past `Theme.motion-fast` (150 ms), so a rendered
@@ -76,7 +76,7 @@ fn no_overflow_pins_the_offset_to_zero() {
 #[test]
 fn min_stop_puts_the_first_tab_flush_left() {
     let viewport = tab_viewport_width(10, region(1440.0));
-    let s = clamp_scroll(-228.0, tab_content_width(10), viewport);
+    let s = clamp_scroll(-TAB_PITCH, tab_content_width(10), viewport);
     assert_eq!(s, 0.0);
     assert_eq!(tab_edges_in_viewport(0, s).0, 0.0);
 }
@@ -185,7 +185,10 @@ fn scroll_into_view_is_minimal_and_exact() {
     assert_eq!(tab_edges_in_viewport(2, s).0, 0.0);
 
     assert_eq!(tab_scroll_into_view(max, 0, count, viewport), 0.0);
-    assert_eq!(tab_scroll_into_view(228.0, 3, count, viewport), 228.0);
+    assert_eq!(
+        tab_scroll_into_view(TAB_PITCH, 3, count, viewport),
+        TAB_PITCH
+    );
 }
 
 fn click(app: &focusforge_gui::AppWindow, x: f32, y: f32) {
@@ -236,7 +239,7 @@ fn overflow_layout_matches_the_arithmetic_and_arrows_click() {
     app.global::<Shell>().set_tabs_overflow(true);
     app.global::<Shell>().set_can_scroll_left(true);
     app.global::<Shell>().set_can_scroll_right(true);
-    app.global::<Shell>().set_tab_scroll_x(228.0);
+    app.global::<Shell>().set_tab_scroll_x(TAB_PITCH);
 
     let (region_x, ..) = rect(&app, "FFTabStrip::tabs-region");
     let (vx, _, vw, _) = rect(&app, "FFTabStrip::tabs-viewport");
@@ -250,8 +253,8 @@ fn overflow_layout_matches_the_arithmetic_and_arrows_click() {
     assert_eq!(px, rx + rw + STRIP_BOX_GAP);
     assert_eq!(px + pw, region_x + r);
 
-    // Ten tabs at both hard stops: the same 4 px gap separates the left
-    // arrow from the first tab and the last tab from the right arrow.
+    // Ten tabs at both hard stops: the same `STRIP_BOX_GAP` separates the
+    // left arrow from the first tab and the last tab from the right arrow.
     let tabs: Vec<focusforge_gui::ProjectTabView> = (0..10)
         .map(|i| focusforge_gui::ProjectTabView {
             title: format!("tab {i}").into(),
@@ -282,7 +285,7 @@ fn overflow_layout_matches_the_arithmetic_and_arrows_click() {
     app.global::<Shell>().set_tab_scroll_x(max);
     settle_scroll_animation();
     assert_eq!(tab_x(9) + TAB_WIDTH + STRIP_BOX_GAP, rx);
-    app.global::<Shell>().set_tab_scroll_x(228.0);
+    app.global::<Shell>().set_tab_scroll_x(TAB_PITCH);
 
     let (x, y, w, h) = rect(&app, "FFTabStrip::right-arrow");
     click(&app, x + w / 2.0, y + h / 2.0);

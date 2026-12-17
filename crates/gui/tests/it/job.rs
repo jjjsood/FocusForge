@@ -28,6 +28,9 @@ use focusforge_core::zmap::{ZMapInfo, ZMapWriter};
 use focusforge_gui::canvas::CanvasFeed;
 use focusforge_gui::input_map::{Button, Modifiers, PointerKind};
 use focusforge_gui::job;
+use focusforge_gui::notifications::Notification;
+use focusforge_gui::picker::DialogWords;
+use focusforge_gui::texts::{Text, TextKey, english, english_phrases};
 use focusforge_gui::viewport::PaneRect;
 use focusforge_gui::{
     AppController, ChromeKey, GuardSecondary, OpenOutcome, SaveAsk, ShellEvent, ShellMode,
@@ -183,7 +186,7 @@ fn no_align_request(label: &str, frame_count: usize) -> FuseRequest {
 struct PhaseAtStage {
     inner: job::GuiObserver,
     at_prepare: Mutex<Option<job::Phase>>,
-    at_align: Mutex<Option<String>>,
+    at_align: Mutex<Option<Text>>,
 }
 
 impl PhaseAtStage {
@@ -319,7 +322,7 @@ fn align_stage_text(request: &FuseRequest) -> (String, String) {
         .unwrap()
         .clone()
         .expect("an aligned run announces its align stage");
-    (text, report.align_source.clone())
+    (english(&text), report.align_source.clone())
 }
 
 /// `no_align_request` with `dummy-align`, sealing to `name` so a repeat run
@@ -486,7 +489,7 @@ fn wait_until_fusing(controller: &AppController) {
     let start = Instant::now();
     let mut left_fusing = false;
     loop {
-        let fusing = controller.job_view().stage_word == "Fusing";
+        let fusing = controller.job_view().stage_word == Text::new(TextKey::PhaseFusing);
         left_fusing |= !fusing;
         if fusing && (left_fusing || start.elapsed() > Duration::from_secs(1)) {
             return;
@@ -653,7 +656,7 @@ fn pause_during_alignment_holds_align_progress() {
 
     let start = Instant::now();
     while !(controller.job_view().state == job::RunState::Running
-        && controller.job_view().stage_word == "Aligning")
+        && controller.job_view().stage_word == Text::new(TextKey::PhaseAligning))
     {
         assert!(
             start.elapsed() < Duration::from_secs(60),
@@ -678,7 +681,7 @@ fn pause_during_alignment_holds_align_progress() {
     // view after resume reads the progress the hold froze, which must still
     // be the align stage's.
     assert_eq!(
-        controller.job_view().stage_word,
+        english(&controller.job_view().stage_word),
         "Aligning",
         "the hold must have landed in the align stage"
     );
@@ -865,7 +868,8 @@ fn a_parked_run_makes_quit_ask() {
     let copy = controller
         .pending_quit_copy()
         .expect("an undecided run is unsaved work");
-    assert!(copy.body.starts_with("1 project"), "{}", copy.body);
+    let body = english_phrases(&copy.body);
+    assert!(body.starts_with("1 project"), "{body}");
 }
 
 #[test]
@@ -905,6 +909,7 @@ fn failure_is_reported_and_retryable() {
 fn run_disk_space_refusal_is_shown() {
     let shortfall = |path: &str, needed, free| pipeline::VolumeShortfall {
         path: PathBuf::from(path),
+        dirs: vec![PathBuf::from(path)],
         needed,
         free,
     };
@@ -932,7 +937,10 @@ fn run_disk_space_refusal_is_shown() {
     ] {
         let operation = job::FailedOperation::from(&error);
         assert_eq!(operation, job::FailedOperation::Setup);
-        assert_eq!(operation.summary(), "Setup failed");
+        assert_eq!(
+            focusforge_gui::texts::english(&operation.summary()),
+            "Setup failed"
+        );
         let text = error.to_string();
         for want in wanted {
             assert!(text.contains(want), "{want:?} missing from {text}");
@@ -959,7 +967,7 @@ fn failure_summary_names_the_failed_operation() {
             "synthetic alignment failure".to_string(),
         ));
         alignment_operation = operation;
-        alignment_summary = operation.summary();
+        alignment_summary = focusforge_gui::texts::english(&operation.summary());
         assert_eq!(alignment_operation, job::FailedOperation::Alignment);
     }
 
@@ -987,9 +995,12 @@ fn failure_summary_names_the_failed_operation() {
             .notifications()
             .last()
             .expect("the failed run must append a notification");
-        assert!(notification.message.ends_with(&message));
-        assert_eq!(notification.title, "Setup failed");
-        setup_summary = "Setup failed";
+        assert_eq!(notification.detail.as_deref(), Some(message.as_str()));
+        assert_eq!(
+            focusforge_gui::texts::english(&notification.title),
+            "Setup failed"
+        );
+        setup_summary = "Setup failed".to_string();
     }
 
     let fusion_summary;
@@ -1009,7 +1020,7 @@ fn failure_summary_names_the_failed_operation() {
             .notifications()
             .last()
             .expect("the failed run must append a notification");
-        assert!(notification.message.ends_with(&message));
+        assert_eq!(notification.detail.as_deref(), Some(message.as_str()));
         // The staging directory is made after preparation and alignment, but
         // before the fuse stage is announced, so the phase the last progress
         // sample names (Preparing, Aligning or Fusing) depends on whether the
@@ -1020,13 +1031,14 @@ fn failure_summary_names_the_failed_operation() {
             .iter()
             .find(|card| card.kind == "failed")
             .expect("the failed run must leave a failed card");
-        let title = match card.stage.as_str() {
-            "FAILED WHILE PREPARING" => "Preparing failed",
-            "FAILED WHILE FUSING" => "Fusing failed",
+        let stage = english(card.stage.as_ref().expect("a failed card names its stage"));
+        let title = match stage.as_str() {
+            "Failed while preparing" => "Preparing failed",
+            "Failed while fusing" => "Fusing failed",
             other => panic!("a staging failure must read as preparing or fusing, got {other:?}"),
         };
-        assert_eq!(notification.title, title);
-        fusion_summary = title;
+        assert_eq!(focusforge_gui::texts::english(&notification.title), title);
+        fusion_summary = title.to_string();
     }
 
     let mut summaries = vec![alignment_summary, setup_summary, fusion_summary];
@@ -1057,17 +1069,14 @@ fn a_failed_run_names_the_damaged_file_first() {
         .notifications()
         .last()
         .expect("the failed run must append a notification");
-    let (lead, rest) = record
-        .message
-        .split_once('\n')
-        .expect("the record is a lead line, then the raw error");
+    let lead = focusforge_gui::texts::english(&record.message);
     assert_eq!(lead, "03.tif can't be read. It may be damaged or changed.");
     for banned in ["IFD", "tag", "/"] {
         assert!(!lead.contains(banned), "{banned:?} in {lead:?}");
     }
-    assert_eq!(rest, raw);
+    assert_eq!(record.detail.as_ref(), Some(&raw), "the raw error follows");
     let cards = controller.project_cards();
-    assert_eq!(cards[0].reason, raw);
+    assert_eq!(cards[0].reason, Some(Text::plain(raw)));
 }
 
 /// A worker that stops without a pipeline error names no file; its record
@@ -1082,6 +1091,7 @@ fn a_stopped_worker_failure_reads_plainly() {
         Err(Box::new("worker panic")),
         &frames,
         &job::GuiObserver::default(),
+        Path::new("/work"),
     );
     assert_eq!(settled.failed_file, None);
     let operation = settled
@@ -1091,10 +1101,177 @@ fn a_stopped_worker_failure_reads_plainly() {
         operation,
         job::Phase::Fusing,
         settled.failed_file.as_deref(),
+        settled.disk_full,
     );
-    assert_eq!(copy.lead, "The run stopped while fusing.");
-    assert_eq!(copy.title, "Fusing failed");
-    assert_eq!(copy.stage, "FAILED WHILE FUSING");
+    assert_eq!(
+        focusforge_gui::texts::english(&copy.lead),
+        "The run stopped while fusing."
+    );
+    assert_eq!(focusforge_gui::texts::english(&copy.title), "Fusing failed");
+    assert_eq!(english(&copy.stage), "Failed while fusing");
+}
+
+/// A run that fails with `error`, settled against the scratch root `/work`.
+fn settled_failure(error: pipeline::PipelineError) -> job::Settled {
+    job::settle(
+        Ok(Err(error)),
+        &[],
+        &job::GuiObserver::default(),
+        Path::new("/work"),
+    )
+}
+
+/// A full disk anywhere in the error's source chain leads the failure with the
+/// working folder's disk, and a refusal reads the same texts as before.
+// tier: synthetic; layer: GUI controller
+#[test]
+fn settle_disk_full() {
+    use focusforge_core::job::ResumeError;
+    use focusforge_core::tile::TileError;
+    use std::io::{Error, ErrorKind};
+
+    let io = |kind| Error::new(kind, "device is full");
+    let wrapped = |kind| -> [(&str, pipeline::PipelineError); 3] {
+        [
+            (
+                "Io",
+                pipeline::PipelineError::Io {
+                    text: "device is full".into(),
+                    source: io(kind),
+                },
+            ),
+            (
+                "Resume",
+                pipeline::PipelineError::Resume(ResumeError::Io {
+                    path: PathBuf::from("/work/resume"),
+                    source: io(kind),
+                }),
+            ),
+            (
+                "Tile(Scratch)",
+                pipeline::PipelineError::Tile(TileError::Scratch {
+                    path: PathBuf::from("/work/tiles"),
+                    source: io(kind),
+                }),
+            ),
+        ]
+    };
+    for (name, error) in wrapped(ErrorKind::StorageFull) {
+        let text = error.to_string();
+        let settled = settled_failure(error);
+        assert!(settled.disk_full, "{name}: the full disk is found");
+        assert!(settled.disk_trouble(), "{name}");
+        assert_eq!(
+            settled.state,
+            job::RunState::Failed(text),
+            "{name}: the raw text is unchanged"
+        );
+        let operation = settled
+            .operation
+            .expect("a failed settle names its operation");
+        let copy = job::failure_copy(operation, job::Phase::Fusing, None, settled.disk_full);
+        assert_eq!(
+            english(&copy.lead),
+            "The disk that holds the working folder is full.",
+            "{name}"
+        );
+        assert_eq!(english(&copy.title), "Fusing failed", "{name}: title stays");
+    }
+    for (name, error) in wrapped(ErrorKind::PermissionDenied) {
+        let settled = settled_failure(error);
+        assert!(!settled.disk_full, "{name}: another kind is no full disk");
+        assert!(!settled.disk_trouble(), "{name}");
+        let copy = job::failure_copy(
+            settled
+                .operation
+                .expect("a failed settle names its operation"),
+            job::Phase::Fusing,
+            None,
+            settled.disk_full,
+        );
+        assert_eq!(
+            english(&copy.lead),
+            "The run stopped while fusing.",
+            "{name}"
+        );
+    }
+    let io_text = pipeline::PipelineError::Io {
+        text: "creating /x: nope".into(),
+        source: io(ErrorKind::PermissionDenied),
+    }
+    .to_string();
+    assert_eq!(io_text, "creating /x: nope", "the Io text is its own");
+}
+
+/// The working folder's action goes where the working folder is short and
+/// nowhere else: a refusal lists the folder in its shortfall's `dirs`.
+// tier: synthetic; layer: GUI controller
+#[test]
+fn disk_space_action() {
+    let shortfall = |path: &str, dirs: &[&str]| pipeline::VolumeShortfall {
+        path: PathBuf::from(path),
+        dirs: dirs.iter().map(PathBuf::from).collect(),
+        needed: 10,
+        free: 1,
+    };
+    let refused = |shortfalls| settled_failure(pipeline::PipelineError::DiskSpace(shortfalls));
+
+    let one_volume = refused(vec![shortfall("/work", &["/work", "/out"])]);
+    assert!(
+        one_volume.working_folder_short && one_volume.disk_trouble(),
+        "scratch and output on one volume"
+    );
+    let two_volumes = refused(vec![
+        shortfall("/out", &["/out"]),
+        shortfall("/work", &["/work"]),
+    ]);
+    assert!(
+        two_volumes.working_folder_short,
+        "scratch on its own volume"
+    );
+    let output_only = refused(vec![shortfall("/out", &["/out"])]);
+    assert!(
+        !output_only.working_folder_short && !output_only.disk_trouble(),
+        "the output volume alone is not the working folder"
+    );
+    let sibling = refused(vec![shortfall("/", &["/workshop"])]);
+    assert!(
+        !sibling.working_folder_short,
+        "a name that merely starts with it"
+    );
+    let other = settled_failure(pipeline::PipelineError::Input("bad".into()));
+    assert!(!other.working_folder_short && !other.disk_full && !other.disk_trouble());
+    let unanswered = settled_failure(pipeline::PipelineError::DiskSpaceQuery {
+        path: PathBuf::from("/work"),
+        source: std::io::Error::other("no answer"),
+    });
+    assert!(
+        !unanswered.disk_trouble(),
+        "an unanswered query is no shortage"
+    );
+
+    // The window: a refused run's record carries the action (the developed
+    // store's low-space record is checked in
+    // `raw_store_without_disk_space_falls_back_to_develop`).
+    let mut controller = controller_with_frames("disk_space_action", 2);
+    controller.set_free_space_probe_for_test(Arc::new(|_| {
+        Ok(pipeline::VolumeSpace {
+            volume: "work".into(),
+            free: 0,
+        })
+    }));
+    assert!(controller.start_fuse());
+    common::wait_for_settle(&mut controller, Duration::from_secs(60));
+    let record = controller
+        .notifications()
+        .iter()
+        .find(|n| n.kind == focusforge_gui::notifications::Kind::Failure)
+        .expect("the refused run leaves a failure record");
+    assert_eq!(
+        record.action,
+        Some(focusforge_gui::notifications::NotificationAction::ChangeWorkingFolder)
+    );
+    assert_eq!(english(&record.title), "Setup failed");
 }
 
 #[test]
@@ -1219,13 +1396,16 @@ fn align_progress_text_counts_frames() {
 
     let three_of_eight = align_progress(3, 8);
     assert_eq!(
-        progress_text(&RunState::Running, Some(&three_of_eight)),
+        english(&progress_text(&RunState::Running, Some(&three_of_eight))),
         "3 of 8"
     );
 
     let forty_two_of_sixty_one = align_progress(42, 61);
     assert_eq!(
-        progress_text(&RunState::Running, Some(&forty_two_of_sixty_one)),
+        english(&progress_text(
+            &RunState::Running,
+            Some(&forty_two_of_sixty_one)
+        )),
         "42 of 61"
     );
 }
@@ -1245,7 +1425,10 @@ fn fuse_progress_text_is_the_percent_of_tiles_fused() {
         (11, 10, ""),
     ] {
         assert_eq!(
-            progress_text(&RunState::Running, Some(&fuse_progress(done, total))),
+            english(&progress_text(
+                &RunState::Running,
+                Some(&fuse_progress(done, total))
+            )),
             expected,
             "a running fuse snapshot at {done}/{total}"
         );
@@ -1263,7 +1446,7 @@ fn fuse_progress_text_is_the_percent_of_tiles_fused() {
         },
     ] {
         assert_eq!(
-            progress_text(&state, Some(&fuse_progress(4, 10))),
+            english(&progress_text(&state, Some(&fuse_progress(4, 10)))),
             "",
             "a mid-fuse snapshot must render no count in {state:?}"
         );
@@ -1275,7 +1458,47 @@ fn write_progress_text_is_the_name_only() {
     use focusforge_gui::job::{RunState, progress_text};
 
     let writing = fuse_progress(10, 10);
-    assert_eq!(progress_text(&RunState::Running, Some(&writing)), "");
+    assert_eq!(
+        english(&progress_text(&RunState::Running, Some(&writing))),
+        ""
+    );
+}
+
+#[test]
+fn the_phase_line_and_the_cancelled_stage_are_keys() {
+    use TextKey::*;
+    use focusforge_gui::job::{Phase, RunState, cancelled_stage, phase_line};
+
+    let line = |snapshot| phase_line(&RunState::Running, Some(&snapshot));
+    let bare = |key| Some(Text::new(key));
+    let counted = |key| Some(Text::new(key).value("3").value("8"));
+    assert_eq!(line(develop_progress(3, 8)), counted(LineDevelopingStep));
+    assert_eq!(line(develop_progress(0, 0)), bare(LineDeveloping));
+    assert_eq!(line(prepare_progress(3, 8)), counted(LinePreparingStep));
+    assert_eq!(line(prepare_progress(0, 0)), bare(LinePreparing));
+    assert_eq!(line(align_progress(3, 8)), counted(LineAligningStep));
+    assert_eq!(line(align_progress(0, 0)), bare(LineAligningReused));
+    assert_eq!(
+        line(fuse_progress(4, 10)),
+        Some(Text::new(LineFusingPercent).value("40"))
+    );
+    assert_eq!(line(fuse_progress(0, 0)), bare(LineFusing));
+    assert_eq!(phase_line(&RunState::Running, None), bare(LineFusing));
+    assert_eq!(line(fuse_progress(10, 10)), bare(LineFinishing));
+    assert_eq!(
+        phase_line(&RunState::Paused, Some(&fuse_progress(4, 10))),
+        None
+    );
+
+    for (phase, key) in [
+        (Phase::Developing, CardStoppedDeveloping),
+        (Phase::Preparing, CardStoppedPreparing),
+        (Phase::Aligning, CardStoppedAligning),
+        (Phase::Fusing, CardStoppedFusing),
+        (Phase::Writing, CardStoppedFinishing),
+    ] {
+        assert_eq!(cancelled_stage(phase), Text::new(key), "{phase:?}");
+    }
 }
 
 #[test]
@@ -1292,9 +1515,14 @@ fn progress_phase_names_the_preparation_pass() {
             ..fuse_progress(0, 0)
         };
         assert_eq!(progress_phase(Some(&preparing)), Phase::Preparing);
-        assert_eq!(progress_text(&RunState::Running, Some(&preparing)), "");
         assert_eq!(
-            phase_line(&RunState::Running, Some(&preparing)).as_deref(),
+            english(&progress_text(&RunState::Running, Some(&preparing))),
+            ""
+        );
+        assert_eq!(
+            phase_line(&RunState::Running, Some(&preparing))
+                .map(|line| english(&line))
+                .as_deref(),
             Some("preparing")
         );
     }
@@ -1319,11 +1547,13 @@ fn prepare_progress_names_the_frame_count_and_fills_the_bar() {
     for (done, total) in [(3, 8), (42, 61), (0, 5)] {
         let snapshot = prepare_progress(done, total);
         assert_eq!(
-            progress_text(&RunState::Running, Some(&snapshot)),
+            english(&progress_text(&RunState::Running, Some(&snapshot))),
             format!("{done} of {total}")
         );
         assert_eq!(
-            phase_line(&RunState::Running, Some(&snapshot)).as_deref(),
+            phase_line(&RunState::Running, Some(&snapshot))
+                .map(|line| english(&line))
+                .as_deref(),
             Some(format!("preparing, {done} of {total}").as_str())
         );
         assert_eq!(bar_fraction(Some(&snapshot)), done as f32 / total as f32);
@@ -1353,15 +1583,17 @@ fn develop_progress_names_the_frame_count_and_fills_the_bar() {
         let snapshot = develop_progress(done, total);
         assert_eq!(progress_phase(Some(&snapshot)), Phase::Developing);
         assert_eq!(
-            stage_word(&RunState::Running, Some(&snapshot)),
+            english(&stage_word(&RunState::Running, Some(&snapshot))),
             "Developing"
         );
         assert_eq!(
-            progress_text(&RunState::Running, Some(&snapshot)),
+            english(&progress_text(&RunState::Running, Some(&snapshot))),
             format!("{done} of {total}")
         );
         assert_eq!(
-            phase_line(&RunState::Running, Some(&snapshot)).as_deref(),
+            phase_line(&RunState::Running, Some(&snapshot))
+                .map(|line| english(&line))
+                .as_deref(),
             Some(format!("developing, {done} of {total}").as_str())
         );
         assert_eq!(bar_fraction(Some(&snapshot)), done as f32 / total as f32);
@@ -1421,7 +1653,9 @@ fn prepare_stage_announcement_records_the_unit_total() {
     assert_eq!(recorded.stage, JobStage::Prepare);
     assert_eq!((recorded.prepare_done, recorded.prepare_total), (0, 21));
     assert_eq!(
-        job::phase_line(&job::RunState::Running, Some(&recorded)).as_deref(),
+        job::phase_line(&job::RunState::Running, Some(&recorded))
+            .map(|line| english(&line))
+            .as_deref(),
         Some("preparing, 0 of 21")
     );
 }
@@ -1451,15 +1685,17 @@ fn a_cached_alignment_reads_as_reused() {
         assert_eq!(snapshot.stage, JobStage::Align);
         assert_eq!(snapshot.align_total, 0);
         let running = RunState::Running;
-        assert_eq!(stage_word(&running, Some(&snapshot)), "Aligning");
-        assert_eq!(progress_text(&running, Some(&snapshot)), "reused");
+        assert_eq!(english(&stage_word(&running, Some(&snapshot))), "Aligning");
+        assert_eq!(english(&progress_text(&running, Some(&snapshot))), "reused");
         assert_eq!(bar_fraction(Some(&snapshot)), 0.0);
         assert_eq!(
-            phase_line(&running, Some(&snapshot)).as_deref(),
+            phase_line(&running, Some(&snapshot))
+                .map(|line| english(&line))
+                .as_deref(),
             Some("aligning, reused")
         );
         for held in [RunState::Paused, RunState::Cancelling] {
-            assert_eq!(progress_text(&held, Some(&snapshot)), "");
+            assert_eq!(english(&progress_text(&held, Some(&snapshot))), "");
         }
     }
 }
@@ -1486,14 +1722,20 @@ fn a_computed_alignment_shows_no_reuse_text() {
     assert_eq!(last.stage, JobStage::Prepare);
 
     assert_eq!(
-        progress_text(&RunState::Running, Some(&align_progress(3, 8))),
+        english(&progress_text(
+            &RunState::Running,
+            Some(&align_progress(3, 8))
+        )),
         "3 of 8"
     );
     assert_eq!(
-        progress_text(&RunState::Running, Some(&fuse_progress(2, 10))),
+        english(&progress_text(
+            &RunState::Running,
+            Some(&fuse_progress(2, 10))
+        )),
         "20%"
     );
-    assert_eq!(progress_text(&RunState::Running, None), "");
+    assert_eq!(english(&progress_text(&RunState::Running, None)), "");
 }
 
 #[test]
@@ -1517,13 +1759,19 @@ fn progress_text_without_a_total_is_the_name_only() {
     // computed stage set a total) -- the reuse text, never `0 of <n>`, and
     // never a rendered `0 of 0`.
     let cached = align_progress(0, 0);
-    assert_eq!(progress_text(&RunState::Running, Some(&cached)), "reused");
+    assert_eq!(
+        english(&progress_text(&RunState::Running, Some(&cached))),
+        "reused"
+    );
     assert_eq!(bar_fraction(Some(&cached)), 0.0);
 
     // A fuse snapshot with no total yet -- the plan's totals not credited --
     // renders no count, never `0 of 0` or `0 of N` with no basis.
     let no_total = fuse_progress(0, 0);
-    assert_eq!(progress_text(&RunState::Running, Some(&no_total)), "");
+    assert_eq!(
+        english(&progress_text(&RunState::Running, Some(&no_total))),
+        ""
+    );
 
     // A fuse snapshot that still carries a finished align stage's `8/8`
     // counts tiles, never the align stage's frames -- only Aligning counts
@@ -1532,7 +1780,10 @@ fn progress_text_without_a_total_is_the_name_only() {
     finished_align_then_fusing.align_done = 8;
     finished_align_then_fusing.align_total = 8;
     assert_eq!(
-        progress_text(&RunState::Running, Some(&finished_align_then_fusing)),
+        english(&progress_text(
+            &RunState::Running,
+            Some(&finished_align_then_fusing)
+        )),
         "0%"
     );
 }
@@ -1564,12 +1815,70 @@ fn progress_text_never_names_a_step() {
     ];
     for state in &states {
         for snapshot in &snapshots {
-            let text = progress_text(state, snapshot.as_ref());
+            let text = english(&progress_text(state, snapshot.as_ref()));
             assert!(
                 !text.contains("step"),
                 "{state:?} over {snapshot:?} must never render the word 'step': {text:?}"
             );
         }
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn stage_word_and_progress_text_return_a_key_and_values() {
+    use TextKey::*;
+    use focusforge_gui::job::{RunState, progress_text, stage_word};
+
+    let running = RunState::Running;
+    for (progress, key) in [
+        (Some(develop_progress(3, 8)), PhaseDeveloping),
+        (Some(prepare_progress(3, 8)), PhasePreparing),
+        (Some(align_progress(3, 8)), PhaseAligning),
+        (Some(fuse_progress(4, 10)), PhaseFusing),
+        (Some(fuse_progress(10, 10)), PhaseFinishing),
+        (None, PhaseFusing),
+    ] {
+        assert_eq!(stage_word(&running, progress.as_ref()), Text::new(key));
+    }
+
+    let none = Text::plain("");
+    let fused = RunState::Fused {
+        at: "14:05".to_string(),
+        unaligned: 0,
+    };
+    for (state, word) in [
+        (RunState::Paused, Text::new(RunPaused)),
+        (RunState::Cancelling, Text::new(RunCancelling)),
+        (RunState::Failed("stopped".into()), Text::new(RunFailed)),
+        (RunState::Idle, none.clone()),
+        (fused, Text::new(RunFusedAt).value("14:05")),
+        (
+            RunState::Queued { position: 1 },
+            Text::new(RunQueued).value("1"),
+        ),
+        (
+            RunState::Queued { position: 3 },
+            Text::new(RunQueued).value("3"),
+        ),
+    ] {
+        assert_eq!(stage_word(&state, None), word, "{state:?}");
+    }
+
+    for (progress, step) in [
+        (
+            develop_progress(3, 8),
+            Text::new(StepOf).value("3").value("8"),
+        ),
+        (
+            align_progress(3, 8),
+            Text::new(StepOf).value("3").value("8"),
+        ),
+        (align_progress(0, 0), Text::new(StepReused)),
+        (fuse_progress(4, 10), Text::new(StepPercent).value("40")),
+        (fuse_progress(10, 10), none),
+    ] {
+        assert_eq!(progress_text(&running, Some(&progress)), step);
     }
 }
 
@@ -1700,45 +2009,25 @@ fn a_reopened_project_reports_the_count_on_disk() {
 }
 
 // ---------------------------------------------------------------------
-// The checkpoints panel's own line follows the active tab's real count:
-// the empty wording with no tab or none fused, the shared count phrase
-// once it has, updated by a tab switch and by every further fuse.
+// The checkpoint panel follows the active tab's real count: its rows and the
+// card's count phrase, updated by a tab switch and by every further fuse.
 // ---------------------------------------------------------------------
-
-#[test]
-fn checkpoint_panel_line_without_a_tab() {
-    let controller = AppController::new();
-    assert_eq!(
-        controller.checkpoint_panel_line(),
-        "None yet — fuse a stack"
-    );
-}
 
 #[test]
 fn checkpoint_panel_rows_count_each_run() {
     let mut controller = controller_with_frames("panel_line_counts", 2);
-    assert_eq!(
-        controller.checkpoint_panel_line(),
-        "None yet — fuse a stack"
-    );
 
     assert!(controller.start_fuse());
     common::wait_for_settle(&mut controller, Duration::from_secs(120));
     assert_eq!(controller.checkpoints_panel().row_count, 1);
-    assert!(
-        controller.project_cards()[0]
-            .meta_text
-            .ends_with("1 checkpoint")
-    );
+    let last_part =
+        |controller: &AppController| controller.project_cards()[0].meta_text.last().map(english);
+    assert_eq!(last_part(&controller).as_deref(), Some("1 checkpoint"));
 
     assert!(controller.start_fuse());
     common::wait_for_settle(&mut controller, Duration::from_secs(120));
     assert_eq!(controller.checkpoints_panel().row_count, 2);
-    assert!(
-        controller.project_cards()[0]
-            .meta_text
-            .ends_with("2 checkpoints")
-    );
+    assert_eq!(last_part(&controller).as_deref(), Some("2 checkpoints"));
 }
 
 #[test]
@@ -1750,10 +2039,7 @@ fn checkpoint_panel_rows_follow_the_active_tab() {
     assert_eq!(controller.checkpoints_panel().row_count, 1);
 
     controller.select_project(0);
-    assert_eq!(
-        controller.checkpoint_panel_line(),
-        "None yet — fuse a stack"
-    );
+    assert_eq!(controller.checkpoints_panel().row_count, 0);
 
     controller.select_project(1);
     assert_eq!(controller.checkpoints_panel().row_count, 1);
@@ -1814,18 +2100,43 @@ fn fuse_is_enabled_from_two_frames_and_disabled_below() {
 
 #[test]
 fn toolbar_preview_holds_until_a_run_starts() {
-    for (state, stage_word) in [
-        ("idle", ""),
-        ("running", "Aligning"),
-        ("paused", "Paused"),
-        ("cancelling", "Cancelling"),
-        ("failed", "Failed"),
+    let none = || Text::plain("");
+    let counted = Text::new(TextKey::StepOf).value("42").value("61");
+    for (state, stage_word, step_text, words) in [
+        ("idle", none(), none(), ["", ""]),
+        (
+            "running",
+            Text::new(TextKey::PhaseAligning),
+            counted,
+            ["Aligning", "42 of 61"],
+        ),
+        (
+            "paused",
+            Text::new(TextKey::RunPaused),
+            none(),
+            ["Paused", ""],
+        ),
+        (
+            "cancelling",
+            Text::new(TextKey::RunCancelling),
+            none(),
+            ["Cancelling", ""],
+        ),
+        (
+            "failed",
+            Text::new(TextKey::RunFailed),
+            none(),
+            ["Failed", ""],
+        ),
     ] {
         let mut controller = controller_with_frames(&format!("preview_{state}"), 3);
         controller.set_toolbar_preview(state);
         let preview = controller.job_view();
         assert_eq!(preview.toolbar_run_state, state);
         assert_eq!(preview.stage_word, stage_word, "{state}");
+        assert_eq!(preview.step_text, step_text, "{state}");
+        let shown = [&preview.stage_word, &preview.step_text].map(english);
+        assert_eq!(shown, words, "{state}");
         assert!(preview.fuse_enabled, "{state}: a 3-frame tab can fuse");
 
         // A completed open adds a 1-frame tab: the preview stays, only
@@ -1924,9 +2235,11 @@ fn re_fuse_is_refused_when_a_frame_is_missing() {
         "a re-fuse with a missing frame must be refused before a run starts"
     );
     assert!(!controller.job_running());
-    let message = controller
-        .last_refusal()
-        .expect("a refusal message must be recorded");
+    let message = english(
+        controller
+            .last_refusal()
+            .expect("a refusal message must be recorded"),
+    );
     assert!(
         message.contains("00.tif"),
         "the refusal must name the missing frame: {message}"
@@ -2041,8 +2354,8 @@ fn switching_to_an_idle_tab_clears_the_running_tabs_words() {
 
     controller.select_project(1);
     let view = controller.job_view();
-    assert_eq!(view.stage_word, "");
-    assert_eq!(view.step_text, "");
+    assert_eq!(english(&view.stage_word), "");
+    assert_eq!(english(&view.step_text), "");
     assert_eq!(view.fraction, 0.0);
 
     controller.select_project(0);
@@ -2062,7 +2375,7 @@ fn returning_to_the_running_tab_restores_its_live_progress() {
 
     controller.select_project(0);
     let view = controller.job_view();
-    assert_eq!(view.stage_word, "Paused");
+    assert_eq!(english(&view.stage_word), "Paused");
     assert_eq!(
         view.fraction, held_fraction,
         "the same non-zero fraction the bar read before the switch"
@@ -2188,7 +2501,7 @@ fn failure_notifications_outlive_the_toast() {
         .last()
         .cloned()
         .expect("the most recent failure must be recorded");
-    assert!(latest.message.ends_with(&message_b));
+    assert_eq!(latest.detail.as_ref(), Some(&message_b));
 
     let mut retry_messages = Vec::new();
     for _ in 0..2 {
@@ -2214,9 +2527,12 @@ fn failure_notifications_outlive_the_toast() {
         "every failure must be recorded, in order"
     );
 
-    assert!(notifications[0].message.ends_with(&message_a));
-    assert_eq!(notifications[0].title, "Setup failed");
-    assert_eq!(notifications[0].project_title, Some(title_a));
+    assert_eq!(notifications[0].detail.as_ref(), Some(&message_a));
+    assert_eq!(
+        focusforge_gui::texts::english(&notifications[0].title),
+        "Setup failed"
+    );
+    assert_eq!(notifications[0].project_title, Some(Text::plain(title_a)));
     assert_eq!(notifications[0].project_path, Some(path_a));
     assert_eq!(notifications[0].target, None);
 
@@ -2225,9 +2541,15 @@ fn failure_notifications_outlive_the_toast() {
         (&notifications[2], &retry_messages[0]),
         (&notifications[3], &retry_messages[1]),
     ] {
-        assert!(notification.message.ends_with(message.as_str()));
-        assert_eq!(notification.title, "Setup failed");
-        assert_eq!(notification.project_title, Some(title_b.clone()));
+        assert_eq!(notification.detail.as_ref(), Some(message));
+        assert_eq!(
+            focusforge_gui::texts::english(&notification.title),
+            "Setup failed"
+        );
+        assert_eq!(
+            notification.project_title,
+            Some(Text::plain(title_b.clone()))
+        );
         assert_eq!(notification.project_path, Some(path_b.clone()));
         assert_eq!(notification.target, None);
     }
@@ -2827,10 +3149,11 @@ fn an_invalid_tab_is_refused_rather_than_queued() {
         !controller.start_fuse(),
         "a re-fuse with a missing frame must be refused before it can be queued"
     );
-    let message = controller
-        .last_refusal()
-        .expect("a refusal message must be recorded")
-        .to_string();
+    let message = english(
+        controller
+            .last_refusal()
+            .expect("a refusal message must be recorded"),
+    );
     assert!(message.contains("00.tif"));
     assert_eq!(
         controller.job_view().state,
@@ -2874,10 +3197,11 @@ fn a_queued_tab_that_can_no_longer_run_is_refused_and_the_next_one_starts() {
         job::RunState::Idle,
         "a queued tab dropped at promotion returns to Idle rather than waiting forever"
     );
-    let message = controller
-        .last_refusal()
-        .expect("the dropped tab must say why it left the queue")
-        .to_string();
+    let message = english(
+        controller
+            .last_refusal()
+            .expect("the dropped tab must say why it left the queue"),
+    );
     assert!(message.contains("00.tif"), "got {message}");
 
     controller.select_project(2);
@@ -3578,18 +3902,10 @@ fn a_failed_save_keeps_the_project_in_memory() {
         .last()
         .cloned()
         .expect("a failed save says why");
-    assert_eq!(notification.title, job::FailedOperation::Save.summary());
     assert_eq!(notification.target, Some(target.clone()));
-    assert!(
-        notification.message.contains(&target.display().to_string()),
-        "{}",
-        notification.message
-    );
-    assert!(
-        notification.message.contains("Permission denied"),
-        "{}",
-        notification.message
-    );
+    assert_failed_save(&notification, &target);
+    let cause = &notification.message.values[1];
+    assert!(cause.contains("Permission denied"), "{cause}");
     assert_eq!(controller.notifications().len(), 1);
     still_in_memory(&mut controller);
 
@@ -3609,15 +3925,8 @@ fn a_failed_save_keeps_the_project_in_memory() {
         .last()
         .cloned()
         .expect("a failed save says why");
-    assert_eq!(notification.title, job::FailedOperation::Save.summary());
     assert_eq!(notification.target, Some(existing.clone()));
-    assert!(
-        notification
-            .message
-            .contains(&existing.display().to_string()),
-        "{}",
-        notification.message
-    );
+    assert_failed_save(&notification, &existing);
     assert_eq!(controller.notifications().len(), 2);
     still_in_memory(&mut controller);
 }
@@ -3685,12 +3994,9 @@ fn every_close_path_asks_the_same_question() {
     let copy = controller
         .pending_close()
         .expect("Ctrl+W on the active, fused tab asks");
-    assert_eq!(copy.context, format!("Closing {title1}"));
-    assert!(
-        copy.body.starts_with("2 unsaved checkpoints"),
-        "{}",
-        copy.body
-    );
+    assert_eq!(english(&copy.context), format!("Closing {title1}"));
+    let body = english_phrases(&copy.body);
+    assert!(body.starts_with("2 unsaved checkpoints"), "{body}");
     controller.cancel_close();
 
     let title0 = controller.project_tabs()[0].title.clone();
@@ -3698,12 +4004,9 @@ fn every_close_path_asks_the_same_question() {
     let copy = controller
         .pending_close()
         .expect("request_close on the inactive, fused tab asks");
-    assert_eq!(copy.context, format!("Closing {title0}"));
-    assert!(
-        copy.body.starts_with("1 unsaved checkpoint"),
-        "{}",
-        copy.body
-    );
+    assert_eq!(english(&copy.context), format!("Closing {title0}"));
+    let body = english_phrases(&copy.body);
+    assert!(body.starts_with("1 unsaved checkpoint"), "{body}");
 }
 
 #[test]
@@ -4317,15 +4620,17 @@ fn a_fuse_asks_before_dropping_unsaved_ops() {
     let mut c = painted_tab("fuse_asks_one", 2, 1);
     assert!(!c.start_fuse(), "a press over a stroke starts nothing");
     let copy = c.pending_fuse_copy().expect("the press asks");
-    assert_eq!(copy.title, "Save your edits first?");
+    assert_eq!(english(&copy.title), "Save your edits first?");
     assert_eq!(
-        copy.context,
+        english(&copy.context),
         format!("Fusing {}", c.project_tabs()[0].title)
     );
-    assert_eq!(copy.body, "1 unsaved brush stroke will be lost.");
-    assert_eq!(copy.info, "");
-    assert_eq!(copy.secondary_label, "Save and fuse");
-    assert_eq!(copy.confirm_label, "Fuse anyway");
+    assert_eq!(
+        english_phrases(&copy.body),
+        "1 unsaved brush stroke will be lost."
+    );
+    assert_eq!(english(&copy.secondary_label), "Save and fuse");
+    assert_eq!(english(&copy.confirm_label), "Fuse anyway");
     assert!(!c.any_job_running());
     c.window_close();
     c.request_close(0);
@@ -4371,7 +4676,7 @@ fn a_fuse_asks_before_dropping_unsaved_ops() {
     let mut c = painted_tab("fuse_asks_confirm", 2, 3);
     assert!(!c.start_fuse());
     assert_eq!(
-        c.pending_fuse_copy().unwrap().body,
+        english_phrases(&c.pending_fuse_copy().unwrap().body),
         "3 unsaved brush strokes will be lost."
     );
     c.close_guard_confirmed();
@@ -4489,10 +4794,9 @@ fn a_close_asks_with_unsaved_ops() {
     paint_strokes(&mut c, 2);
     c.request_close(0);
     let copy = c.pending_close().expect("two strokes ask");
-    assert_eq!(copy.body, "2 unsaved brush strokes.");
-    assert_eq!(copy.info, "");
-    assert_eq!(copy.secondary_label, "Save and close");
-    assert_eq!(copy.confirm_label, "Close anyway");
+    assert_eq!(english_phrases(&copy.body), "2 unsaved brush strokes.");
+    assert_eq!(english(&copy.secondary_label), "Save and close");
+    assert_eq!(english(&copy.confirm_label), "Close anyway");
     c.cancel_close();
     assert_eq!(c.chrome_key("w", ctrl), ChromeKey::Consumed);
     assert_eq!(c.pending_close().expect("Ctrl+W asks").body, copy.body);
@@ -4512,16 +4816,31 @@ fn a_close_asks_with_unsaved_ops() {
     paint_strokes(&mut c, 1);
     c.request_close(0);
     let copy = c.pending_close().expect("a stroke and a checkpoint ask");
-    assert_eq!(copy.body, "1 unsaved brush stroke, 1 unsaved checkpoint.");
-    assert_eq!(copy.info, "");
+    assert_eq!(
+        english_phrases(&copy.body),
+        "1 unsaved brush stroke, 1 unsaved checkpoint."
+    );
 
     // A queued delete alone asks.
     let (mut c, _) = two_saved("close_asks_delete");
     delete_listed(&mut c, |entry| !entry.selected);
     c.request_close(0);
     let copy = c.pending_close().expect("a queued delete asks");
-    assert_eq!(copy.body, "1 checkpoint to delete.");
-    assert_eq!(copy.info, "");
+    assert_eq!(english_phrases(&copy.body), "1 checkpoint to delete.");
+    c.cancel_close();
+
+    // All three at once, in a fixed order.
+    paint_strokes(&mut c, 1);
+    assert!(c.save_checkpoint());
+    paint_strokes(&mut c, 2);
+    c.request_close(0);
+    let copy = c
+        .pending_close()
+        .expect("strokes, a checkpoint and a delete ask");
+    assert_eq!(
+        english_phrases(&copy.body),
+        "2 unsaved brush strokes, 1 unsaved checkpoint, 1 checkpoint to delete."
+    );
 
     // A deleted in-memory row is neither a checkpoint nor a delete.
     let mut c = controller_with_frames("close_asks_deleted_held", 2);
@@ -4548,11 +4867,8 @@ fn quit_asks_with_unsaved_ops() {
 
     c.window_close();
     let copy = c.pending_quit_copy().expect("two tabs hold unsaved work");
-    assert!(
-        copy.body.starts_with("2 projects have unsaved work"),
-        "{}",
-        copy.body
-    );
+    let body = english_phrases(&copy.body);
+    assert!(body.starts_with("2 projects have unsaved work"), "{body}");
     let target = common::tree("quit_asks_unsaved_out").join("tab1.ffp");
     assert!(c.close_guard_secondary_pressed(|_| Some(target.clone())));
     assert_eq!(count_of(&events, ShellEvent::WindowCloseRequested), 1);
@@ -4643,10 +4959,10 @@ fn a_failed_save_keeps_the_tab_and_its_ops() {
         .last()
         .cloned()
         .expect("the failure is reported");
+    let message = focusforge_gui::texts::english(&note.message);
     assert!(
-        note.message.contains(&missing.display().to_string()),
-        "{}",
-        note.message
+        message.contains(&missing.display().to_string()),
+        "{message}"
     );
     let accounted = (live_ops(&c), c.checkpoints_panel().row_count);
     assert!(
@@ -4679,31 +4995,29 @@ fn unsaved_op_guards_share_the_switch_guards_count() {
         .expect("another row");
     c.select_checkpoint_row(row);
     let restore = c.pending_restore_copy().expect("the switch asks");
-    assert!(restore.body.contains("3 brush strokes"), "{}", restore.body);
+    let body = english_phrases(&restore.body);
+    assert!(body.contains("3 brush strokes"), "{body}");
     c.close_guard_cancelled();
 
     assert!(!c.start_fuse());
     let fuse = c.pending_fuse_copy().expect("the press asks");
-    assert!(
-        fuse.body.contains("3 unsaved brush strokes"),
-        "{}",
-        fuse.body
-    );
-    assert_eq!(fuse.info, "");
+    let body = english_phrases(&fuse.body);
+    assert!(body.contains("3 unsaved brush strokes"), "{body}");
     c.close_guard_cancelled();
 
     c.request_close(0);
     let close = c.pending_close().expect("the close asks");
-    assert!(
-        close.body.contains("3 unsaved brush strokes"),
-        "{}",
-        close.body
-    );
-    assert!(!close.body.contains("fused"), "{}", close.body);
+    let body = english_phrases(&close.body);
+    assert!(body.contains("3 unsaved brush strokes"), "{body}");
+    assert!(!body.contains("fused"), "{body}");
     c.cancel_close();
 
     for copy in [&restore, &fuse, &close] {
-        for text in [&copy.title, &copy.context, &copy.body, &copy.info] {
+        for text in [
+            english(&copy.title),
+            english(&copy.context),
+            english_phrases(&copy.body),
+        ] {
             let text = text.to_lowercase();
             for word in ["delta", "snapshot", "blob", "stored"] {
                 assert!(!text.contains(word), "{word} in {text}");
@@ -4779,8 +5093,8 @@ fn the_card_counts_the_listed_checkpoints() {
         } else {
             format!("{rows} checkpoints")
         };
-        let meta = active_card(c).meta_text;
-        assert!(meta.ends_with(&phrase), "{meta} vs {phrase}");
+        let last = active_card(c).meta_text.last().map(english);
+        assert_eq!(last, Some(phrase));
     };
     agrees(&c, 4);
 
@@ -4795,7 +5109,7 @@ fn the_card_counts_the_listed_checkpoints() {
 // ---------------------------------------------------------------------
 // `job::resolve_backend`'s own wording, and `AppController::fusion_backend`
 // reporting the same line from every entry point that reaches `job::spawn`.
-// No GPU needed: every tab here selects `depth-map`, which `backend_for`
+// No GPU needed: every tab here selects `dummy-stack`, which `backend_for`
 // refuses before ever probing an adapter.
 // ---------------------------------------------------------------------
 
@@ -4807,12 +5121,14 @@ fn fusion_backend_off_reports_gpu_disabled() {
 }
 
 #[test]
-fn fusion_backend_on_depth_map_reports_no_gpu_implementation() {
+fn fusion_backend_on_depth_map_is_not_reported_as_cpu_only() {
     let (backend, line) = job::resolve_backend("depth-map", true, None);
-    assert!(backend.is_none());
+    assert!(line.starts_with("fusion backend: "), "{line}");
+    assert!(!line.contains("has no GPU implementation"), "{line}");
     assert_eq!(
-        line,
-        "fusion backend: cpu — depth-map has no GPU implementation"
+        backend.is_some(),
+        line.starts_with("fusion backend: gpu"),
+        "{line}"
     );
 }
 
@@ -4824,6 +5140,27 @@ fn fusion_backend_on_dummy_stack_reports_no_gpu_implementation() {
         line,
         "fusion backend: cpu — dummy-stack has no GPU implementation"
     );
+}
+
+#[test]
+fn backend_line_states_device_choice() {
+    use focusforge_core::pipeline::StageObserver;
+
+    let observer = job::GuiObserver::new();
+    let host = "measured CPU 25.00 Mpx/s, GPU 10.00 Mpx/s; using the CPU path";
+    observer.device_choice(false, host);
+    assert_eq!(
+        observer.backend_line().as_deref(),
+        Some(format!("fusion backend: cpu — {host}").as_str())
+    );
+    let device = "measured CPU 10.00 Mpx/s, GPU 25.00 Mpx/s; using the GPU path";
+    observer.device_choice(true, device);
+    assert_eq!(
+        observer.backend_line().as_deref(),
+        Some(format!("fusion backend: gpu — {device}").as_str())
+    );
+    let (_, off) = job::resolve_backend("laplacian", false, None);
+    assert_eq!(off, "fusion backend: cpu — GPU processing is off");
 }
 
 /// Polls `AppController::fusion_backend()` until the worker thread it was
@@ -4842,17 +5179,17 @@ fn wait_for_backend_line(controller: &AppController, timeout: Duration) -> Strin
     }
 }
 
-const DEPTH_MAP_CPU_LINE: &str = "fusion backend: cpu — depth-map has no GPU implementation";
+const NO_DEVICE_PATH_LINE: &str = "fusion backend: cpu — dummy-stack has no GPU implementation";
 
 #[test]
 fn fusion_backend_reports_on_a_paused_direct_start() {
     let mut controller = controller_with_frames("fusion_backend_direct", 2);
     controller.set_gpu_fusion(true);
-    controller.set_fuse_algorithm("depth-map");
+    controller.set_fuse_algorithm("dummy-stack");
     start_and_hold_at_pause(&mut controller, Duration::from_secs(120));
     assert_eq!(
         wait_for_backend_line(&controller, Duration::from_secs(30)),
-        DEPTH_MAP_CPU_LINE
+        NO_DEVICE_PATH_LINE
     );
 }
 
@@ -4860,11 +5197,11 @@ fn fusion_backend_reports_on_a_paused_direct_start() {
 fn fusion_backend_reports_on_queue_promotion() {
     let mut controller = controller_with_two_tabs("fusion_backend_queue");
     controller.set_gpu_fusion(true);
-    controller.set_fuse_algorithm("depth-map");
+    controller.set_fuse_algorithm("dummy-stack");
     start_and_hold_at_pause(&mut controller, Duration::from_secs(120));
 
     controller.select_project(1);
-    controller.set_fuse_algorithm("depth-map");
+    controller.set_fuse_algorithm("dummy-stack");
     assert!(
         controller.start_fuse(),
         "a press on the second tab while the first runs must enqueue it"
@@ -4878,7 +5215,7 @@ fn fusion_backend_reports_on_queue_promotion() {
     // worker; its `resolve_backend` line lands moments later.
     assert_eq!(
         wait_for_backend_line(&controller, Duration::from_secs(30)),
-        DEPTH_MAP_CPU_LINE
+        NO_DEVICE_PATH_LINE
     );
     common::wait_for_settle(&mut controller, Duration::from_secs(120));
 }
@@ -4887,14 +5224,14 @@ fn fusion_backend_reports_on_queue_promotion() {
 fn fusion_backend_reports_on_retry() {
     let mut controller = controller_with_an_unreadable_frame("fusion_backend_retry");
     controller.set_gpu_fusion(true);
-    controller.set_fuse_algorithm("depth-map");
+    controller.set_fuse_algorithm("dummy-stack");
     assert!(controller.start_fuse());
     common::wait_for_settle(&mut controller, Duration::from_secs(60));
 
     assert!(controller.retry_fuse(), "a failed run must be retryable");
     assert_eq!(
         wait_for_backend_line(&controller, Duration::from_secs(30)),
-        DEPTH_MAP_CPU_LINE
+        NO_DEVICE_PATH_LINE
     );
     common::wait_for_settle(&mut controller, Duration::from_secs(60));
 }
@@ -4903,7 +5240,7 @@ fn fusion_backend_reports_on_retry() {
 fn fusion_backend_reports_on_run_gallery_action() {
     let mut controller = controller_with_an_unreadable_frame("fusion_backend_gallery_action");
     controller.set_gpu_fusion(true);
-    controller.set_fuse_algorithm("depth-map");
+    controller.set_fuse_algorithm("dummy-stack");
     assert!(controller.start_fuse());
     common::wait_for_settle(&mut controller, Duration::from_secs(60));
 
@@ -4913,7 +5250,7 @@ fn fusion_backend_reports_on_run_gallery_action() {
     );
     assert_eq!(
         wait_for_backend_line(&controller, Duration::from_secs(30)),
-        DEPTH_MAP_CPU_LINE
+        NO_DEVICE_PATH_LINE
     );
     common::wait_for_settle(&mut controller, Duration::from_secs(60));
 }
@@ -5008,15 +5345,15 @@ fn performance_host_cap_only_lowers() {
 fn performance_backend_line_survives_the_run() {
     let mut controller = controller_with_frames("performance_backend_line", 2);
     controller.set_gpu_fusion(true);
-    controller.set_fuse_algorithm("depth-map");
-    assert_eq!(controller.performance_view().backend, "");
+    controller.set_fuse_algorithm("dummy-stack");
+    assert_eq!(controller.performance_view().backend, Text::plain(""));
     assert!(controller.start_fuse());
     wait_for_backend_line(&controller, Duration::from_secs(30));
     common::wait_for_settle(&mut controller, Duration::from_secs(120));
     assert_eq!(controller.fusion_backend(), None, "the observer is gone");
     assert_eq!(
         controller.performance_view().backend,
-        "Processor (Focus map runs on it only)"
+        Text::new(TextKey::BackendCpuAlgorithm).method("dummy-stack", "Dummy Stack (test-only)")
     );
 }
 
@@ -5030,7 +5367,7 @@ fn the_performance_tab_is_refreshed_when_a_run_settles() {
     app.window().set_size(slint::PhysicalSize::new(1440, 900));
     let mut controller = controller_with_frames("performance_settle_push", 2);
     controller.set_gpu_fusion(true);
-    controller.set_fuse_algorithm("depth-map");
+    controller.set_fuse_algorithm("dummy-stack");
     let controller = Arc::new(Mutex::new(controller));
     let _installed = focusforge_gui::bridge::install(
         &app,
@@ -5050,7 +5387,7 @@ fn the_performance_tab_is_refreshed_when_a_run_settles() {
 
     assert_eq!(
         app.global::<Shell>().get_performance().backend,
-        "Processor (Focus map runs on it only)",
+        "Processor (Dummy Stack (test-only) runs on it only)",
         "the backend row must not stay stale after the run"
     );
 }
@@ -5102,19 +5439,6 @@ fn the_storage_tab_is_refreshed_when_a_run_settles() {
 // ---------------------------------------------------------------------
 
 #[test]
-fn the_unaligned_notice_names_the_count() {
-    assert_eq!(job::unaligned_notice(0), None);
-    assert_eq!(
-        job::unaligned_notice(1).as_deref(),
-        Some("1 frame not aligned")
-    );
-    assert_eq!(
-        job::unaligned_notice(4).as_deref(),
-        Some("4 frames not aligned")
-    );
-}
-
-#[test]
 fn the_alignment_line_names_source_backend_counts_and_rerun() {
     let mut summary = job::AlignSummary {
         source: "computed".to_string(),
@@ -5160,12 +5484,13 @@ fn a_fusion_only_change_reuses_the_alignment() {
         common::wait_for_settle(controller, Duration::from_secs(120));
         let view = controller.job_view();
         assert_eq!(
-            view.step_text, "",
+            english(&view.step_text),
+            "",
             "nothing about the cache stays on the bar"
         );
         assert!(
-            view.stage_word.starts_with("fused"),
-            "a settled run reads fused HH:MM: {}",
+            english(&view.stage_word).starts_with("fused "),
+            "a settled run reads fused HH:MM: {:?}",
             view.stage_word
         );
         controller
@@ -6184,13 +6509,8 @@ fn a_failed_save_under_a_file_keeps_everything_held() {
         .last()
         .cloned()
         .expect("a failed save says why");
-    assert_eq!(notification.title, job::FailedOperation::Save.summary());
     assert_eq!(notification.target, Some(target.clone()));
-    assert!(
-        notification.message.contains(&target.display().to_string()),
-        "{}",
-        notification.message
-    );
+    assert_failed_save(&notification, &target);
     assert_eq!(held_paths(&controller), held_before);
     assert!(held_before.iter().all(|p| p.is_file()));
     assert_eq!(controller.checkpoints_panel().row_count, rows);
@@ -6686,6 +7006,7 @@ fn cached_ops_planes_still_check_their_sources() {
             std::fs::write(&frame, bytes).unwrap();
         }),
     ];
+    let name = frame.file_name().unwrap().to_string_lossy();
     for (state, change) in cases {
         change();
         let Err(cached) = job::cached_checkpoint_planes(&project, &scratch, &ops_id) else {
@@ -6695,7 +7016,13 @@ fn cached_ops_planes_still_check_their_sources() {
             .expect_err("a render refuses too");
         let lines = job::render_refusal_lines(&cached);
         assert_eq!(lines, job::render_refusal_lines(&rendered), "{state}");
-        assert!(lines[1].starts_with(state), "{lines:?}");
+        assert_eq!(
+            lines,
+            [
+                Text::new(TextKey::PaneCheckpointSourcesUnavailable),
+                Text::plain(format!("{state}{name}")),
+            ]
+        );
     }
 }
 
@@ -7053,7 +7380,7 @@ fn a_save_folder_receives_the_project_save_and_its_recent_row() {
     let mut proposed = None;
     assert!(common::save_and_settle(&mut c, |p| {
         proposed = Some(p.to_path_buf());
-        focusforge_gui::picker::pick_save_project(p)
+        focusforge_gui::picker::pick_save_project(p, &DialogWords::default())
     }));
     let proposed = proposed.expect("a never-saved tab asks where to save");
     let saved = folder.join(proposed.file_name().unwrap());
@@ -7476,7 +7803,7 @@ fn describe(view: &Option<job::StageView>) -> String {
     }
 }
 
-fn is_card(view: &Option<job::StageView>, wanted: &str) -> bool {
+fn is_card(view: &Option<job::StageView>, wanted: TextKey) -> bool {
     matches!(view, Some(job::StageView::Placeholder { title, .. }) if *title == wanted)
 }
 
@@ -7491,9 +7818,9 @@ fn image_stages(seen: &[Option<job::StageView>]) -> Vec<u8> {
         .collect()
 }
 
-fn card_text(view: &Option<job::StageView>) -> Option<(&'static str, &'static str)> {
+fn card_text(view: &Option<job::StageView>) -> Option<(TextKey, &'static str)> {
     match view {
-        Some(job::StageView::Placeholder { title, body }) => Some((title, body)),
+        Some(job::StageView::Placeholder { title, body }) => Some((*title, body)),
         _ => None,
     }
 }
@@ -7557,7 +7884,7 @@ fn stage_view_follows_the_running_stage() {
     assert!(controller.start_fuse());
     let first = controller.stage_view(Instant::now());
     assert!(
-        is_card(&first, "Preparing frames"),
+        is_card(&first, TextKey::StageCardPreparing),
         "before the first aligned frame the pane reads Preparing: {}",
         describe(&first)
     );
@@ -7579,7 +7906,10 @@ fn stage_view_follows_the_running_stage() {
     for image in aligned {
         let frame = image.frame.expect("filtered to aligned frames");
         assert!(frame < 2, "frame {frame} is not a frame of the run");
-        assert_eq!(image.label, format!("Aligned · {frame:02}.tif"));
+        assert_eq!(
+            image.label,
+            Text::new(TextKey::PaneAligned).value(format!("{frame:02}.tif"))
+        );
         assert!(image.tiles.is_empty());
     }
 
@@ -7623,7 +7953,7 @@ fn stage_view_follows_the_running_stage() {
         "the unfused tiles grew back"
     );
     for image in &fusing {
-        assert_eq!(image.label, "Composite");
+        assert_eq!(image.label, Text::new(TextKey::PaneComposite));
     }
     let landed = controller.stage_view(Instant::now());
     let Some(job::StageView::Picture(mosaic)) = landed else {
@@ -7648,7 +7978,7 @@ fn stage_view_clears_when_the_result_lands() {
     let Some(job::StageView::Picture(mosaic)) = controller.stage_view(settled) else {
         panic!("the mosaic stays on screen after the result lands");
     };
-    assert_eq!(mosaic.label, "Composite");
+    assert_eq!(mosaic.label, Text::new(TextKey::PaneComposite));
     assert!(mosaic.tiles.is_empty() && !mosaic.fading);
     let pixels = Arc::clone(&mosaic.pixels);
     drop(mosaic);
@@ -7886,7 +8216,7 @@ fn stage_view_shows_no_stale_image() {
     observer.tick(&fuse_progress(0, 4));
     assert_eq!(
         card_text(&view(&observer, false)),
-        Some(("Fusing", "")),
+        Some((TextKey::PhaseFusing, "")),
         "fusion before the first preview shows no aligned frame"
     );
     assert!(
@@ -7902,7 +8232,7 @@ fn stage_view_shows_no_stale_image() {
         observer.tick(&align_progress(0, 0));
         assert_eq!(
             card_text(&view(&observer, false)),
-            Some(("Already aligned", "")),
+            Some((TextKey::StageCardAligned, "")),
             "{source:?}"
         );
     }
@@ -7917,7 +8247,9 @@ fn stage_view_shows_no_stale_image() {
         ranks.windows(2).all(|pair| pair[0] <= pair[1]),
         "the first run went back to an earlier stage: {ranks:?}"
     );
-    let fusing_card = first_run.iter().position(|view| is_card(view, "Fusing"));
+    let fusing_card = first_run
+        .iter()
+        .position(|view| is_card(view, TextKey::PhaseFusing));
     let first_image = first_run
         .iter()
         .position(|view| matches!(view, Some(job::StageView::Picture(_))))
@@ -10740,7 +11072,7 @@ fn job_view_is_rebuilt_only_on_change() {
     let start = Instant::now();
     let first_unit = loop {
         let view = controller.job_view();
-        if view.stage_word == "Fusing" && view.fraction > 0.0 {
+        if view.stage_word == Text::new(TextKey::PhaseFusing) && view.fraction > 0.0 {
             break view;
         }
         assert!(
@@ -10749,7 +11081,7 @@ fn job_view_is_rebuilt_only_on_change() {
         );
         std::thread::sleep(Duration::from_millis(5));
     };
-    assert_eq!(first_unit.step_text, "25%");
+    assert_eq!(english(&first_unit.step_text), "25%");
     controller.pause_or_resume();
     assert_eq!(controller.job_view().state, job::RunState::Paused);
     let held = job_view_once_still(&mut controller);
@@ -10770,7 +11102,7 @@ fn job_view_is_rebuilt_only_on_change() {
     let advanced = loop {
         if let Some(view) = controller.job_view_if_changed()
             && view.state == job::RunState::Running
-            && view.stage_word == "Fusing"
+            && view.stage_word == Text::new(TextKey::PhaseFusing)
             && view.fraction > held.fraction
         {
             break view;
@@ -10782,7 +11114,7 @@ fn job_view_is_rebuilt_only_on_change() {
         );
         std::thread::sleep(Duration::from_millis(5));
     };
-    assert_eq!(advanced.step_text, "50%");
+    assert_eq!(english(&advanced.step_text), "50%");
     assert_eq!(advanced, controller.job_view(), "progress inside the run");
     assert_eq!(controller.job_view_if_changed(), None, "held again");
     controller.hold_fuse_after_for_test(None);
@@ -10831,4 +11163,22 @@ fn job_view_is_rebuilt_only_on_change() {
     );
     assert_eq!(failed, Some(failing.job_view()));
     assert_eq!(failing.job_view_if_changed(), None);
+}
+
+/// A failed save's record: the save headline, and the file name and the cause
+/// as values of one sentence, the cause unchanged.
+fn assert_failed_save(notification: &Notification, target: &Path) {
+    let name = target.file_name().unwrap().to_string_lossy();
+    assert_eq!(notification.title, Text::new(TextKey::SaveFailed));
+    assert_eq!(notification.message.key, TextKey::CouldNotSave);
+    let [file, cause] = notification.message.values.as_slice() else {
+        panic!("a file and a cause: {:?}", notification.message);
+    };
+    assert_eq!(file.as_str(), name);
+    assert!(cause.contains(&target.display().to_string()), "{cause}");
+    assert_eq!(
+        focusforge_gui::texts::english(&notification.message),
+        format!("Couldn't save {name}: {cause}")
+    );
+    assert_eq!(notification.detail, None);
 }

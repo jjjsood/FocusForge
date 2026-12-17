@@ -8,8 +8,11 @@
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFPressRipple } from "ff_press_ripple.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFMoreToggle inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
     in property <bool> open: false;
     in property <bool> disabled: false;
     // Drawn as pointer-over; a live pointer over the header also sets it.
@@ -19,7 +22,7 @@ export component FFMoreToggle inherits Rectangle {
 
     property <color> ink: root.disabled ? Theme.text-disabled : Theme.text-secondary;
 
-    background: !root.disabled && (root.hovered || header-area.has-hover) ? Theme.border-default : Theme.surface-hover;
+    background: !root.disabled && (root.hovered || header-area.has-hover) ? Theme.border-default : Theme.surface-overlay;
 
     ripple := FFPressRipple {
         pressed: header-area.pressed;
@@ -34,7 +37,7 @@ export component FFMoreToggle inherits Rectangle {
         x: Theme.space-3;
         y: 0px;
         height: ShellGeometry.more-height;
-        text: "More";
+        text: @tr("More toggle, button" => "More");
         color: root.disabled ? Theme.text-disabled : Theme.text-primary;
         font-size: Theme.text-value.size;
         font-weight: Theme.text-value.weight;
@@ -69,11 +72,15 @@ export component FFMoreToggle inherits Rectangle {
         height: ShellGeometry.more-height;
         enabled: !root.disabled;
         accessible-role: button;
-        accessible-label: "More";
+        accessible-label: @tr("More toggle, button" => "More");
         accessible-enabled: !root.disabled;
         clicked => {
             ripple.click();
             root.toggled();
+        }
+        // On the header, so the rows below it keep their own.
+        if root.tooltip != "": Tooltip {
+            FFTooltip { text: root.tooltip; }
         }
     }
 }

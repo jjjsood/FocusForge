@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// One neighbour pair's overlap: a track filled with the scale colour, hollow
-// when the pair has no data, neutral with a loading band while pending.
+// One neighbour pair's overlap: the scale colour at a low alpha, in full
+// with dark text when `emphasized`, hollow when the pair has no data, neutral
+// with a loading band while pending.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
@@ -10,6 +11,8 @@ export component FFOverlapSegment inherits Rectangle {
     // 0 at 0 % overlap, 1 at 5 %, 2 at 20 % and above.
     in property <float> scale: 0.0;
     in property <bool> has-data: true;
+    // Beside the selected frame: the scale colour in full with dark text.
+    in property <bool> emphasized: false;
     // Too few sharp areas to be sure: the fill at a lower alpha.
     in property <bool> dimmed: false;
     in property <bool> pending: false;
@@ -25,15 +28,16 @@ export component FFOverlapSegment inherits Rectangle {
 
     property <float> presence: root.entered ? 1.0 : 0.0;
     property <bool> neutral: root.pending || !root.entered;
-    property <bool> solid: root.has-data && !root.neutral;
+    property <bool> filled: root.has-data && !root.neutral;
+    property <bool> solid: root.filled && root.emphasized && !root.dimmed;
     property <bool> hollow: !root.has-data && !root.neutral;
     property <color> fill-colour: root.scale <= 1.0
         ? Theme.status-warning.mix(Theme.status-failure, root.scale)
         : Theme.status-success.mix(Theme.status-warning, root.scale - 1.0);
 
     height: ShellGeometry.overlap-bar-height;
-    border-radius: Theme.radius-xs;
-    background: Theme.surface-overlay;
+    border-radius: min(Theme.radius-small, root.width / 2);
+    background: root.neutral ? Theme.surface-overlay : root.hollow ? Theme.surface-base : transparent;
     clip: true;
     opacity: root.presence;
     // Grows from 0.6 with the fade in, keeps its size while fading out.
@@ -45,13 +49,14 @@ export component FFOverlapSegment inherits Rectangle {
         easing: ease-out;
     }
 
-    if root.solid: Rectangle {
-        background: root.fill-colour.with-alpha(root.dimmed ? Theme.overlap-dimmed-opacity : 1.0);
+    if root.filled: Rectangle {
+        background: root.fill-colour.with-alpha(root.solid ? 1.0
+            : root.dimmed ? Theme.overlap-dimmed-opacity : Theme.overlap-tinted-opacity);
     }
     if root.hollow: Rectangle {
         border-width: 1px;
-        border-color: Theme.border-strong;
-        border-radius: Theme.radius-xs;
+        border-color: Theme.border-default;
+        border-radius: root.border-radius;
     }
     if root.neutral && root.presence > 0.0: Rectangle {
         x: root.sweep-x - root.x;
@@ -62,11 +67,11 @@ export component FFOverlapSegment inherits Rectangle {
             Theme.accent-default 1.0 - ShellGeometry.sweep-band-edge,
             Theme.accent-default.with-alpha(0.0) 100%);
     }
-    if root.solid && root.width >= ShellGeometry.overlap-text-from: Text {
+    if root.filled && root.width >= ShellGeometry.overlap-text-from: Text {
         text: root.percent;
-        color: root.dimmed ? Theme.text-primary : Theme.text-on-accent;
-        font-size: Theme.text-value-strong.size;
-        font-weight: Theme.text-value-strong.weight;
+        color: root.solid ? Theme.text-on-accent : Theme.text-primary;
+        font-size: Theme.text-section-title.size;
+        font-weight: Theme.text-section-title.weight;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -81,6 +86,6 @@ export component FFOverlapSegment inherits Rectangle {
     if root.hovered: Rectangle {
         border-width: 1px;
         border-color: Theme.text-primary;
-        border-radius: Theme.radius-xs;
+        border-radius: root.border-radius;
     }
 }

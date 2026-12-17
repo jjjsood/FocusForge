@@ -16,44 +16,73 @@ use crate::tile::Sample;
 /// and tile planning both start from this reach.
 pub(crate) const DETAIL_REACH: u32 = 4;
 
+/// For every pixel of a `width x height` tile, the Chebyshev (chessboard)
+/// distance to the nearest uncovered pixel inside the tile, `u32::MAX` where
+/// the tile has none. Two row-major raster passes, each reading only the
+/// current row and its neighbour row.
+pub(crate) fn uncovered_distance(covered: &[bool], width: u32, height: u32) -> Vec<u32> {
+    let (w, h) = (width as usize, height as usize);
+    debug_assert_eq!(covered.len(), w * h);
+    let relax = |value: u32, neighbour: u32| value.min(neighbour.saturating_add(1));
+    let mut distance: Vec<u32> = covered
+        .iter()
+        .map(|&c| if c { u32::MAX } else { 0 })
+        .collect();
+    for y in 0..h {
+        let (above, rest) = distance.split_at_mut(y * w);
+        let row = &mut rest[..w];
+        let above = (y > 0).then(|| &above[(y - 1) * w..]);
+        for x in 0..w {
+            let mut value = row[x];
+            if x > 0 {
+                value = relax(value, row[x - 1]);
+            }
+            if let Some(above) = above {
+                value = relax(value, above[x]);
+                if x > 0 {
+                    value = relax(value, above[x - 1]);
+                }
+                if x + 1 < w {
+                    value = relax(value, above[x + 1]);
+                }
+            }
+            row[x] = value;
+        }
+    }
+    for y in (0..h).rev() {
+        let (head, below) = distance.split_at_mut((y + 1) * w);
+        let row = &mut head[y * w..];
+        let below = (y + 1 < h).then(|| &below[..w]);
+        for x in (0..w).rev() {
+            let mut value = row[x];
+            if x + 1 < w {
+                value = relax(value, row[x + 1]);
+            }
+            if let Some(below) = below {
+                value = relax(value, below[x]);
+                if x > 0 {
+                    value = relax(value, below[x - 1]);
+                }
+                if x + 1 < w {
+                    value = relax(value, below[x + 1]);
+                }
+            }
+            row[x] = value;
+        }
+    }
+    distance
+}
+
 /// Which pixels of a `width x height` tile keep a frame eligible: those with
 /// no uncovered pixel within `reach` (Chebyshev) of them, i.e. the coverage
 /// mask eroded by a `(2 * reach + 1)`-square box. Pixels past the tile's
 /// edge are not looked at; the scheduler's margin already holds real samples
 /// there.
 pub(crate) fn eligible(covered: &[bool], width: u32, height: u32, reach: u32) -> Vec<bool> {
-    let (w, h, r) = (width as usize, height as usize, reach as usize);
-    debug_assert_eq!(covered.len(), w * h);
-    // Marks each slot of `line` whose `r`-neighbourhood holds a `true`, by prefix counts.
-    fn smear(line: &mut [bool], r: usize, prefix: &mut Vec<u32>) {
-        prefix.clear();
-        let mut count = 0;
-        prefix.push(count);
-        for &uncovered in line.iter() {
-            count += u32::from(uncovered);
-            prefix.push(count);
-        }
-        for (i, slot) in line.iter_mut().enumerate() {
-            let (lo, hi) = (i.saturating_sub(r), (i + r + 1).min(prefix.len() - 1));
-            *slot = prefix[hi] > prefix[lo];
-        }
-    }
-    let mut prefix = Vec::new();
-    let mut bad: Vec<bool> = covered.iter().map(|&c| !c).collect();
-    for row in bad.chunks_mut(w) {
-        smear(row, r, &mut prefix);
-    }
-    let mut column = vec![false; h];
-    for x in 0..w {
-        for y in 0..h {
-            column[y] = bad[y * w + x];
-        }
-        smear(&mut column, r, &mut prefix);
-        for y in 0..h {
-            bad[y * w + x] = column[y];
-        }
-    }
-    bad.iter().map(|&b| !b).collect()
+    uncovered_distance(covered, width, height)
+        .into_iter()
+        .map(|distance| distance > reach)
+        .collect()
 }
 
 /// The level-0 Laplacian detail plane of one frame's tile: `build(samples,
@@ -92,6 +121,47 @@ mod tests {
                         got[(y * w + x) as usize],
                         expected,
                         "reach {reach} at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The definition: a pixel stays when every pixel within `reach`
+    /// (Chebyshev) of it inside the tile is covered.
+    fn naive_eligible(covered: &[bool], w: u32, h: u32, reach: u32) -> Vec<bool> {
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                (0..h).filter(|&cy| cy.abs_diff(y) <= reach).all(|cy| {
+                    (0..w)
+                        .filter(|&cx| cx.abs_diff(x) <= reach)
+                        .all(|cx| covered[(cy * w + cx) as usize])
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn eligible_matches_a_naive_erosion_on_random_masks() {
+        let mut state = 0x9e37_79b9u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for (w, h) in [(1u32, 17u32), (17, 1), (23, 40), (64, 9)] {
+            let len = (w * h) as usize;
+            let mut masks = vec![vec![true; len], vec![false; len]];
+            for uncovered_in_64 in [1u32, 4, 20] {
+                masks.push((0..len).map(|_| next() % 64 >= uncovered_in_64).collect());
+            }
+            for covered in &masks {
+                for reach in [0u32, 1, 5, 64] {
+                    assert!(
+                        eligible(covered, w, h, reach) == naive_eligible(covered, w, h, reach),
+                        "{w}x{h} reach {reach}"
                     );
                 }
             }

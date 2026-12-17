@@ -345,14 +345,15 @@ Detail that is pure white in a frame is lost in that frame.
 
 ### What FocusForge evens out, and what it does not
 
-FocusForge's **Equalize brightness** setting is on by default. Before
-aligning, it gives every frame one gain, the same on every colour channel, so
-that all frames share the same average brightness. **Max brightness gain**,
-1.25 by default, limits that gain in both directions: a frame can be made up
-to 1.25 times brighter or down to 0.8 times as bright, about a third of a stop
-either way. A frame that needs more is held at the limit, and FocusForge
-reports it with a notice after the run. The settings are described in
-[Stacking settings](../guide/stacking.md).
+FocusForge's **Equalize brightness** setting is off by default; switch it on
+for a stack whose brightness varies. Before aligning, it then gives every
+frame one gain, the same on every colour channel, so that all frames share
+the same average brightness. **Max brightness boost (×)**, 1.25 by default,
+limits that gain in both directions: a frame can be made up to 1.25 times
+brighter or down to 0.8 times as bright, about a third of a stop either way.
+A frame that needs more is held at the limit, and FocusForge reports it with
+a notice after the run. The settings are described in [Stacking
+settings](../guide/stacking.md).
 
 That covers small flash-to-flash variation, the slight darkening of focus-ring
 stacks and mild flicker. It does not cover:
@@ -364,8 +365,8 @@ stacks and mild flicker. It does not cover:
   shadows that move;
 - highlights that are clipped to white.
 
-Fix those at the camera. A single bad frame can be left out later with
-**Exclude** in [the Images panel](../guide/images-panel.md), but a gap in
+Fix those at the camera. A single bad frame can be left out later with the
+eye button in [the Images panel](../guide/images-panel.md), but a gap in
 focus where that frame was may remain.
 
 ## Support the camera and move the focus
@@ -383,7 +384,7 @@ magnification and by how still the subject is.
 ### What alignment absorbs
 
 FocusForge [aligns](../glossary.md#alignment) the frames before it fuses
-them. With the default **Rotation + Scale** mode it removes, for each frame:
+them. With the default **Shift, rotation and scale** it removes, for each frame:
 
 - **shift**: the camera drifting slightly on the tripod or rail, or moving
   between handheld frames;
@@ -435,7 +436,7 @@ only way.
   never reverse in the middle of a stack.
 
 Because magnification stays constant, a rail stack only needs alignment to
-remove drift. The faster **Translation only** mode is often enough.
+remove drift. The faster **Shift only** is often enough.
 
 ### Camera focus bracketing
 
@@ -508,11 +509,13 @@ a lot can move in two minutes.
   about a quarter of an hour, and avoid lights that run hot.
 
 > **Tip:** If you need to stop and wait during a stack, for a gust or for an
-> insect, remember that FocusForge tells stacks apart by capture time. Frames
-> taken more than a minute apart are treated as separate stacks when you open
-> the folder: FocusForge says the folder reads as two stacks, and
-> **Open as one project** puts them back together. A long pause is still
-> worth avoiding, because the subject and the light rarely wait with you.
+> insect, remember that FocusForge looks at your pace when it tells stacks
+> apart. A pause much longer than the gaps between your other frames, or longer
+> than a minute, makes the folder read as two stacks, unless your camera's own
+> bracket marks the frames as one sequence. **Open as one project** puts them
+> back together, and so does dragging one project card onto the other. A long
+> pause is still worth avoiding, because the subject and the light rarely wait
+> with you.
 
 ## Choose a file format
 
@@ -550,12 +553,14 @@ Recommendations:
   counter rolls over in the middle of a stack (IMG_9999 followed by
   IMG_0001); rename the frames if it does. Do not shoot a missed frame again
   at the end.
-- **Keep the capture time.** FocusForge uses each frame's recorded capture time
-  to tell stacks apart in one folder. Leave the metadata in when you export
-  TIFFs.
+- **Keep the capture information.** FocusForge uses each frame's capture time
+  and camera settings to tell stacks apart in one folder. Leave the metadata in
+  when you export TIFFs.
 - **One stack, one folder** is the tidiest layout. When several stacks share a
-  folder, leave more than a minute between them so they are proposed as
-  separate stacks.
+  folder, a camera's focus bracket keeps them apart on its own; without one,
+  pause clearly between subjects. Changing the aperture or the lens, or
+  deleting frames, in the middle of a stack splits it (see
+  [A folder with several stacks](../guide/open-and-fuse.md#a-folder-with-several-stacks)).
 
 ## Before the first frame: checklist
 

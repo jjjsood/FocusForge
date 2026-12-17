@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::settings::{self, WriteError};
+use crate::window_language::Language;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourcePresentation {
@@ -42,18 +43,21 @@ pub struct AppearanceSettings {
     pub reduce_motion: bool,
 }
 
+/// The `[appearance]` table, if the file can be read and holds one.
+fn read_table(config_dir: &Path) -> Option<toml::Table> {
+    let (_, read) = settings::read(config_dir);
+    let mut file = read.ok()??.parse::<toml::Table>().ok()?;
+    match file.remove("appearance")? {
+        toml::Value::Table(table) => Some(table),
+        _ => None,
+    }
+}
+
 /// Every key falls back to its default on its own, so a file that lacks or
 /// mangles one keeps the others.
 pub fn load(config_dir: &Path) -> AppearanceSettings {
     let defaults = AppearanceSettings::default();
-    let (_, read) = settings::read(config_dir);
-    let Ok(Some(src)) = read else {
-        return defaults;
-    };
-    let Ok(table) = src.parse::<toml::Table>() else {
-        return defaults;
-    };
-    let Some(table) = table.get("appearance").and_then(toml::Value::as_table) else {
+    let Some(table) = read_table(config_dir) else {
         return defaults;
     };
     AppearanceSettings {
@@ -69,11 +73,24 @@ pub fn load(config_dir: &Path) -> AppearanceSettings {
     }
 }
 
-pub fn save(config_dir: &Path, settings_value: AppearanceSettings) -> Result<(), WriteError> {
+/// The saved window language; a missing or unknown value is
+/// [`Language::System`].
+pub fn load_language(config_dir: &Path) -> Language {
+    read_table(config_dir)
+        .and_then(|table| Language::from_slug(table.get("language")?.as_str()?))
+        .unwrap_or_default()
+}
+
+pub fn save(
+    config_dir: &Path,
+    settings_value: AppearanceSettings,
+    language: Language,
+) -> Result<(), WriteError> {
     #[derive(Serialize)]
     struct File<'a> {
         presentation: &'a str,
         reduce_motion: bool,
+        language: &'a str,
     }
     settings::write_table(
         config_dir,
@@ -81,6 +98,7 @@ pub fn save(config_dir: &Path, settings_value: AppearanceSettings) -> Result<(),
         settings::to_table(&File {
             presentation: settings_value.presentation.slug(),
             reduce_motion: settings_value.reduce_motion,
+            language: language.slug(),
         }),
     )
     .map(|_| ())
@@ -94,6 +112,73 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(settings::FILE_NAME), source).unwrap();
         load(dir.path())
+    }
+
+    fn language_from(source: &str) -> Language {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(settings::FILE_NAME), source).unwrap();
+        load_language(dir.path())
+    }
+
+    const LANGUAGES: [(&str, Language); 6] = [
+        ("system", Language::System),
+        ("en", Language::English),
+        ("de", Language::German),
+        ("fr", Language::French),
+        ("es", Language::Spanish),
+        ("it", Language::Italian),
+    ];
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn language_loads_every_slug_and_anything_else_is_system() {
+        for (slug, language) in LANGUAGES {
+            let source = format!("[appearance]\nlanguage = \"{slug}\"\n");
+            assert_eq!(language_from(&source), language, "{slug}");
+        }
+        for source in [
+            "",
+            "appearance = 3\n",
+            "[appearance]\n",
+            "[appearance]\nlanguage = \"pt\"\n",
+            "[appearance]\nlanguage = \"DE\"\n",
+            "[appearance]\nlanguage = \"qps\"\n",
+            "[appearance]\nlanguage = 3\n",
+        ] {
+            assert_eq!(language_from(source), Language::System, "{source:?}");
+        }
+        let absent = tempfile::tempdir().unwrap();
+        assert_eq!(load_language(absent.path()), Language::System);
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn language_and_the_other_keys_fall_back_alone() {
+        let bad_language =
+            "[appearance]\npresentation = \"large\"\nreduce_motion = true\nlanguage = 3\n";
+        assert_eq!(
+            load_from(bad_language),
+            AppearanceSettings {
+                presentation: SourcePresentation::Large,
+                reduce_motion: true,
+            }
+        );
+        let bad_presentation = "[appearance]\npresentation = \"gallery\"\nlanguage = \"it\"\n";
+        assert_eq!(language_from(bad_presentation), Language::Italian);
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn language_round_trips_and_keeps_the_other_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(settings::FILE_NAME);
+        std::fs::write(&path, "[recent]\nmarker = 7\n").unwrap();
+        for (slug, language) in LANGUAGES {
+            save(dir.path(), AppearanceSettings::default(), language).unwrap();
+            assert_eq!(load_language(dir.path()), language, "{slug}");
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(saved.contains("[recent]\nmarker = 7"), "{slug}: {saved}");
+        }
     }
 
     #[test]
@@ -110,7 +195,7 @@ mod tests {
                 reduce_motion: true,
             };
             assert_eq!(load(dir.path()), kept, "sharpness_heatmap = {stale}");
-            save(dir.path(), kept).unwrap();
+            save(dir.path(), kept, Language::System).unwrap();
             let saved = std::fs::read_to_string(&path).unwrap();
             assert!(!saved.contains("sharpness_heatmap"), "{stale}: {saved}");
             assert_eq!(load(dir.path()), kept);
@@ -139,7 +224,7 @@ mod tests {
             presentation: SourcePresentation::Large,
             reduce_motion: true,
         };
-        save(dir.path(), saved).unwrap();
+        save(dir.path(), saved, Language::System).unwrap();
         assert_eq!(load(dir.path()), saved);
     }
 }

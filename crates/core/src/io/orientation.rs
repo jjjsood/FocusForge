@@ -99,19 +99,43 @@ impl Orientation {
         )
     }
 
+    /// The whole frame `samples`, stored `stored_w` x `stored_h`, turned
+    /// upright; an upright one comes back as it is, without a copy.
+    pub(crate) fn turn<T: Copy + Default>(
+        self,
+        samples: Vec<T>,
+        (stored_w, stored_h): (u32, u32),
+        samples_per_pixel: usize,
+    ) -> Vec<T> {
+        if self == Self::Upright {
+            return samples;
+        }
+        let (width, height) = self.upright_dims(stored_w, stored_h);
+        let mut turned = vec![T::default(); samples.len()];
+        self.fill_upright(
+            &samples,
+            Rect::new(0, 0, stored_w, stored_h),
+            Rect::new(0, 0, width, height),
+            (stored_w, stored_h),
+            samples_per_pixel,
+            &mut turned,
+        );
+        turned
+    }
+
     /// Writes into `out` the `upright` tile's pixels whose stored pixel lies
     /// in `source_rect`; every other `out` sample is left as it was.
     /// `source` holds `source_rect`, in stored coordinates, row-major with
     /// `samples_per_pixel` interleaved; `stored_dims` is the stored frame's
     /// size and `out` is the upright tile, row-major.
-    pub(crate) fn fill_upright(
+    pub(crate) fn fill_upright<T: Copy>(
         self,
-        source: &[u16],
+        source: &[T],
         source_rect: Rect,
         upright: Rect,
         stored_dims: (u32, u32),
         samples_per_pixel: usize,
-        out: &mut [u16],
+        out: &mut [T],
     ) {
         /// Stored pixels per side of one transpose block.
         const BLOCK: usize = 32;

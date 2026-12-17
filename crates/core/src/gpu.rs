@@ -16,9 +16,10 @@
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
-use crate::algorithm::{AlgorithmError, TileOutput, TileReader};
+use crate::algorithm::{AlgorithmError, StackAlgorithm, TileOutput, TileReader};
 use crate::align::warp::WarpedTile;
-use crate::align::{AlignError, ECC_BACKEND_MIN_REGION_PX, Transform};
+use crate::align::{AlignError, ECC_BACKEND_MIN_REGION_PX, Transform, TransformSlots};
+use crate::params::{ParamValues, Provenance};
 use crate::sharp_areas::SHARPNESS_BACKEND_MIN_PIXEL_FRAMES;
 use crate::tile::{Rect, SampleFormat, TilePlan};
 
@@ -96,6 +97,104 @@ impl std::fmt::Display for BackendInfo {
     }
 }
 
+/// Device budget a run holds from its backend while it fuses: the budget in
+/// force at the claim, and a guard that returns the claimed bytes when the
+/// claim drops.
+pub struct DeviceClaim {
+    bytes: u64,
+    provenance: Provenance,
+    _guard: Box<dyn Send>,
+}
+
+impl DeviceClaim {
+    pub fn new(bytes: u64, provenance: Provenance, guard: Box<dyn Send>) -> Self {
+        DeviceClaim {
+            bytes,
+            provenance,
+            _guard: guard,
+        }
+    }
+
+    /// The device budget in force at the claim, in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn provenance(&self) -> Provenance {
+        self.provenance
+    }
+}
+
+/// The fusion method a backend runs a tile with, and the parameters of that
+/// method the device needs. The algorithm names its own
+/// ([`crate::algorithm::StackAlgorithm::device_method`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FuseMethod {
+    /// The `laplacian` algorithm's pyramid, `levels` deep, followed by range
+    /// projection at this opening radius when `range_projection` is `Some`.
+    Laplacian {
+        levels: u32,
+        range_projection: Option<u32>,
+    },
+    /// The `weighted-average` algorithm: a score window of `radius` pixels
+    /// raised to `exponent`.
+    WeightedAverage { radius: u32, exponent: f32 },
+    /// The `depth-map` algorithm: a raw score window of `score_radius`
+    /// pixels, smoothed over a window of `smoothing_radius`.
+    DepthMap {
+        score_radius: u32,
+        smoothing_radius: u32,
+    },
+}
+
+/// What a run looks like when a backend is asked whether its device or the
+/// host should fuse it.
+pub struct DeviceQuery<'a> {
+    pub algorithm: &'a dyn StackAlgorithm,
+    /// The algorithm's resolved parameter values.
+    pub values: &'a ParamValues,
+    pub method: FuseMethod,
+    pub frame: (u32, u32),
+    pub samples_per_pixel: u32,
+    pub sample_format: SampleFormat,
+    /// Whether the run aligns its frames, so its tiles are warped.
+    pub aligned: bool,
+    /// The tile side the run plans for the device and for the host.
+    pub device_tile_size: u32,
+    pub host_tile_size: u32,
+    /// The host's worker threads.
+    pub threads: usize,
+    /// The run's frames, for a measurement that reads the real data.
+    pub reader: &'a dyn TileReader,
+    /// How many frames `reader` holds.
+    pub frames: usize,
+}
+
+/// A backend's answer to [`TileBackend::device_verdict`]: which side fuses the
+/// run, and the line that says why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceVerdict {
+    /// `true` when the backend's device fuses, `false` when the host does.
+    pub device: bool,
+    pub reason: String,
+    /// Set when the backend wants the run's rate back through
+    /// [`TileBackend::run_rate`], under this key.
+    pub run_key: Option<String>,
+}
+
+/// What a run that fused every tile on the verdict's side achieved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunRate {
+    /// The side that fused: `true` for the device.
+    pub device: bool,
+    /// Megapixels per second: the pixels the tiles read over the fuse stage's
+    /// seconds. Falls roughly as 1 over the frame count.
+    pub mpx_per_s: f64,
+    /// Frame pixels fused per second, `frames x width x height` over the fuse
+    /// stage's seconds, which does not depend on the frame count or size.
+    pub pixel_frames_per_s: f64,
+}
+
 /// One tile-shaped GPU operation. `Send + Sync` and object-safe for the same
 /// reason every other seam in this crate is
 /// ([`crate::algorithm::TileReader`], [`crate::tile::TileConsumer`]): every
@@ -118,15 +217,39 @@ pub trait TileBackend: Send + Sync {
         None
     }
 
+    /// The steps by which an allocation refusal lowered this backend's tiles
+    /// in flight since the last call, each as `(live tiles at the refusal, new
+    /// limit)`, and restores the limit. Empty for a backend that never lowers
+    /// it.
+    fn take_in_flight_reductions(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
+    /// Whether the run `query` describes fuses on this backend's device or on
+    /// the host, asked once where the run plans its tiles. A host verdict
+    /// keeps the device, and the align stage's accelerator, unused for the
+    /// whole run. `None` keeps the device and says nothing, which is the
+    /// default.
+    fn device_verdict(&self, _query: &DeviceQuery<'_>) -> Option<DeviceVerdict> {
+        None
+    }
+
+    /// The rate of a run that fused every tile on the side its verdict chose.
+    /// Called once after such a run, under the [`DeviceVerdict::run_key`] its
+    /// verdict carried; a run that fails, is cancelled, resumes, finishes a
+    /// tile on the other side, or overlaps its alignment with the fuse
+    /// reports nothing. Defaults to ignoring it.
+    fn run_rate(&self, _key: &str, _rate: &RunRate) {}
+
     /// The largest side, in pixels, of a square read rect this backend accepts
-    /// at `samples_per_pixel`; the tile planner never plans a larger tile.
-    /// Defaults to no limit.
-    fn max_tile_size(&self, _samples_per_pixel: u32) -> u32 {
+    /// at `samples_per_pixel` for fusion `method`; the tile planner never plans
+    /// a larger tile. Defaults to no limit.
+    fn max_tile_size(&self, _samples_per_pixel: u32, _method: FuseMethod) -> u32 {
         u32::MAX
     }
 
-    /// Why one `width` x `height` tile at `samples_per_pixel`, pyramid depth
-    /// `levels`, `transforms` and the reader's `sample_format` (the shape
+    /// Why one `width` x `height` tile at `samples_per_pixel`, fusion
+    /// `method`, `transforms` and the reader's `sample_format` (the shape
     /// [`Self::warp_fuse_tile`] takes) cannot run on this backend's device, as
     /// a message naming the host path the run continues on; `None` when it
     /// fits. A caller that gets `Some` fuses on the host instead of calling
@@ -137,10 +260,59 @@ pub trait TileBackend: Send + Sync {
         _width: u32,
         _height: u32,
         _samples_per_pixel: u32,
-        _levels: u32,
+        _method: FuseMethod,
         _transforms: &[Transform],
         _sample_format: SampleFormat,
     ) -> Option<String> {
+        None
+    }
+
+    /// The most tiles of one `width` x `height` shape (the arguments of
+    /// [`Self::tile_budget_shortfall`]) this backend's device holds at once
+    /// once a run's claims reach its budget cap, which sizes a derived tile.
+    /// `None` for a backend that has no budget of its own, which is the default:
+    /// the planner then sizes tiles from the host's threads.
+    fn device_tiles_in_flight(
+        &self,
+        _width: u32,
+        _height: u32,
+        _samples_per_pixel: u32,
+        _method: FuseMethod,
+        _transforms: &[Transform],
+        _sample_format: SampleFormat,
+    ) -> Option<usize> {
+        None
+    }
+
+    /// Whether the tiles of a run fusing with `method` over `transforms` (empty
+    /// for an unaligned run) are bound by host-side work per tile rather than by
+    /// the device, so that a derived tile plan keeps the tile concurrency of
+    /// the method's default size. `false` is the default. A stated size is not
+    /// affected.
+    fn derived_tiles_keep_host_workers(
+        &self,
+        _method: FuseMethod,
+        _transforms: &[Transform],
+    ) -> bool {
+        false
+    }
+
+    /// Claims the device budget for a run of `tiles_in_flight` tiles of one
+    /// `width` x `height` shape (the arguments of
+    /// [`Self::tile_budget_shortfall`]), held until the returned claim drops.
+    /// `None` for a backend whose budget does not depend on the run, which is
+    /// the default.
+    #[allow(clippy::too_many_arguments)]
+    fn claim_device_budget(
+        &self,
+        _width: u32,
+        _height: u32,
+        _samples_per_pixel: u32,
+        _method: FuseMethod,
+        _transforms: &[Transform],
+        _sample_format: SampleFormat,
+        _tiles_in_flight: usize,
+    ) -> Option<DeviceClaim> {
         None
     }
 
@@ -168,13 +340,24 @@ pub trait TileBackend: Send + Sync {
     /// Drives the whole tile through both stages in one call: warps every
     /// frame's contribution to `rect` (an identity entry in `transforms` is
     /// the identical short-circuit `WarpingReader` uses -- "read `rect`
-    /// directly", never a dispatch) and fuses the result with the
-    /// `laplacian` algorithm's pyramid depth `levels`, keeping every
-    /// intermediate resident on the GPU implementation's own device.
-    /// `transforms[i]` is frame `i`'s reference-to-frame transform, the same
-    /// index-is-frame convention [`crate::align::WarpingReader`]
+    /// directly", never a dispatch) and fuses the result with `method`,
+    /// keeping every intermediate resident on the GPU implementation's own
+    /// device.
+    /// Slot `i` of `transforms` is frame `i`'s reference-to-frame transform,
+    /// the same index-is-frame convention [`crate::align::WarpingReader`]
     /// already carries -- `transforms.len()` is the frame count, so there is
-    /// no separate `frame_count` argument.
+    /// no separate `frame_count` argument. Frames are visited in ascending
+    /// order, each waiting on its slot ([`TransformSlots::wait`]). A backend
+    /// that holds a shared budget while it fuses waits for every slot before
+    /// it takes that budget, because the alignment may need the same budget.
+    ///
+    /// A warped frame is warped over `cone`, a rect inside `rect`, only; the
+    /// ring around it is zero and counts as covered. `cone == rect` warps the
+    /// whole of `rect`.
+    ///
+    /// A tile the device cannot reproduce for `method` returns
+    /// [`AlgorithmError::HostRequired`], which the caller finishes on the
+    /// host; the device is not lost.
     ///
     /// Returns `AlgorithmError`, not `AlignError` like [`Self::warp_tile`]:
     /// this value crosses into [`crate::tile::TileConsumer::consume`], which
@@ -182,26 +365,30 @@ pub trait TileBackend: Send + Sync {
     /// `AlgorithmError::Failed { algorithm: "warp", detail }` exactly the way
     /// [`crate::align::WarpingReader`] already wraps it -- so
     /// the two paths' error text is identical.
+    #[allow(clippy::too_many_arguments)]
     fn warp_fuse_tile(
         &self,
         reader: &dyn TileReader,
         frame: (u32, u32),
-        transforms: &[Transform],
+        transforms: &TransformSlots,
         rect: Rect,
+        cone: Rect,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
     ) -> Result<TileOutput, AlgorithmError>;
 
     /// [`Self::warp_fuse_tile`] with the fused tile read back as `f32`,
     /// nothing clamped to 16 bits. A backend without an `f32` output refuses.
+    #[allow(clippy::too_many_arguments)]
     fn warp_fuse_tile_f32(
         &self,
         _reader: &dyn TileReader,
         _frame: (u32, u32),
-        _transforms: &[Transform],
+        _transforms: &TransformSlots,
         _rect: Rect,
+        _cone: Rect,
         _samples_per_pixel: u32,
-        _levels: u32,
+        _method: FuseMethod,
     ) -> Result<TileOutput<f32>, AlgorithmError> {
         Err(AlgorithmError::Failed {
             algorithm: "warp".to_string(),
@@ -382,14 +569,23 @@ mod tests {
             &self,
             reader: &dyn TileReader,
             frame: (u32, u32),
-            transforms: &[Transform],
+            transforms: &TransformSlots,
             rect: Rect,
+            _cone: Rect,
             samples_per_pixel: u32,
-            levels: u32,
+            method: FuseMethod,
         ) -> Result<TileOutput, AlgorithmError> {
+            let FuseMethod::Laplacian {
+                levels,
+                range_projection,
+            } = method
+            else {
+                panic!("the dummy backend fuses Laplacian tiles only");
+            };
             let mut tiles = Vec::with_capacity(transforms.len());
-            for (i, t) in transforms.iter().enumerate() {
-                let tile = if *t == Transform::identity() {
+            for i in 0..transforms.len() {
+                let t = transforms.wait(i)?;
+                let tile = if t == Transform::identity() {
                     let mut samples =
                         vec![0u16; (rect.width * rect.height * samples_per_pixel) as usize];
                     reader.read(ReadReq::plain(i, rect), ReadBuf::U16(&mut samples))?;
@@ -399,7 +595,7 @@ mod tests {
                         samples,
                     }
                 } else {
-                    crate::align::warp::warp_tile(reader, i, frame, samples_per_pixel, rect, t)
+                    crate::align::warp::warp_tile(reader, i, frame, samples_per_pixel, rect, &t)
                         .map_err(|source| AlgorithmError::Failed {
                             algorithm: "warp".to_string(),
                             detail: source.to_string(),
@@ -410,9 +606,53 @@ mod tests {
             }
             let ctx = TileCtx::new(rect, &tiles);
             let mut cfg = ParamValues::new();
-            cfg.insert("levels".to_string(), ParamValue::Int(levels as i64));
+            cfg.insert("levels".to_string(), ParamValue::Int(i64::from(levels)));
+            if let Some(radius) = range_projection {
+                cfg.insert("range-projection".to_string(), ParamValue::Bool(true));
+                cfg.insert(
+                    "range-projection-radius".to_string(),
+                    ParamValue::Int(i64::from(radius)),
+                );
+            }
             Laplacian.fuse(&ctx, &cfg)
         }
+    }
+
+    #[test]
+    fn backend_receives_range_projection_from_the_values() {
+        let with = |entries: &[(&str, ParamValue)]| {
+            let mut values = ParamValues::new();
+            for (id, value) in entries {
+                values.insert((*id).to_string(), value.clone());
+            }
+            values.insert("levels".to_string(), ParamValue::Int(3));
+            Laplacian.device_method(&values).expect("a device method")
+        };
+        let on = ParamValue::Bool(true);
+        let off = ParamValue::Bool(false);
+        let radius = ParamValue::Int(6);
+        let params = |range_projection| FuseMethod::Laplacian {
+            levels: 3,
+            range_projection,
+        };
+        assert_eq!(with(&[("range-projection", on.clone())]), params(Some(4)));
+        assert_eq!(
+            with(&[
+                ("range-projection", on),
+                ("range-projection-radius", radius.clone())
+            ]),
+            params(Some(6))
+        );
+        assert_eq!(with(&[("range-projection", off.clone())]), params(None));
+        assert_eq!(
+            with(&[
+                ("range-projection", off),
+                ("range-projection-radius", radius.clone())
+            ]),
+            params(None)
+        );
+        assert_eq!(with(&[("range-projection-radius", radius)]), params(None));
+        assert_eq!(with(&[]), params(None));
     }
 
     #[test]

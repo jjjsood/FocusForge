@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// One retained notification in the center: kind icon, title and context line;
-// selected it takes the overlay fill, expanded it shows the full message and,
-// for a crash record, its state line and the Acknowledge and Diagnostics
-// actions. A rule closes the row.
+// One retained notification. Expanded, it shows the full message and, for a
+// crash record, its state and actions.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
 import { FFButton } from "ff_button.slint";
-import { FFDivider } from "ff_divider.slint";
-import { FFHeading } from "ff_heading.slint";
 import { FFNotificationGlyph } from "ff_notification_glyph.slint";
 import { FFRowText } from "ff_row_text.slint";
 
@@ -17,124 +14,192 @@ export component FFNotificationRow inherits Rectangle {
     in property <string> kind: "info";
     in property <string> title: "";
     in property <string> context: "";
+    in property <string> time: "";
     in property <string> message: "";
+    // A dot in a fixed column before the time; the title ends before it.
+    in property <bool> new: false;
     in property <bool> selected: false;
-    // The full message (and the crash actions) show; a selected row is
-    // normally expanded.
+    // The full message (and the actions) show; a selected row is normally
+    // expanded.
     in property <bool> expanded: false;
-    // Keyboard focus ring around the card.
+    // Keyboard focus line on the row's edge.
     in property <bool> focused: false;
+    // Drawn without the pointer being there, as `FFField`'s own `hovered` is.
+    in property <bool> hovered: false;
     // "" for a record without crash actions; otherwise "unacknowledged" |
     // "failed" | "unavailable" | "acknowledged".
     in property <string> crash-state: "";
     // The stored failure text, shown under the failed-acknowledgement line.
     in property <string> crash-error: "";
+    // "" for a record without a Settings shortcut; otherwise "working-folder"
+    // | "folder". The expanded row then shows its button.
+    in property <string> action: "";
     callback clicked();
     callback acknowledge();
     callback diagnostics();
+    callback change-working-folder();
+    // How far the elided context, or a title that does not wrap, exceeds its
+    // box; 0 when they fit.
+    @testable out property <length> text-overflow: max(0px, context-text.preferred-width - context-text.width,
+        title-text.wrap == TextWrap.no-wrap ? title-text.preferred-width - title-text.width : 0px);
 
-    // The card's inset on the left, right and bottom; the text column starts
-    // one glyph and its gap after the left inset.
-    property <length> pad: Theme.space-4;
-    property <length> text-x: root.pad + 26px;
-    property <length> card-min-height: 76px;
+    // What the title needs beyond one line.
+    property <length> title-extra: title-text.height - root.line-height;
+    property <length> closed-height: 52px + root.title-extra;
+    property <length> text-x: 38px;
+    property <length> line-height: 20px;
+    property <length> new-mark-x: 307px;
+    property <bool> marked: root.selected || root.expanded;
+    property <color> meta-ink: root.marked ? Theme.text-secondary : Theme.text-muted;
+    // 0 closed, 1 open; the height follows it, and the body stays until the
+    // row has folded back.
+    property <float> open: root.expanded ? 1 : 0;
+    animate open { duration: Theme.motion-fast; easing: ease-out; }
+    property <bool> drawn: root.expanded || root.open > 0;
+    property <length> open-height: body.preferred-height > 0px
+        ? body.y + body.preferred-height + 10px
+        : root.closed-height;
 
-    height: Theme.space-4 + card.height + 1px;
+    height: card.height;
 
-    VerticalLayout {
-        padding-top: Theme.space-4;
+    card := Rectangle {
+        height: root.closed-height + (root.open-height - root.closed-height) * root.open;
+        clip: root.open > 0 && root.open < 1;
+        border-radius: Theme.radius-row;
+        background: area.has-hover || root.hovered ? Theme.surface-hover : transparent;
+        accessible-role: list-item;
+        accessible-label: root.title;
+        accessible-checked: root.selected;
 
-        card := Rectangle {
-            height: root.expanded
-                ? max(root.card-min-height, body.y + body.preferred-height + root.pad)
-                : root.card-min-height;
-            background: root.selected ? Theme.surface-overlay : transparent;
-            border-width: root.focused ? 1px : 0px;
-            border-color: Theme.accent-default;
-            accessible-role: list-item;
-            accessible-label: root.title;
-            accessible-checked: root.selected;
+        area := TouchArea {
+            clicked => { root.clicked(); }
+        }
 
-            TouchArea {
-                clicked => { root.clicked(); }
+        if root.marked: tint := Rectangle {
+            border-radius: Theme.radius-row;
+            background: Theme.row-tint-neutral;
+        }
+
+        FFNotificationGlyph {
+            x: Theme.space-3;
+            y: 9px;
+            kind: root.kind;
+        }
+        title-text := FFRowText {
+            x: root.text-x;
+            y: 6px;
+            width: (root.new ? root.new-mark-x - Theme.space-1 : time-text.x - Theme.space-2) - self.x;
+            height: max(root.line-height, self.preferred-height);
+            text: root.title;
+            wrap: word-wrap;
+        }
+        if root.new: Rectangle {
+            x: root.new-mark-x;
+            y: 13px;
+            width: 6px;
+            height: self.width;
+            border-radius: Theme.radius-pill;
+            background: Theme.text-primary;
+        }
+        time-text := FFRowText {
+            x: parent.width - Theme.space-3 - self.width;
+            y: 6px;
+            width: self.preferred-width;
+            height: root.line-height;
+            text: root.time;
+            caption: true;
+            color: root.meta-ink;
+        }
+        context-text := FFRowText {
+            x: root.text-x;
+            y: 26px + root.title-extra;
+            width: parent.width - self.x - Theme.space-3;
+            height: root.line-height;
+            text: root.context;
+            caption: true;
+            color: root.meta-ink;
+            overflow: elide;
+        }
+
+        body := VerticalLayout {
+            x: root.text-x;
+            y: root.closed-height;
+            width: parent.width - self.x - Theme.space-3;
+            spacing: Theme.space-2;
+            alignment: start;
+
+            if root.drawn && root.message != "": Text {
+                text: root.message;
+                color: Theme.text-secondary;
+                font-size: Theme.text-body.size;
+                wrap: word-wrap;
             }
-
-            FFNotificationGlyph {
-                x: root.pad;
-                y: Theme.space-3;
-                kind: root.kind;
-            }
-            FFHeading {
-                x: root.text-x;
-                y: Theme.space-2;
-                width: parent.width - self.x - root.pad;
-                height: 20px;
-                size: "body";
-                text: root.title;
-                overflow: elide;
-            }
-            FFRowText {
-                x: root.text-x;
-                y: 32px;
-                width: parent.width - self.x - root.pad;
-                height: 20px;
-                text: root.context;
-                muted: true;
-                overflow: elide;
-            }
-
-            body := VerticalLayout {
-                x: root.text-x;
-                y: 61px;
-                width: parent.width - self.x - root.pad;
-                spacing: Theme.space-6;
+            if root.drawn && (root.crash-state == "failed" || root.crash-state == "unavailable"): VerticalLayout {
+                spacing: Theme.space-1;
                 alignment: start;
 
-                if root.expanded: Text {
-                    text: root.message;
-                    color: Theme.text-secondary;
+                Text {
+                    text: root.crash-state == "failed"
+                        ? @tr("Notification row, crash report error" => "Couldn't mark it as seen. Try again.")
+                        : @tr("Notification row, crash report error" => "Crash reports can't be read.");
+                    color: Theme.status-failure;
                     font-size: Theme.text-body.size;
                     wrap: word-wrap;
                 }
-                if root.expanded && (root.crash-state == "failed" || root.crash-state == "unavailable"): VerticalLayout {
-                    spacing: Theme.space-1;
-                    alignment: start;
+                if root.crash-state == "failed" && root.crash-error != "": Text {
+                    text: root.crash-error;
+                    color: Theme.status-failure;
+                    font-size: Theme.text-body.size;
+                    wrap: word-wrap;
+                }
+            }
+            if root.drawn && root.crash-state == "acknowledged": FFRowText {
+                text: @tr("Notification row, crash report status" => "Seen");
+                hint: true;
+                color: root.meta-ink;
+            }
+            if root.drawn && root.action != "": HorizontalLayout {
+                alignment: start;
 
-                    Text {
-                        text: root.crash-state == "failed"
-                            ? "Couldn't mark it as seen. Try again."
-                            : "Crash reports can't be read.";
-                        color: Theme.status-failure;
-                        font-size: Theme.text-body.size;
-                        wrap: word-wrap;
-                    }
-                    if root.crash-state == "failed" && root.crash-error != "": Text {
-                        text: root.crash-error;
-                        color: Theme.status-failure;
-                        font-size: Theme.text-body.size;
-                        wrap: word-wrap;
-                    }
+                FFButton {
+                    kind: "on-overlay";
+                    medium-label: true;
+                    text: root.action == "folder"
+                        ? @tr("Notification row, button" => "Change folder")
+                        : @tr("Notification row, button" => "Change working folder");
+                    tooltip: root.action == "folder"
+                        ? @tr("Notification row, folder tooltip" => "Go to Settings to pick another folder")
+                        : @tr("Notification row, working folder tooltip" => "Go to Settings to pick another working folder");
+                    clicked => { root.change-working-folder(); }
                 }
-                if root.expanded && root.crash-state == "acknowledged": FFRowText {
-                    text: "Seen";
-                    muted: true;
-                    height: 20px;
+            }
+            if root.drawn && root.crash-state != "": HorizontalLayout {
+                alignment: start;
+                spacing: Theme.space-2;
+
+                FFButton {
+                    kind: "on-overlay";
+                    medium-label: true;
+                    dim-label-only: true;
+                    text: @tr("Notification row, button" => "Mark as seen");
+                    enabled: root.crash-state == "unacknowledged" || root.crash-state == "failed";
+                    tooltip: @tr("Notification row, seen tooltip" => "Stop showing this crash report as new");
+                    clicked => { root.acknowledge(); }
                 }
-                if root.expanded && root.crash-state != "": HorizontalLayout {
-                    FFButton {
-                        kind: "secondary";
-                        text: "Mark as seen";
-                        enabled: root.crash-state == "unacknowledged" || root.crash-state == "failed";
-                        clicked => { root.acknowledge(); }
-                    }
-                    FFButton {
-                        kind: "secondary";
-                        text: "Diagnostics";
-                        clicked => { root.diagnostics(); }
-                    }
+                FFButton {
+                    kind: "on-overlay";
+                    medium-label: true;
+                    text: @tr("Notification row, button" => "Diagnostics");
+                    tooltip: @tr("Notification row, diagnostics tooltip" => "Go to Settings to make a support file");
+                    clicked => { root.diagnostics(); }
                 }
             }
         }
-        FFDivider { }
+
+        if root.focused: ring := Rectangle {
+            border-radius: Theme.radius-row;
+            border-width: 1px;
+            border-color: Theme.focus-outline;
+        }
     }
 }

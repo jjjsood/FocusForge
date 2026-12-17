@@ -17,10 +17,12 @@ use focusforge_core::algorithm::{
 };
 use focusforge_core::align::WarpingReader;
 use focusforge_core::align::warp::WarpedTile;
-use focusforge_core::align::{AlignError, SourceFootprint, Transform};
+use focusforge_core::align::{AlignError, SourceFootprint, Transform, TransformSlots};
+use focusforge_core::fuse::depth_map::DepthMap;
 use focusforge_core::fuse::laplacian::Laplacian;
+use focusforge_core::fuse::weighted_average::WeightedAverage;
 use focusforge_core::fuse::{BackendFusionConsumer, FusionConsumer, FusionGeometry};
-use focusforge_core::gpu::{BackendInfo, TileBackend};
+use focusforge_core::gpu::{BackendInfo, FuseMethod, TileBackend};
 use focusforge_core::io::TiffStack;
 use focusforge_core::params::{ParamValue, ParamValues, StackContext};
 use focusforge_core::test_algorithms::MemStack;
@@ -82,19 +84,20 @@ impl TileBackend for DummyBackend {
         &self,
         reader: &dyn TileReader,
         frame: (u32, u32),
-        transforms: &[Transform],
+        transforms: &TransformSlots,
         rect: Rect,
+        _cone: Rect,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
     ) -> Result<TileOutput, AlgorithmError> {
-        laplacian_over(
+        method_over(
             reader,
             frame,
             transforms,
             rect,
             samples_per_pixel,
-            levels,
-            |ctx, cfg| Laplacian.fuse(ctx, cfg),
+            method,
+            |algorithm, ctx, cfg| algorithm.fuse(ctx, cfg),
         )
     }
 
@@ -102,39 +105,86 @@ impl TileBackend for DummyBackend {
         &self,
         reader: &dyn TileReader,
         frame: (u32, u32),
-        transforms: &[Transform],
+        transforms: &TransformSlots,
         rect: Rect,
+        _cone: Rect,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
     ) -> Result<TileOutput<f32>, AlgorithmError> {
-        laplacian_over(
+        method_over(
             reader,
             frame,
             transforms,
             rect,
             samples_per_pixel,
-            levels,
-            |ctx, cfg| Laplacian.fuse_f32(ctx, cfg),
+            method,
+            |algorithm, ctx, cfg| algorithm.fuse_f32(ctx, cfg),
         )
     }
 }
 
+/// The algorithm and resolved values a [`FuseMethod`] stands for.
+fn method_algorithm(method: FuseMethod) -> (&'static dyn StackAlgorithm, ParamValues) {
+    let mut cfg = ParamValues::new();
+    match method {
+        FuseMethod::Laplacian {
+            levels,
+            range_projection,
+        } => {
+            cfg.insert("levels".to_string(), ParamValue::Int(levels as i64));
+            if let Some(radius) = range_projection {
+                cfg.insert("range-projection".to_string(), ParamValue::Bool(true));
+                cfg.insert(
+                    "range-projection-radius".to_string(),
+                    ParamValue::Int(i64::from(radius)),
+                );
+            }
+            (&Laplacian, cfg)
+        }
+        FuseMethod::WeightedAverage { radius, exponent } => {
+            cfg.insert("radius".to_string(), ParamValue::Int(radius as i64));
+            cfg.insert(
+                "weight-exponent".to_string(),
+                ParamValue::Float(f64::from(exponent)),
+            );
+            (&WeightedAverage, cfg)
+        }
+        FuseMethod::DepthMap {
+            score_radius,
+            smoothing_radius,
+        } => {
+            cfg.insert(
+                "score-radius".to_string(),
+                ParamValue::Int(score_radius as i64),
+            );
+            cfg.insert(
+                "smoothing-radius".to_string(),
+                ParamValue::Int(smoothing_radius as i64),
+            );
+            (&DepthMap, cfg)
+        }
+    }
+}
+
 /// `fuse` over a [`TileCtx`] of `reader` warped by `transforms`, with the
-/// Laplacian depth `levels`.
-fn laplacian_over<O>(
+/// algorithm and values of `method`.
+fn method_over<O>(
     reader: &dyn TileReader,
     frame: (u32, u32),
-    transforms: &[Transform],
+    transforms: &TransformSlots,
     rect: Rect,
     samples_per_pixel: u32,
-    levels: u32,
-    fuse: impl FnOnce(&TileCtx<'_>, &ParamValues) -> Result<TileOutput<O>, AlgorithmError>,
+    method: FuseMethod,
+    fuse: impl FnOnce(
+        &dyn StackAlgorithm,
+        &TileCtx<'_>,
+        &ParamValues,
+    ) -> Result<TileOutput<O>, AlgorithmError>,
 ) -> Result<TileOutput<O>, AlgorithmError> {
-    let warping = WarpingReader::new(reader, frame, samples_per_pixel, transforms.to_vec());
+    let warping = WarpingReader::published(reader, frame, samples_per_pixel, transforms);
     let ctx = TileCtx::on_demand(rect, transforms.len(), samples_per_pixel, &warping);
-    let mut cfg = ParamValues::new();
-    cfg.insert("levels".to_string(), ParamValue::Int(levels as i64));
-    fuse(&ctx, &cfg)
+    let (algorithm, cfg) = method_algorithm(method);
+    fuse(algorithm, &ctx, &cfg)
 }
 
 fn open_stack() -> TiffStack {
@@ -228,14 +278,17 @@ fn backend_fusion_consumer_matches_fusion_consumer_byte_for_byte() {
         )
         .expect("create must succeed");
         let backend = DummyBackend;
-        let transforms = vec![Transform::identity(); frame_count];
+        let transforms = TransformSlots::from(vec![Transform::identity(); frame_count]);
         let consumer = BackendFusionConsumer::new(
             &backend,
             &stack,
             (width, height),
-            transforms,
+            &transforms,
             spp,
-            5,
+            FuseMethod::Laplacian {
+                levels: 5,
+                range_projection: None,
+            },
             &sink,
         );
         scheduler.run(&consumer).expect("run must succeed");
@@ -283,13 +336,17 @@ fn abort_drops_the_sinks_writers_through_the_backend_consumer() {
     .expect("create must succeed");
 
     let backend = DummyBackend;
+    let transforms = TransformSlots::from(vec![Transform::identity(); frame_count]);
     let consumer = BackendFusionConsumer::new(
         &backend,
         &stack,
         (width, height),
-        vec![Transform::identity(); frame_count],
+        &transforms,
         spp,
-        5,
+        FuseMethod::Laplacian {
+            levels: 5,
+            range_projection: None,
+        },
         &sink,
     );
     consumer.abort();
@@ -378,20 +435,21 @@ impl TileBackend for LosingBackend {
         &self,
         reader: &dyn TileReader,
         frame: (u32, u32),
-        transforms: &[Transform],
+        transforms: &TransformSlots,
         rect: Rect,
+        _cone: Rect,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
     ) -> Result<TileOutput, AlgorithmError> {
         self.dispatch(rect)?;
-        laplacian_over(
+        method_over(
             reader,
             frame,
             transforms,
             rect,
             samples_per_pixel,
-            levels,
-            |ctx, cfg| Laplacian.fuse(ctx, cfg),
+            method,
+            |algorithm, ctx, cfg| algorithm.fuse(ctx, cfg),
         )
     }
 
@@ -399,20 +457,21 @@ impl TileBackend for LosingBackend {
         &self,
         reader: &dyn TileReader,
         frame: (u32, u32),
-        transforms: &[Transform],
+        transforms: &TransformSlots,
         rect: Rect,
+        _cone: Rect,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
     ) -> Result<TileOutput<f32>, AlgorithmError> {
         self.dispatch(rect)?;
-        laplacian_over(
+        method_over(
             reader,
             frame,
             transforms,
             rect,
             samples_per_pixel,
-            levels,
-            |ctx, cfg| Laplacian.fuse_f32(ctx, cfg),
+            method,
+            |algorithm, ctx, cfg| algorithm.fuse_f32(ctx, cfg),
         )
     }
 }
@@ -496,13 +555,17 @@ fn device_loss_finishes_the_run_on_the_host() {
             FusionConsumer::create(&Laplacian, values.clone(), &fallback_path, None, geometry)
                 .expect("create must succeed");
         let backend = LosingBackend::new(HEALTHY_TILES);
+        let slots = TransformSlots::from(transforms.as_slice());
         let consumer = BackendFusionConsumer::new(
             &backend,
             &stack,
             (width, height),
-            transforms.clone(),
+            &slots,
             spp,
-            LEVELS,
+            FuseMethod::Laplacian {
+                levels: LEVELS,
+                range_projection: None,
+            },
             &sink,
         );
         scheduler
@@ -521,7 +584,6 @@ fn device_loss_finishes_the_run_on_the_host() {
             first <= HEALTHY_TILES,
             "tiles finish out of plan order, yet one of plan indices 0..={HEALTHY_TILES} went to the host, got {first}"
         );
-        drop(consumer);
         sink.finish().expect("finish must succeed");
         fallback_tiles
     };
@@ -591,13 +653,17 @@ fn tiles_with_a_clamped_footprint_reach_the_backend() {
     let sink = FusionConsumer::create(&Laplacian, values, &routed_path, None, geometry)
         .expect("create must succeed");
     let backend = LosingBackend::new(usize::MAX);
+    let slots = TransformSlots::from(transforms.as_slice());
     let consumer = BackendFusionConsumer::new(
         &backend,
         &stack,
         (width, height),
-        transforms.clone(),
+        &slots,
         spp,
-        LEVELS,
+        FuseMethod::Laplacian {
+            levels: LEVELS,
+            range_projection: None,
+        },
         &sink,
     );
     scheduler.run(&consumer).expect("run must succeed");
@@ -612,7 +678,6 @@ fn tiles_with_a_clamped_footprint_reach_the_backend() {
         planned,
         "every planned tile fused on the device"
     );
-    drop(consumer);
     sink.finish().expect("finish must succeed");
 
     let rects = backend.rects.lock().unwrap();
@@ -711,27 +776,27 @@ struct Counters {
     device: usize,
 }
 
-/// Fuses `reader` into a TIFF at `path`, on the host or through `backend`.
-/// Returns the tiles planned and the consumer's counters (all zero without a
-/// backend).
-fn fuse_frames(
+/// Fuses `reader` into a TIFF at `path` with the algorithm `method` names, on
+/// the host or through `backend`. Returns the tiles planned and the
+/// consumer's counters (all zero without a backend).
+fn fuse_with(
     reader: &Frames,
     label: &str,
+    method: FuseMethod,
     backend: Option<&dyn TileBackend>,
 ) -> (PathBuf, usize, Counters) {
     let (width, height) = (reader.wide.width, reader.wide.height);
     let frame_count = reader.wide.frames.len();
     let stack_ctx = StackContext::new(frame_count, width, height, 1);
-    let mut values = ParamValues::new();
-    values.insert("levels".to_string(), ParamValue::Int(F32_LEVELS as i64));
+    let (algorithm, values) = method_algorithm(method);
     let mut options = TileSchedulerOptions::new(scratch_base(label));
+    options.apply_support(algorithm.tile_support(&values));
     options.tile_size = 112;
-    options.levels = F32_LEVELS;
     let path =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("backend_consumer_{label}.tif"));
     let sink = FusionConsumer::create_as(
-        &Laplacian,
-        values,
+        algorithm,
+        values.clone(),
         &path,
         None,
         FusionGeometry {
@@ -754,13 +819,16 @@ fn fuse_frames(
             Counters::default()
         }
         Some(backend) => {
+            let transforms = TransformSlots::from(vec![Transform::identity(); frame_count]);
             let consumer = BackendFusionConsumer::new(
                 backend,
                 reader,
                 (width, height),
-                vec![Transform::identity(); frame_count],
+                &transforms,
                 1,
-                F32_LEVELS,
+                algorithm
+                    .device_method(&values)
+                    .expect("the algorithm has a device method"),
                 &sink,
             );
             scheduler
@@ -775,6 +843,22 @@ fn fuse_frames(
     };
     sink.finish().expect("finish must succeed");
     (path, planned, fallback)
+}
+
+fn fuse_frames(
+    reader: &Frames,
+    label: &str,
+    backend: Option<&dyn TileBackend>,
+) -> (PathBuf, usize, Counters) {
+    fuse_with(
+        reader,
+        label,
+        FuseMethod::Laplacian {
+            levels: F32_LEVELS,
+            range_projection: None,
+        },
+        backend,
+    )
 }
 
 #[test]
@@ -828,4 +912,323 @@ fn dummy_backend_f32_device_loss_finishes_on_the_host() {
         std::fs::read(&lossy).expect("read fallback composite"),
         "a run finished on the host after a device loss equals a pure host run"
     );
+}
+
+/// How a [`MethodBackend`] answers a tile.
+#[derive(Clone, Copy)]
+enum Answer {
+    Fuse,
+    HostRequired,
+    LoseDevice,
+}
+
+/// A backend that records the [`FuseMethod`] of every tile and answers as its
+/// [`Answer`] says; `Fuse` computes the tile on the host's own algorithm.
+struct MethodBackend {
+    answer: Answer,
+    lost: AtomicBool,
+    methods: Mutex<Vec<FuseMethod>>,
+}
+
+impl MethodBackend {
+    fn new(answer: Answer) -> Self {
+        MethodBackend {
+            answer,
+            lost: AtomicBool::new(false),
+            methods: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn answer(&self, method: FuseMethod) -> Result<(), AlgorithmError> {
+        self.methods.lock().unwrap().push(method);
+        match self.answer {
+            Answer::Fuse => Ok(()),
+            Answer::HostRequired => Err(AlgorithmError::HostRequired {
+                reason: "a score past the window ceiling".to_string(),
+            }),
+            Answer::LoseDevice => {
+                self.lost.store(true, Ordering::SeqCst);
+                Err(AlgorithmError::Failed {
+                    algorithm: "warp".to_string(),
+                    detail: "device lost".to_string(),
+                })
+            }
+        }
+    }
+}
+
+impl TileBackend for MethodBackend {
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
+            name: "test-method".into(),
+            backend: "test-method".into(),
+            driver: "test-method".into(),
+            driver_info: "test-method".into(),
+        }
+    }
+
+    fn warp_tile(
+        &self,
+        _reader: &dyn TileReader,
+        _frame_index: usize,
+        _frame: (u32, u32),
+        _samples_per_pixel: u32,
+        _dst: Rect,
+        _transform: &Transform,
+    ) -> Result<WarpedTile, AlignError> {
+        unimplemented!("not exercised by this file's tests")
+    }
+
+    fn device_lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+
+    fn warp_fuse_tile(
+        &self,
+        reader: &dyn TileReader,
+        frame: (u32, u32),
+        transforms: &TransformSlots,
+        rect: Rect,
+        _cone: Rect,
+        samples_per_pixel: u32,
+        method: FuseMethod,
+    ) -> Result<TileOutput, AlgorithmError> {
+        self.answer(method)?;
+        method_over(
+            reader,
+            frame,
+            transforms,
+            rect,
+            samples_per_pixel,
+            method,
+            |algorithm, ctx, cfg| algorithm.fuse(ctx, cfg),
+        )
+    }
+
+    fn warp_fuse_tile_f32(
+        &self,
+        reader: &dyn TileReader,
+        frame: (u32, u32),
+        transforms: &TransformSlots,
+        rect: Rect,
+        _cone: Rect,
+        samples_per_pixel: u32,
+        method: FuseMethod,
+    ) -> Result<TileOutput<f32>, AlgorithmError> {
+        self.answer(method)?;
+        method_over(
+            reader,
+            frame,
+            transforms,
+            rect,
+            samples_per_pixel,
+            method,
+            |algorithm, ctx, cfg| algorithm.fuse_f32(ctx, cfg),
+        )
+    }
+}
+
+/// Off the defaults (radius 16, exponent 4.0), so a method that falls back to
+/// them is caught.
+const WEIGHTED: FuseMethod = FuseMethod::WeightedAverage {
+    radius: 5,
+    exponent: 2.5,
+};
+
+/// Off the defaults (score radius 4, smoothing radius 8).
+const DEPTH: FuseMethod = FuseMethod::DepthMap {
+    score_radius: 3,
+    smoothing_radius: 11,
+};
+
+const METHODS: [(FuseMethod, &str); 2] = [(WEIGHTED, "wa"), (DEPTH, "depth")];
+
+#[test]
+fn backend_consumer_hands_the_backend_the_run_method() {
+    let reader = Frames::new(260, 190, 3, SampleFormat::U16);
+    for (method, label) in METHODS {
+        let backend = MethodBackend::new(Answer::Fuse);
+        let (_, planned, counters) =
+            fuse_with(&reader, &format!("{label}_method"), method, Some(&backend));
+        let methods = backend.methods.lock().unwrap();
+        assert_eq!(
+            counters.device, planned,
+            "{label}: every tile fused on the device"
+        );
+        assert_eq!(*methods, vec![method; planned], "{label}");
+    }
+
+    let laplacian = MethodBackend::new(Answer::Fuse);
+    let (_, planned, _) = fuse_frames(&reader, "wa_method_laplacian", Some(&laplacian));
+    assert_eq!(
+        *laplacian.methods.lock().unwrap(),
+        vec![
+            FuseMethod::Laplacian {
+                levels: F32_LEVELS,
+                range_projection: None
+            };
+            planned
+        ]
+    );
+}
+
+/// A tile the device cannot reproduce and a tile lost with the device both end
+/// as the backend-free run; only the lost one counts as a fallback.
+#[test]
+fn backend_consumer_host_finish_equals_the_backend_free_run() {
+    for ((method, name), (format, label)) in METHODS.into_iter().flat_map(|method| {
+        [(SampleFormat::U16, "u16"), (SampleFormat::F32, "f32")].map(|format| (method, format))
+    }) {
+        let label = format!("{name} {label}");
+        let reader = Frames::new(260, 190, 3, format);
+        let (host, planned, _) = fuse_with(&reader, &format!("host_{label}"), method, None);
+        assert!(planned >= 3, "tile seams must be crossed: {planned} tiles");
+        let host_bytes = std::fs::read(&host).expect("read host composite");
+
+        let required = MethodBackend::new(Answer::HostRequired);
+        let (via_required, _, counters) = fuse_with(
+            &reader,
+            &format!("required_{label}"),
+            method,
+            Some(&required),
+        );
+        assert_eq!(
+            std::fs::read(&via_required).expect("read host-required composite"),
+            host_bytes,
+            "{label}: a host-required tile equals the backend-free run"
+        );
+        assert_eq!(counters.host, 0, "{label}: a host-required tile is no loss");
+        assert_eq!(counters.first_host, None);
+        assert_eq!(counters.device, 0);
+        assert_eq!(required.methods.lock().unwrap().len(), planned);
+
+        let lost = MethodBackend::new(Answer::LoseDevice);
+        let (via_lost, _, counters) =
+            fuse_with(&reader, &format!("lost_{label}"), method, Some(&lost));
+        assert_eq!(
+            std::fs::read(&via_lost).expect("read device-lost composite"),
+            host_bytes,
+            "{label}: a device-lost tile equals the backend-free run"
+        );
+        assert_eq!(counters.host, planned, "{label}: every tile counts as lost");
+    }
+}
+
+/// Records the method of every fuse call, then fuses without range
+/// projection, which the single-channel frames cannot take.
+#[derive(Default)]
+struct RecordingBackend {
+    u16_calls: Mutex<Vec<FuseMethod>>,
+    f32_calls: Mutex<Vec<FuseMethod>>,
+}
+
+/// `method` with range projection off.
+fn without_projection(method: FuseMethod) -> FuseMethod {
+    match method {
+        FuseMethod::Laplacian { levels, .. } => FuseMethod::Laplacian {
+            levels,
+            range_projection: None,
+        },
+        other => other,
+    }
+}
+
+impl TileBackend for RecordingBackend {
+    fn info(&self) -> BackendInfo {
+        DummyBackend.info()
+    }
+
+    fn warp_tile(
+        &self,
+        _reader: &dyn TileReader,
+        _frame_index: usize,
+        _frame: (u32, u32),
+        _samples_per_pixel: u32,
+        _dst: Rect,
+        _transform: &Transform,
+    ) -> Result<WarpedTile, AlignError> {
+        unimplemented!("not exercised by this file's tests")
+    }
+
+    fn warp_fuse_tile(
+        &self,
+        reader: &dyn TileReader,
+        frame: (u32, u32),
+        transforms: &TransformSlots,
+        rect: Rect,
+        cone: Rect,
+        samples_per_pixel: u32,
+        method: FuseMethod,
+    ) -> Result<TileOutput, AlgorithmError> {
+        self.u16_calls.lock().unwrap().push(method);
+        DummyBackend.warp_fuse_tile(
+            reader,
+            frame,
+            transforms,
+            rect,
+            cone,
+            samples_per_pixel,
+            without_projection(method),
+        )
+    }
+
+    fn warp_fuse_tile_f32(
+        &self,
+        reader: &dyn TileReader,
+        frame: (u32, u32),
+        transforms: &TransformSlots,
+        rect: Rect,
+        cone: Rect,
+        samples_per_pixel: u32,
+        method: FuseMethod,
+    ) -> Result<TileOutput<f32>, AlgorithmError> {
+        self.f32_calls.lock().unwrap().push(method);
+        DummyBackend.warp_fuse_tile_f32(
+            reader,
+            frame,
+            transforms,
+            rect,
+            cone,
+            samples_per_pixel,
+            without_projection(method),
+        )
+    }
+}
+
+#[test]
+fn backend_receives_range_projection_through_the_consumer() {
+    for (format, label) in [(SampleFormat::U16, "u16"), (SampleFormat::F32, "f32")] {
+        let reader = Frames::new(260, 190, 3, format);
+        for radius in [Some(4), Some(6), None] {
+            let backend = RecordingBackend::default();
+            let method = FuseMethod::Laplacian {
+                levels: F32_LEVELS,
+                range_projection: radius,
+            };
+            let (_, planned, counters) = fuse_with(
+                &reader,
+                &format!("params_{label}_{radius:?}"),
+                method,
+                Some(&backend),
+            );
+            assert!(planned > 1, "{label}: more than one tile is planned");
+            assert_eq!(
+                counters.device, planned,
+                "{label}: every tile on the device"
+            );
+            let (called, untouched) = match format {
+                SampleFormat::U16 => (&backend.u16_calls, &backend.f32_calls),
+                SampleFormat::F32 => (&backend.f32_calls, &backend.u16_calls),
+            };
+            assert_eq!(
+                *called.lock().unwrap(),
+                vec![method; planned],
+                "{label} {radius:?}: every tile's call carries the consumer's method"
+            );
+            assert!(
+                untouched.lock().unwrap().is_empty(),
+                "{label}: one path only"
+            );
+        }
+    }
 }

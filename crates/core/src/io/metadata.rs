@@ -93,9 +93,9 @@ pub(crate) fn set_entry(entries: &mut Vec<TagEntry>, entry: TagEntry) {
 /// Rewrites `source` for one export: `Software` (305) and `DateTime` (306)
 /// become the export's own identity and moment, `OffsetTime` (36880)
 /// becomes that moment's UTC offset, and the EXIF image-dimension tags
-/// (40962/40963) become `width`/`height`, and a TIFF source's Orientation
-/// (274) becomes 1. `now` is the caller's own reading of the clock, so a
-/// test can pin it.
+/// (40962/40963) become `width`/`height`, and the source's Orientation
+/// (274), if it has one, becomes 1. `now` is the caller's own reading of the
+/// clock, so a test can pin it.
 pub(crate) fn rewrite(
     source: &SourceMetadata,
     width: u32,
@@ -115,8 +115,8 @@ pub(crate) fn rewrite(
         exif_tag_entry(ExifTag::ModifyDate, &exif_datetime(now)),
     );
 
-    // A TIFF source is read upright, so the export's pixels need no turn.
-    if source.kind == SourceKind::Tiff && ifd0.iter().any(|entry| entry.tag == 274) {
+    // Every source is read upright, so the export's pixels need no turn.
+    if ifd0.iter().any(|entry| entry.tag == 274) {
         set_entry(&mut ifd0, exif_tag_entry(ExifTag::Orientation, &1u16));
     }
 
@@ -722,8 +722,8 @@ fn dng_rationals(tag: u16, values: &[f64]) -> TagEntry {
 /// The IFD0 entries that make a 16-bit, three-sample file a linear DNG 1.4
 /// in `colour`'s camera space: LinearRaw photometric interpretation, black 0
 /// and white 65535, the camera identity, its matrices with their camera
-/// calibrations, analog balance and as-shot neutral, and the frame's
-/// orientation.
+/// calibrations, analog balance and as-shot neutral, and Orientation 1: the
+/// pixels are upright.
 pub(crate) fn dng_entries(colour: &DngColour) -> Vec<TagEntry> {
     // Adobe's raw reader takes the main image only from an IFD that carries this tag.
     const TAG_NEW_SUBFILE_TYPE: u16 = 254;
@@ -772,10 +772,8 @@ pub(crate) fn dng_entries(colour: &DngColour) -> Vec<TagEntry> {
                 .collect(),
         ),
         dng_rationals(TAG_AS_SHOT_NEUTRAL, &colour.as_shot_neutral),
+        dng_shorts(TAG_ORIENTATION, &[1]),
     ];
-    if let Some(orientation) = colour.orientation {
-        entries.push(dng_shorts(TAG_ORIENTATION, &[orientation]));
-    }
     for (slot, matrix) in colour.matrices.iter().enumerate() {
         let values: Vec<f64> = matrix.xyz_to_camera.iter().map(|&v| f64::from(v)).collect();
         entries.push(dng_srationals(TAG_COLOR_MATRIX_1 + slot as u16, &values));
@@ -1271,6 +1269,24 @@ mod tests {
             rewritten.exif.iter().find(|e| e.tag == 36867),
             tags.exif.first()
         );
+    }
+
+    #[test]
+    fn raw_source_orientation_is_rewritten_to_one() {
+        let source = |ifd0| SourceMetadata {
+            kind: SourceKind::Raw,
+            ifd0,
+            ..populated_tiff_source()
+        };
+        let now = fixed_offset_hms(0, 2026, 1, 1, 0, 0, 0);
+
+        let tagged = source(vec![exif_tag_entry(ExifTag::Orientation, &8u16)]);
+        let rewritten = rewrite(&tagged, 3, 4, &now);
+        let orientation = rewritten.ifd0.iter().find(|e| e.tag == 274).expect("274");
+        assert_eq!(orientation.value, 1u16.to_le_bytes());
+
+        let rewritten = rewrite(&source(Vec::new()), 4, 3, &now);
+        assert!(rewritten.ifd0.iter().all(|e| e.tag != 274));
     }
 
     fn xmp_through_plan(packet: &[u8], kind: SourceKind) -> Option<Vec<u8>> {

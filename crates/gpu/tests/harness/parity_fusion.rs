@@ -29,7 +29,8 @@ use focusforge_gpu::pack::{packed_len, unpack_samples};
 use focusforge_gpu::transfer::{create_storage_buffer, download_buffer, download_f32, upload_f32};
 
 use crate::common::{
-    NEAR_TIE_REL, assert_matches_cpu_outside_near_ties, open_stack, repeating_mantis, worst_delta,
+    NEAR_TIE_REL, assert_matches_cpu_outside_near_ties, levels_only, open_stack, repeating_mantis,
+    worst_delta,
 };
 
 fn read_tile(stack: &TiffStack, frame: usize, rect: Rect, spp: u32) -> Tile {
@@ -141,23 +142,44 @@ fn gaussian_reduce_matches_cpu() {
         let rect = Rect::new(50, 50, width, height);
         let tile = read_tile(&stack, 3, rect, spp);
         let cpu_plane = Plane::from_u16(&tile.samples, width, height, spp).expect("from_u16");
-        let cpu_reduced = pyramid::reduce(&cpu_plane);
 
-        let src_buffer = upload_plane_f32(device, queue, &cpu_plane);
-        let mut batch = TileBatch::new(device, queue);
-        let (gpu_buffer, out_width, out_height) =
-            gpu_pyramid::reduce(&mut batch, &pipelines, &src_buffer, width, height, spp);
-        batch.submit();
-        assert_eq!(out_width, cpu_reduced.width());
-        assert_eq!(out_height, cpu_reduced.height());
-        let gpu_data = download_f32(device, queue, &gpu_buffer, cpu_reduced.data().len())
-            .expect("download_f32");
+        // The first level reads integer samples; the next two read the
+        // previous reduce's fractional output, where the 6/16 product is
+        // inexact and a fused multiply-add would round differently.
+        let mut input = cpu_plane;
+        for level in 0..3 {
+            let cpu_reduced = pyramid::reduce(&input);
 
-        assert_eq!(
-            gpu_data,
-            cpu_reduced.data(),
-            "reduce must be bit-identical to pyramid::reduce at {width}x{height}"
-        );
+            let src_buffer = upload_plane_f32(device, queue, &input);
+            let mut batch = TileBatch::new(device, queue);
+            let (gpu_buffer, out_width, out_height) = gpu_pyramid::reduce(
+                &mut batch,
+                &pipelines,
+                &src_buffer,
+                input.width(),
+                input.height(),
+                spp,
+            );
+            batch.submit();
+            assert_eq!(out_width, cpu_reduced.width());
+            assert_eq!(out_height, cpu_reduced.height());
+            let gpu_data = download_f32(device, queue, &gpu_buffer, cpu_reduced.data().len())
+                .expect("download_f32");
+
+            let differing = gpu_data
+                .iter()
+                .zip(cpu_reduced.data())
+                .filter(|(g, c)| g.to_bits() != c.to_bits())
+                .count();
+            assert_eq!(
+                differing,
+                0,
+                "reduce must be bit-identical to pyramid::reduce from level {level} to {} at {width}x{height}: {differing} of {} values differ",
+                level + 1,
+                gpu_data.len()
+            );
+            input = cpu_reduced;
+        }
     }
 }
 
@@ -173,36 +195,63 @@ fn laplacian_expand_matches_cpu() {
     let stack = open_stack();
     let spp = stack.header(0).samples_per_pixel;
 
+    let expand_matches = |source: &Plane, out_width: u32, out_height: u32, what: &str| {
+        let cpu_expanded = pyramid::expand(source, out_width, out_height);
+        let src_buffer = upload_plane_f32(device, queue, source);
+        let mut batch = TileBatch::new(device, queue);
+        let gpu_buffer = gpu_pyramid::expand(
+            &mut batch,
+            &pipelines,
+            &src_buffer,
+            source.width(),
+            source.height(),
+            spp,
+            out_width,
+            out_height,
+        );
+        batch.submit();
+        let gpu_data = download_f32(device, queue, &gpu_buffer, cpu_expanded.data().len())
+            .expect("download_f32");
+        let cpu_data = cpu_expanded.data();
+        assert_eq!(gpu_data.len(), cpu_data.len());
+        let differing = gpu_data
+            .iter()
+            .zip(cpu_data)
+            .enumerate()
+            .filter(|(_, (g, c))| g != c)
+            .collect::<Vec<_>>();
+        assert!(
+            differing.is_empty(),
+            "expand must be bit-identical to pyramid::expand {what}: {} of {} samples differ, first at {} (gpu {}, cpu {})",
+            differing.len(),
+            cpu_data.len(),
+            differing[0].0,
+            differing[0].1.0,
+            differing[0].1.1,
+        );
+    };
+
     // Source 101x69 (itself a `ceil`-halved size), target 201x137 -- **not**
     // `2 * src` (202x138), the ambiguity `pyramid::expand`'s doc names.
-    let (src_width, src_height) = (101u32, 69u32);
-    let (out_width, out_height) = (201u32, 137u32);
-    let rect = Rect::new(50, 50, src_width, src_height);
+    let rect = Rect::new(50, 50, 101, 69);
     let tile = read_tile(&stack, 3, rect, spp);
-    let cpu_plane = Plane::from_u16(&tile.samples, src_width, src_height, spp).expect("from_u16");
-    let cpu_expanded = pyramid::expand(&cpu_plane, out_width, out_height);
-
-    let src_buffer = upload_plane_f32(device, queue, &cpu_plane);
-    let mut batch = TileBatch::new(device, queue);
-    let gpu_buffer = gpu_pyramid::expand(
-        &mut batch,
-        &pipelines,
-        &src_buffer,
-        src_width,
-        src_height,
-        spp,
-        out_width,
-        out_height,
+    let integer = Plane::from_u16(&tile.samples, 101, 69, spp).expect("from_u16");
+    expand_matches(
+        &integer,
+        201,
+        137,
+        "on integer samples at explicit non-2x target dims",
     );
-    batch.submit();
-    let gpu_data =
-        download_f32(device, queue, &gpu_buffer, cpu_expanded.data().len()).expect("download_f32");
 
-    assert_eq!(
-        gpu_data,
-        cpu_expanded.data(),
-        "expand must be bit-identical to pyramid::expand at explicit non-2x target dims"
-    );
+    // A reduce output carries fractional samples with a full mantissa, on
+    // which `0.75 * mid` rounds: a device that fuses the product into the sum
+    // differs here and not on integers.
+    let rect = Rect::new(50, 50, 205, 141);
+    let tile = read_tile(&stack, 3, rect, spp);
+    let full = Plane::from_u16(&tile.samples, 205, 141, spp).expect("from_u16");
+    let fractional = pyramid::reduce(&full);
+    assert_eq!((fractional.width(), fractional.height()), (103, 71));
+    expand_matches(&fractional, 205, 141, "on a reduce output at an odd size");
 }
 
 #[test]
@@ -456,18 +505,33 @@ fn residual_large_n_matches_cpu() {
 }
 
 #[test]
-fn tile_at_the_dispatch_limit_matches_cpu() {
-    let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
+fn tile_at_the_device_limit_matches_cpu() {
+    let Some(_shared) = focusforge_gpu::device::shared_device_or_skip() else {
         return;
     };
     let backend = gpu_backend().expect("gpu backend");
-    let spp = 3;
-    let levels = 5;
     // The widest square read rect the device accepts, one row short so the
     // height is odd at the full-resolution level.
-    let side = backend.max_tile_size(spp);
-    let rect = Rect::new(0, 0, side, side - 1);
-    let reader = repeating_mantis(&[0, 2], side, side);
+    let side = backend.max_tile_size(3, levels_only(5));
+    assert_laplace_fuse_matches_cpu("at-limit", Rect::new(0, 0, side, side - 1), 3);
+}
+
+/// 1792 x 1791 at 3 samples per pixel is 9.6 M invocations: three rows of the
+/// folded dispatch, where one row holds 4.19 M.
+#[test]
+fn fuse_spanning_several_dispatch_rows_matches_cpu() {
+    if focusforge_gpu::device::shared_device_or_skip().is_none() {
+        return;
+    }
+    assert_laplace_fuse_matches_cpu("several-rows", Rect::new(0, 0, 1792, 1791), 3);
+}
+
+/// Fuses two repeated mantis frames over `rect` on both twins and compares
+/// them outside near ties.
+fn assert_laplace_fuse_matches_cpu(label: &str, rect: Rect, spp: u32) {
+    let shared = focusforge_gpu::device::shared_device_or_skip().expect("gpu device");
+    let levels = 5;
+    let reader = repeating_mantis(&[0, 2], rect.width, rect.height);
     let (tiles, _) = read_in_memory_tiles(&reader, 2, rect, spp);
 
     let mut cfg = ParamValues::new();
@@ -485,10 +549,10 @@ fn tile_at_the_dispatch_limit_matches_cpu() {
         levels,
         &[],
     )
-    .expect("gpu fuse_tile_gpu at the dispatch limit");
+    .unwrap_or_else(|err| panic!("{label}: gpu fuse_tile_gpu: {err}"));
 
     assert_matches_cpu_outside_near_ties(
-        "at-limit",
+        label,
         &cpu,
         &gpu,
         &tile_samples(&tiles),

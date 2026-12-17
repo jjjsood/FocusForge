@@ -23,8 +23,9 @@ pub const REQUIRED_FEATURES: wgpu::Features = wgpu::Features::empty();
 /// wgpu's downlevel-compatible baseline, unraised; every kernel fits it.
 /// Harness kernel: 2 storage + 1 uniform (limit 4), 1 bind group (limit 4),
 /// `@workgroup_size(64)` (limit 256); a 512x512x3 tile packs to 393,216
-/// words = 1.5 MiB (limits 128 MiB binding, 256 MiB buffer) over 6,144
-/// workgroups (limit 65,535). No optional `Features` are needed.
+/// words = 1.5 MiB (limits 128 MiB binding, 256 MiB buffer). A 1-D dispatch
+/// folds its workgroups into rows of 65,535, so the buffer limits bound a tile,
+/// not the workgroup count. No optional `Features` are needed.
 #[cfg(feature = "gpu")]
 pub fn required_limits() -> wgpu::Limits {
     wgpu::Limits::downlevel_defaults()

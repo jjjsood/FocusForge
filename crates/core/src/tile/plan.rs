@@ -186,6 +186,7 @@ pub struct PlannedTile {
     index: usize,
     interior: Rect,
     read: Rect,
+    cone: Rect,
 }
 
 impl PlannedTile {
@@ -207,6 +208,15 @@ impl PlannedTile {
     /// the never-clamping `read_tile_into`.
     pub fn read(&self) -> Rect {
         self.read
+    }
+
+    /// The part of [`Self::read`] the output at [`Self::interior`] depends
+    /// on: the interior grown by the method's `reach_px` on every side and
+    /// clamped to the read rect. The rest of the read rect only rounds the
+    /// overlap up to the decimation grid. A reach of 0 (unknown) is the
+    /// whole read rect.
+    pub fn cone(&self) -> Rect {
+        self.cone
     }
 }
 
@@ -380,10 +390,26 @@ impl TilePlan {
                 let read_x_end = x.saturating_add(w).saturating_add(margin).min(width);
                 let read_y_end = y.saturating_add(h).saturating_add(margin).min(height);
                 let read = Rect::new(read_x, read_y, read_x_end - read_x, read_y_end - read_y);
+                let cone = if support.reach_px == 0 {
+                    read
+                } else {
+                    let cone_x = x.saturating_sub(support.reach_px).max(read_x);
+                    let cone_y = y.saturating_sub(support.reach_px).max(read_y);
+                    let cone_x_end = x
+                        .saturating_add(w)
+                        .saturating_add(support.reach_px)
+                        .min(read_x_end);
+                    let cone_y_end = y
+                        .saturating_add(h)
+                        .saturating_add(support.reach_px)
+                        .min(read_y_end);
+                    Rect::new(cone_x, cone_y, cone_x_end - cone_x, cone_y_end - cone_y)
+                };
                 tiles.push(PlannedTile {
                     index,
                     interior,
                     read,
+                    cone,
                 });
                 index += 1;
             }
@@ -672,6 +698,54 @@ mod tests {
                     "expected NoInterior naming {tile_size}/{margin}/{levels}/{min_tile_size}, \
                      got {other:?}"
                 )
+            }
+        }
+    }
+
+    #[test]
+    fn the_cone_is_the_interior_grown_by_the_reach_inside_the_read_rect() {
+        let (width, height) = (2003u32, 1517u32);
+        let grown = |tile: &PlannedTile, reach: u32| {
+            let interior = tile.interior();
+            let x = interior.x.saturating_sub(reach);
+            let y = interior.y.saturating_sub(reach);
+            let x_end = (interior.x + interior.width + reach).min(width);
+            let y_end = (interior.y + interior.height + reach).min(height);
+            Rect::new(x, y, x_end - x, y_end - y)
+        };
+        let inside = |outer: Rect, inner: Rect| {
+            inner.x >= outer.x
+                && inner.y >= outer.y
+                && inner.x + inner.width <= outer.x + outer.width
+                && inner.y + inner.height <= outer.y + outer.height
+        };
+        // Reach 0 is the read rect, 140 the Laplace cone under a 160 margin,
+        // 160 a reach that fills its margin.
+        for (reach, tile_size) in [(0u32, 704u32), (140, 704), (160, 704), (68, 400)] {
+            let support = TileSupport {
+                reach_px: reach,
+                decimation_levels: if reach == 68 { 4 } else { 5 },
+            };
+            let plan = TilePlan::new(width, height, tile_size, support)
+                .unwrap_or_else(|e| panic!("reach {reach} must plan at {tile_size}: {e}"));
+            let mut trimmed = 0;
+            for tile in plan.tiles() {
+                let (cone, read) = (tile.cone(), tile.read());
+                assert!(inside(read, cone), "reach {reach} tile {}", tile.index());
+                assert!(
+                    inside(cone, tile.interior()),
+                    "reach {reach} tile {}",
+                    tile.index()
+                );
+                let expected = if reach == 0 { read } else { grown(tile, reach) };
+                assert_eq!(cone, expected, "reach {reach} tile {}", tile.index());
+                if reach == 0 || reach == support.margin() {
+                    assert_eq!(cone, read, "reach {reach} tile {}", tile.index());
+                }
+                trimmed += usize::from(cone != read);
+            }
+            if reach == 140 || reach == 68 {
+                assert!(trimmed > 0, "reach {reach} trims some tile's read rect");
             }
         }
     }

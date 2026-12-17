@@ -22,6 +22,8 @@ use focusforge_core::retouch::blend;
 use focusforge_core::tile::SampleFormat;
 use focusforge_core::zmap::ZMapInfo;
 use focusforge_gui::checkpoints::local_date_and_time;
+use focusforge_gui::picker::DialogWords;
+use focusforge_gui::texts::{Text, TextKey, english};
 use focusforge_gui::{AppController, ShellEvent};
 
 use common::{open_mantis64_tab, raw_dng, save_to_proposed, scratch_controller, settle_all};
@@ -51,20 +53,29 @@ fn save_folder_receives_the_export_under_its_proposed_name() {
     let folder = common::tree("save_folder_export_out");
     focusforge_gui::picker::set_save_folder(folder.clone());
     let mut controller = scratch_controller("save_folder_export");
-    open_fused_tab(&mut controller, "save_folder_export", 3);
+    // Chosen after the tab opens: the algorithm is the tab's own setting.
+    open_mantis64_tab(&mut controller, "save_folder_export", 3);
+    controller.set_fuse_algorithm("depth-map");
+    assert!(controller.start_fuse());
+    settle_all(&mut controller);
+    assert_eq!(controller.checkpoint_count(), Some(1), "the tab must fuse");
+    let title = controller.project_tabs()[0].title.clone();
     controller.checkpoint_export_requested();
     controller.export_select_format("PNG");
 
     let mut proposed = None;
     controller.export_confirmed(|p| {
         proposed = Some(p.to_path_buf());
-        focusforge_gui::picker::pick_save_image(p, ExportFormat::Png)
+        focusforge_gui::picker::pick_save_image(p, ExportFormat::Png, &DialogWords::default())
     });
     assert!(controller.take_export_started(), "the export must start");
     wait_export(&mut controller);
 
     let proposed = proposed.expect("the picker is asked for a destination");
-    assert_eq!(proposed.extension().unwrap(), "png");
+    assert_eq!(
+        proposed.file_name().and_then(|name| name.to_str()),
+        Some(format!("{title}-depth-map.png").as_str())
+    );
     let exported = folder.join(proposed.file_name().unwrap());
     assert!(exported.is_file(), "{} must be written", exported.display());
     assert!(
@@ -277,6 +288,7 @@ fn export_button_opens_the_modal_for_the_current_position() {
     controller.checkpoint_export_requested();
     let context = controller
         .export_copy()
+        .map(english)
         .expect("the modal must open for a saved row");
     assert!(
         !context.contains("edited.ffp"),
@@ -315,6 +327,7 @@ fn export_button_opens_the_modal_for_the_current_position() {
     controller.checkpoint_export_requested();
     let context = controller
         .export_copy()
+        .map(english)
         .expect("the modal must open for a held row");
     assert_eq!(context, "Unsaved result");
 
@@ -334,6 +347,7 @@ fn export_button_opens_the_modal_for_the_current_position() {
     controller.checkpoint_export_requested();
     let context = controller
         .export_copy()
+        .map(english)
         .expect("the modal must open for unsealed edits");
     assert!(context.starts_with("Unsaved edits on "), "{context}");
 }
@@ -352,6 +366,7 @@ fn assert_held_retouch_export_copy(controller: &mut AppController) {
     controller.checkpoint_export_requested();
     let context = controller
         .export_copy()
+        .map(english)
         .expect("the modal must open for a held retouch checkpoint");
     assert!(context.starts_with("Retouch checkpoint on "), "{context}");
     controller.cancel_export();
@@ -364,6 +379,7 @@ fn assert_held_retouch_export_copy(controller: &mut AppController) {
     controller.checkpoint_export_requested();
     let context = controller
         .export_copy()
+        .map(english)
         .expect("the modal must open for unsealed edits");
     assert!(context.starts_with("Unsaved edits on "), "{context}");
 }
@@ -561,7 +577,7 @@ fn live_export_writes_the_unsaved_state_and_changes_nothing() {
     let held_before = controller.held_checkpoints().len();
 
     controller.checkpoint_export_requested();
-    let context = controller.export_copy().unwrap();
+    let context = controller.export_copy().map(english).unwrap();
     assert!(context.starts_with("Unsaved edits on "), "{context}");
     let edited_out = dir.join("edited.tif");
     let picked = edited_out.clone();
@@ -731,7 +747,7 @@ fn refused_export_is_shown_in_the_modal() {
     // is `edited.sources[0]`, removed above.
     assert_eq!(
         lines,
-        &["frame-00.tif — missing".to_string()],
+        &[Text::plain("frame-00.tif — missing")],
         "no heading, exactly one line per missing source"
     );
     assert!(!out.exists(), "a refused export leaves no file");
@@ -760,7 +776,10 @@ fn held_row_exports_from_a_never_saved_tab_without_its_sources() {
     fs::rename(&root, &away).unwrap();
 
     controller.checkpoint_export_requested();
-    let context = controller.export_copy().expect("the modal must still open");
+    let context = controller
+        .export_copy()
+        .map(english)
+        .expect("the modal must still open");
     assert_eq!(context, "Unsaved result");
     let dir = common::tree("export_held_no_sources_out");
     let held_out = dir.join("held.tif");
@@ -838,13 +857,13 @@ fn unwritable_destination_names_the_cause_in_the_modal() {
     assert_eq!(controller.export_stage(), "refused");
     let lines = controller.export_refusal_lines();
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_ne!(
-        lines[0], "Can't export this image.",
+    assert_eq!(
+        lines[0].key,
+        TextKey::ExportNotSaved,
         "an unwritable destination must name its real cause, not the generic fallback: {lines:?}"
     );
     assert!(
-        lines[0].starts_with("Can't save out.tif: ")
-            && lines[0].len() > "Can't save out.tif: ".len(),
+        lines[0].values[0] == "out.tif" && !lines[0].values[1].is_empty(),
         "the line must name the file and the system's cause: {lines:?}"
     );
     assert!(!out.exists());
@@ -915,16 +934,18 @@ fn format_switch_shows_only_that_formats_settings() {
         let view = controller.export_view().expect("the modal is open");
         assert_eq!(view.segments, ["TIFF", "PNG", "JPEG", "DNG"]);
         assert_eq!(view.selected, label);
+        let (note, words) = if format == ExportFormat::Dng {
+            (Text::new(TextKey::ExportDngNote), DNG_NOTE)
+        } else {
+            (Text::plain(""), "")
+        };
+        assert_eq!(view.note, note, "{label}'s note");
+        assert_eq!(english(&view.note), words, "{label}'s note");
         assert_eq!(
-            view.note,
-            if format == ExportFormat::Dng {
-                DNG_NOTE
-            } else {
-                ""
-            },
-            "{label}'s note"
+            view.heading,
+            Text::new(TextKey::ExportFormatSettings).value(label.as_str())
         );
-        assert_eq!(view.heading, format!("{label} SETTINGS"));
+        assert_eq!(english(&view.heading), format!("{label} settings"));
         assert_eq!(view.rows.is_empty(), format == ExportFormat::Dng);
         assert!(view.metadata, "Metadata is on at first open");
         assert_eq!(view.slider_group, format == ExportFormat::Jpeg);
@@ -1239,25 +1260,32 @@ fn modal_export_equals_cli_export_for_every_format() {
 
 #[test]
 fn destination_extension_follows_the_format() {
-    let (mut controller, _edited) = open_edited_modal("export_extension");
-    for (label, extension) in [
-        ("TIFF", "tif"),
-        ("PNG", "png"),
-        ("JPEG", "jpg"),
-        ("DNG", "dng"),
-    ] {
-        controller.export_select_format(label);
-        let mut proposed = None;
-        controller.export_confirmed(|p| {
-            proposed = Some(p.to_path_buf());
-            None
-        });
-        let proposed = proposed.expect("the picker is asked for a destination");
-        assert_eq!(
-            proposed.extension().and_then(|e| e.to_str()),
-            Some(extension),
-            "{label}: {proposed:?}"
-        );
+    let (mut controller, edited) = open_edited_modal("export_extension");
+    let folder = edited.project.parent().unwrap();
+    // The retouched row the modal opened on, then the saved row under it.
+    for row in [&edited.edited, &edited.root] {
+        controller.cancel_export();
+        let index = row_index(&controller, row);
+        controller.select_checkpoint_row(index);
+        controller.checkpoint_export_requested();
+        for (label, extension) in [
+            ("TIFF", "tif"),
+            ("PNG", "png"),
+            ("JPEG", "jpg"),
+            ("DNG", "dng"),
+        ] {
+            controller.export_select_format(label);
+            let mut proposed = None;
+            controller.export_confirmed(|p| {
+                proposed = Some(p.to_path_buf());
+                None
+            });
+            assert_eq!(
+                proposed,
+                Some(folder.join(format!("edited-laplacian-pyramid.{extension}"))),
+                "{label} of row {row}"
+            );
+        }
     }
 }
 
@@ -1424,7 +1452,7 @@ fn a_format_refusal_names_its_cause_and_offers_close_only() {
     assert_eq!(controller.export_stage(), "refused");
     assert_eq!(
         controller.export_refusal_lines(),
-        &["PNG and JPEG can't save this image's extra channels. Use TIFF.".to_string()]
+        &[Text::new(TextKey::ExportExtraChannels)]
     );
     assert!(
         !controller.export_can_locate(),
@@ -1445,8 +1473,7 @@ fn dng_refused_for_a_tiff_project() {
     assert_eq!(controller.export_stage(), "refused");
     assert_eq!(
         controller.export_refusal_lines(),
-        &["DNG needs a project stacked from camera RAW files; this one was stacked from TIFF or JPEG images."
-            .to_string()]
+        &[Text::new(TextKey::ExportDngNeedsRaw)]
     );
     assert!(!controller.export_can_locate(), "Close only");
     assert!(!out.exists(), "a refused export leaves no file");

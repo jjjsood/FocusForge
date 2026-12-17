@@ -14,8 +14,7 @@ use std::path::{Path, PathBuf};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-use crate::crash::{crash_dir, read_dir_sorted, rfc3339};
-use crate::log_dir;
+use crate::crash::{read_dir_sorted, rfc3339};
 
 /// What the home directory and the user name are replaced with.
 const HOME_PLACEHOLDER: &str = "[home]";
@@ -30,9 +29,11 @@ const VERSION_ENTRY: &str = "version.json";
 /// What a bundle is built from.
 #[derive(Debug, Default, Clone)]
 pub struct Options {
-    /// The data directory holding `logs/` and `crashes/`. `None` collects
-    /// nothing, and the bundle holds the generated entries alone.
-    pub data_dir: Option<PathBuf>,
+    /// The folder holding the log files. `None` collects no log.
+    pub log_dir: Option<PathBuf>,
+    /// The folder holding the crash reports. `None` collects no crash
+    /// evidence.
+    pub crash_dir: Option<PathBuf>,
     /// The configuration directory the graphical shell's input map lives
     /// in, reported by the effective-configuration entry.
     pub config_dir: Option<PathBuf>,
@@ -254,18 +255,15 @@ fn generated(name: &str, body: serde_json::Value) -> Entry {
     }
 }
 
-/// The allowlist: `logs/focusforge.jsonl` and its rotated siblings, every
-/// `crashes/*.json`, and `crashes/*.dmp` only when asked for. Anything else
-/// under the data directory is skipped, which is what keeps image data out
+/// The allowlist: `logs/focusforge.jsonl` and its rotated siblings from the
+/// log folder, every `crashes/*.json` from the crash folder, and
+/// `crashes/*.dmp` only when asked for. Anything else in either folder is
+/// skipped, which is what keeps image data out
 /// of a bundle no matter what has been dropped there.
 fn collect(options: &Options) -> (Vec<Entry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut excluded = Vec::new();
-    let Some(data_dir) = options.data_dir.as_deref() else {
-        return (entries, excluded);
-    };
-
-    for (path, name) in read_dir_sorted(&log_dir(data_dir)) {
+    for (path, name) in options.log_dir.iter().flat_map(|dir| read_dir_sorted(dir)) {
         if is_log_name(&name) {
             entries.push(Entry {
                 name: format!("logs/{name}"),
@@ -276,7 +274,11 @@ fn collect(options: &Options) -> (Vec<Entry>, Vec<String>) {
         }
     }
 
-    for (path, name) in read_dir_sorted(&crash_dir(data_dir)) {
+    for (path, name) in options
+        .crash_dir
+        .iter()
+        .flat_map(|dir| read_dir_sorted(dir))
+    {
         let entry_name = format!("crashes/{name}");
         if name.ends_with(".json") {
             entries.push(Entry {
@@ -305,7 +307,7 @@ fn collect(options: &Options) -> (Vec<Entry>, Vec<String>) {
 }
 
 /// `focusforge.jsonl` and `focusforge.<n>.jsonl`, and nothing else.
-fn is_log_name(name: &str) -> bool {
+pub fn is_log_name(name: &str) -> bool {
     match name.strip_prefix("focusforge.").and_then(|rest| {
         rest.strip_suffix(".jsonl")
             .or_else(|| (rest == "jsonl").then_some(""))
@@ -669,7 +671,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let data = seeded_data_dir(root.path());
         let manifest = manifest(&Options {
-            data_dir: Some(data),
+            log_dir: Some(crate::log_dir(&data)),
+            crash_dir: Some(crate::crash_dir(&data)),
             ..Options::default()
         });
 
@@ -694,7 +697,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let data = seeded_data_dir(root.path());
         let manifest = manifest(&Options {
-            data_dir: Some(data),
+            log_dir: Some(crate::log_dir(&data)),
+            crash_dir: Some(crate::crash_dir(&data)),
             ..Options::default()
         });
         let kind = |name: &str| {
@@ -724,7 +728,8 @@ mod tests {
         let data = seeded_data_dir(root.path());
 
         let default = manifest(&Options {
-            data_dir: Some(data.clone()),
+            log_dir: Some(crate::log_dir(&data.clone())),
+            crash_dir: Some(crate::crash_dir(&data.clone())),
             ..Options::default()
         });
         assert_eq!(
@@ -737,7 +742,8 @@ mod tests {
         assert!(!entry_names(&default).iter().any(|n| n.ends_with(".dmp")));
 
         let opted_in = manifest(&Options {
-            data_dir: Some(data),
+            log_dir: Some(crate::log_dir(&data)),
+            crash_dir: Some(crate::crash_dir(&data)),
             include_minidumps: true,
             ..Options::default()
         });
@@ -763,7 +769,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let data = seeded_data_dir(root.path());
         let manifest = manifest(&Options {
-            data_dir: Some(data.clone()),
+            log_dir: Some(crate::log_dir(&data.clone())),
+            crash_dir: Some(crate::crash_dir(&data.clone())),
             include_minidumps: true,
             ..Options::default()
         });
@@ -798,7 +805,8 @@ mod tests {
         )
         .unwrap();
         let manifest = manifest(&Options {
-            data_dir: Some(data),
+            log_dir: Some(crate::log_dir(&data)),
+            crash_dir: Some(crate::crash_dir(&data)),
             ..Options::default()
         });
         let out = root.path().join("bundle.zip");
@@ -852,7 +860,8 @@ mod tests {
     fn a_missing_data_directory_still_yields_the_generated_entries() {
         let root = tempfile::tempdir().unwrap();
         let manifest = manifest(&Options {
-            data_dir: Some(root.path().join("absent")),
+            log_dir: Some(crate::log_dir(&root.path().join("absent"))),
+            crash_dir: Some(crate::crash_dir(&root.path().join("absent"))),
             ..Options::default()
         });
 
@@ -874,7 +883,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let data = seeded_data_dir(root.path());
         let manifest = manifest(&Options {
-            data_dir: Some(data),
+            log_dir: Some(crate::log_dir(&data)),
+            crash_dir: Some(crate::crash_dir(&data)),
             ..Options::default()
         });
         let out = root.path().join("bundle.zip");
@@ -899,7 +909,8 @@ mod tests {
         )
         .unwrap();
         let manifest = manifest(&Options {
-            data_dir: Some(data),
+            log_dir: Some(crate::log_dir(&data)),
+            crash_dir: Some(crate::crash_dir(&data)),
             ..Options::default()
         });
         let out = root.path().join("bundle.zip");

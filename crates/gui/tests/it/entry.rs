@@ -11,8 +11,9 @@ use focusforge_gui::Shell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use focusforge_gui::entry::{GuiProject, ImportRefused};
+use focusforge_gui::entry::{GroupingQuestion, GuiProject, ImportRefused, LocateRefused};
 use focusforge_gui::job::PNG_EXTENSIONS;
+use focusforge_gui::texts::english;
 use focusforge_gui::viewport::PaneRect;
 use focusforge_gui::{AppController, EntryError, OpenAs, OpenOutcome, ShellMode};
 use slint::ComponentHandle;
@@ -36,6 +37,31 @@ fn base_pane() -> (PaneRect, PaneRect) {
             scale_factor: 1.0,
         },
     )
+}
+
+/// The grouping question's body in English.
+fn worded_grouping(question: &GroupingQuestion) -> String {
+    focusforge_gui::overlay::grouping_body(&question.stack_sizes, &question.kinds)
+        .map(|line| english(&line))
+        .join("\n")
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn a_refused_locate_counts_changed_frames_before_missing_ones() {
+    for (missing, changed, words) in [
+        (2, 1, "1 of 3 images here are not this project's frames"),
+        (0, 3, "3 of 3 images here are not this project's frames"),
+        (1, 0, "1 of 3 frames are not in this folder"),
+        (3, 0, "3 of 3 frames are not in this folder"),
+    ] {
+        let refused = LocateRefused {
+            missing,
+            changed,
+            total: 3,
+        };
+        assert_eq!(english(&refused.text()), words);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -95,12 +121,12 @@ fn grouping_question_counts_frames_per_stack() {
         (
             "equal",
             [3, 3],
-            "This folder holds 2 stacks of 3 frames each.",
+            "This folder holds 2 stacks of 3 frames each.\nmanual \u{d7}2",
         ),
         (
             "unequal",
             [3, 4],
-            "This folder holds 2 stacks (3 and 4 frames).",
+            "This folder holds 2 stacks (3 and 4 frames).\nmanual \u{d7}2",
         ),
     ] {
         let root = tree(&format!("entry_per_stack_{label}"));
@@ -119,13 +145,34 @@ fn grouping_question_counts_frames_per_stack() {
         match common::open_and_settle(&mut controller, &[root]) {
             OpenOutcome::Question(question, _) => {
                 assert_eq!(question.stack_sizes, sizes, "{label}");
-                assert_eq!(
-                    focusforge_gui::overlay::grouping_body(&question.stack_sizes),
-                    body,
-                    "{label}"
-                );
+                assert_eq!(worded_grouping(&question), body, "{label}");
             }
             _ => panic!("{label}: two stacks must raise the question"),
+        }
+    }
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn grouping_question_tells_whether_the_stacks_mix_file_kinds() {
+    for (label, second, mixed) in [
+        ("tiff_and_tiff", "tif", false),
+        ("tiff_and_jpeg", "jpg", true),
+    ] {
+        let root = tree(&format!("entry_question_kinds_{label}"));
+        copy_frame_from("mantis-64", &root.join("subject-a"), "00.tif", 0);
+        let other = root.join("subject-b");
+        if second == "jpg" {
+            std::fs::create_dir_all(&other).unwrap();
+            write_jpeg(&other, "00.jpg", 10);
+        } else {
+            copy_frame_from("mantis-64", &other, "00.tif", 1);
+        }
+        match common::open_and_settle(&mut AppController::new(), &[root]) {
+            OpenOutcome::Question(question, _) => {
+                assert_eq!(question.mixed_kinds, mixed, "{label}")
+            }
+            _ => panic!("{label}: two folders must raise the question"),
         }
     }
 }
@@ -516,16 +563,13 @@ fn picked_images_refusals_change_nothing() {
         );
         assert_eq!(controller.project_tabs(), tabs, "{set:?} changes nothing");
         assert_eq!(
-            controller.refusal_title(),
+            controller.refusal_title().map(english).as_deref(),
             title,
             "{set:?}: a set that is not one stack says so; an unreadable file says no frames are here"
         );
-        refusals.push(
-            controller
-                .last_refusal()
-                .expect("a refusal is raised")
-                .to_string(),
-        );
+        refusals.push(english(
+            controller.last_refusal().expect("a refusal is raised"),
+        ));
     }
     assert_eq!(refusals[0], "Not a stack folder or a FocusForge project.");
     assert_eq!(
@@ -566,9 +610,11 @@ fn assert_no_readable_frames_body(controller: &AppController, outcome: OpenOutco
         OpenOutcome::Refused(other) => panic!("expected NoReadableFrames, got {other}"),
         _ => panic!("a folder without readable frames must be refused"),
     }
-    let body = controller
-        .last_refusal()
-        .expect("a refusal message must be recorded");
+    let body = english(
+        controller
+            .last_refusal()
+            .expect("a refusal message must be recorded"),
+    );
     for family in ["TIFF", "JPEG", "RAW"] {
         assert!(body.contains(family), "the body must name {family}: {body}");
     }
@@ -642,7 +688,7 @@ fn unreadable_folder_is_refused_with_its_read_error() {
     let refusal = controller
         .last_refusal()
         .expect("a refusal message must be recorded");
-    assert_eq!(refusal, expected);
+    assert_eq!(english(refusal), expected);
 }
 
 // ---------------------------------------------------------------------
@@ -711,7 +757,7 @@ fn assert_unreadable_frame(
     }
     assert!(controller.project_tabs().is_empty(), "{label}: no tab");
     assert_eq!(
-        controller.refusal_title(),
+        controller.refusal_title().map(english).as_deref(),
         Some("These frames cannot be read"),
         "{label}"
     );
@@ -725,10 +771,11 @@ fn assert_unreadable_frame(
         card.file_name().unwrap().to_string_lossy(),
         "{label}: the card's name"
     );
-    let body = controller
-        .last_refusal()
-        .unwrap_or_else(|| panic!("{label}: a refusal message must be recorded"))
-        .to_string();
+    let body = english(
+        controller
+            .last_refusal()
+            .unwrap_or_else(|| panic!("{label}: a refusal message must be recorded")),
+    );
     assert!(
         body.contains(file),
         "{label}: the body names {file}: {body}"
@@ -903,7 +950,10 @@ fn a_path_that_is_neither_a_folder_nor_a_project_is_refused_by_name() {
     let refusal = controller
         .last_refusal()
         .expect("a refusal message must be recorded");
-    assert_eq!(refusal, "Not a stack folder or a FocusForge project.");
+    assert_eq!(
+        english(refusal),
+        "Not a stack folder or a FocusForge project."
+    );
 }
 
 #[test]
@@ -921,9 +971,14 @@ fn skipped_subfolders_are_reported_not_failed() {
         .notifications()
         .first()
         .expect("the skipped subfolder must be reported");
-    assert_eq!(record.title, "Some images were skipped");
-    assert!(record.message.contains("thumbs"), "{}", record.message);
-    assert!(record.message.starts_with("1 subfolder skipped"));
+    assert_eq!(
+        focusforge_gui::texts::english(&record.title),
+        "Some images were skipped"
+    );
+    assert_eq!(
+        focusforge_gui::texts::english(&record.message),
+        "1 subfolder skipped: thumbs"
+    );
     assert!(
         controller.last_refusal().is_none(),
         "a skipped subfolder is not a failure"
@@ -944,14 +999,14 @@ fn two_skipped_subfolders_make_one_record_naming_both_folders() {
     assert!(matches!(outcome, OpenOutcome::Opened(_)));
     assert_eq!(controller.notifications().len(), 1, "one open, one record");
     let record = &controller.notifications()[0];
-    assert_eq!(record.title, "Some images were skipped");
-    assert!(record.message.starts_with("2 subfolders skipped"));
+    assert_eq!(
+        focusforge_gui::texts::english(&record.title),
+        "Some images were skipped"
+    );
+    let message = focusforge_gui::texts::english(&record.message);
+    assert!(message.starts_with("2 subfolders skipped"), "{message}");
     for name in ["thumbs", "notes"] {
-        assert!(
-            record.message.contains(name),
-            "{name} in {}",
-            record.message
-        );
+        assert!(message.contains(name), "{name} in {message}");
     }
 }
 
@@ -1005,7 +1060,7 @@ fn no_grouping_vocabulary_after_the_answer() {
         OpenOutcome::Question(question, _) => {
             let rendered = format!(
                 "{} Open as one project. Open as {} projects. Cancel",
-                focusforge_gui::overlay::grouping_body(&question.stack_sizes),
+                worded_grouping(&question),
                 question.project_count,
             );
             assert!(!rendered.to_lowercase().contains("group"));
@@ -1150,7 +1205,7 @@ fn tab_strip_scrolls_to_every_tab() {
 /// real width is ever pushed back from Slint. A `changed` handler fires
 /// only for a *later* change, never for the width's initial value, so a
 /// `tab_region_width` left at its untouched default would understate the
-/// strip as narrower than it is: one 228 px tab would read as overflowing
+/// strip as narrower than it is: one 246 px tab would read as overflowing
 /// a strip that was never actually measured, lighting both scroll arrows
 /// over a single tab.
 #[test]
@@ -1165,7 +1220,7 @@ fn a_single_tab_does_not_read_as_overflowing_before_any_resize() {
 
     assert!(
         !controller.can_scroll_right(),
-        "a single 228 px tab must not overflow the strip's real initial width"
+        "a single 246 px tab must not overflow the strip's real initial width"
     );
     assert!(
         !controller.can_scroll_left(),
@@ -1176,7 +1231,10 @@ fn a_single_tab_does_not_read_as_overflowing_before_any_resize() {
 /// An arrow click or a resize must push the new offset to the window.
 #[test]
 fn tab_scroll_changes_reach_the_sink_and_opening_scrolls_into_view() {
-    use focusforge_gui::{ShellEvent, max_tab_scroll, tab_content_width, tab_viewport_width};
+    use focusforge_gui::{
+        STRIP_BOX_WIDTH, ShellEvent, TAB_PITCH, max_tab_scroll, tab_content_width,
+        tab_viewport_width,
+    };
     use std::sync::{Arc, Mutex};
 
     let root = tree("entry_tab_scroll_events");
@@ -1206,7 +1264,7 @@ fn tab_scroll_changes_reach_the_sink_and_opening_scrolls_into_view() {
     }));
 
     controller.scroll_tabs(1);
-    assert_eq!(controller.tab_scroll_x(), 228.0);
+    assert_eq!(controller.tab_scroll_x(), TAB_PITCH);
     assert!(controller.can_scroll_left() && controller.can_scroll_right());
     assert_eq!(*events.lock().unwrap(), [ShellEvent::TabScrollChanged]);
 
@@ -1253,7 +1311,7 @@ fn tab_scroll_changes_reach_the_sink_and_opening_scrolls_into_view() {
     );
 
     // A region wide enough for every tab plus "+" leaves overflow at zero.
-    controller.set_tab_region_width(9.0 * 228.0 + 30.0);
+    controller.set_tab_region_width(9.0 * TAB_PITCH + STRIP_BOX_WIDTH);
     assert!(!controller.tabs_overflow());
     assert_eq!(controller.tab_scroll_x(), 0.0);
     assert!(!controller.can_scroll_left() && !controller.can_scroll_right());
@@ -1358,7 +1416,7 @@ fn a_file_that_is_not_a_project_is_refused_by_name() {
         _ => panic!("a non-project .ffp must be refused as ProjectRefused"),
     };
     let refusal = controller.last_refusal().unwrap();
-    assert_eq!(refusal, "This file is not a FocusForge project.");
+    assert_eq!(english(refusal), "This file is not a FocusForge project.");
 }
 
 // ---------------------------------------------------------------------
@@ -1608,23 +1666,23 @@ fn a_close_after_the_debounce_window_closes() {
     assert_eq!(AppController::CLOSE_DEBOUNCE.as_millis(), 300);
 }
 
-/// The rendered strip: "+" carries the selected marker exactly while it is
-/// selected, and the canvas shows the empty state with it.
+/// The rendered strip: "+" draws its active box exactly while it is selected,
+/// and the canvas shows the empty state with it.
 #[test]
 fn plus_shows_the_selected_marker_only_when_selected() {
     common::init_window_backend();
     let app = focusforge_gui::AppWindow::new().unwrap();
     app.window().set_size(slint::PhysicalSize::new(1440, 900));
 
-    let marker_height = |app: &focusforge_gui::AppWindow| {
+    let box_height = |app: &focusforge_gui::AppWindow| {
         i_slint_backend_testing::ElementQuery::from_root(app)
             .match_id("FFTabStrip::plus-button")
             .find_first()
             .expect("the strip carries +")
             .query_descendants()
-            .match_id("FFStripBox::marker")
+            .match_id("FFStripBox::active-box")
             .find_first()
-            .expect("+ carries the strip box marker")
+            .expect("+ carries the strip box's active box")
             .size()
             .height
     };
@@ -1644,18 +1702,18 @@ fn plus_shows_the_selected_marker_only_when_selected() {
     assert!(
         app.global::<Shell>().get_plus_selected() && app.global::<Shell>().get_show_empty_state()
     );
-    assert_eq!(marker_height(&app), 2.0, "zero tabs: + is selected");
+    assert_eq!(box_height(&app), 31.0, "zero tabs: + is selected");
 
     let mut controller_loaded = with_one_project("entry_render_plus");
     push(&app, &controller_loaded);
     assert!(
         !app.global::<Shell>().get_show_empty_state() && app.global::<Shell>().get_project_loaded()
     );
-    assert_eq!(marker_height(&app), 0.0, "a project tab is active");
+    assert_eq!(box_height(&app), 0.0, "a project tab is active");
 
     controller_loaded.select_plus();
     push(&app, &controller_loaded);
-    assert_eq!(marker_height(&app), 2.0);
+    assert_eq!(box_height(&app), 31.0);
     assert!(
         app.global::<Shell>().get_show_empty_state() && !app.global::<Shell>().get_project_loaded()
     );

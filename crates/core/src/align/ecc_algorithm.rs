@@ -236,9 +236,9 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         ParamDesc {
             id: "mode".to_string(),
             label: "Corrects".to_string(),
-            help: "Translation only follows a camera that shifts between \
-                   shots, while Rotation + Scale also follows the slight turn \
-                   and change of size that refocusing causes (focus \
+            help: "Shift only follows a camera that moves between shots, \
+                   while Shift, rotation and scale also follows the slight \
+                   turn and change of size that refocusing causes (focus \
                    breathing)."
                 .to_string(),
             kind: ParamKind::Enum {
@@ -257,6 +257,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -272,6 +273,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -291,6 +293,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -310,6 +313,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: Some(Arc::new(auto_pyramid_depth)),
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -335,6 +339,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -363,6 +368,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
     ]
@@ -531,19 +537,34 @@ impl PyramidalEcc {
         frame: usize,
         depth: u32,
     ) -> Result<AlignPyramid, AlgorithmError> {
+        Self::build_pyramid_with_window(ctx, frame, depth, None).map(|(pyramid, _)| pyramid)
+    }
+
+    /// [`Self::build_pyramid`], also returning the luma of `window` from the
+    /// same pass ([`AlignPyramid::stream_with_window`]).
+    fn build_pyramid_with_window(
+        ctx: &AlignContext<'_>,
+        frame: usize,
+        depth: u32,
+        window: Option<Rect>,
+    ) -> Result<(AlignPyramid, Option<Plane>), AlgorithmError> {
         let _scope = measurement_scope("pyramid_prepare");
         let stack = ctx.stack();
         let extent = (stack.width, stack.height, stack.samples_per_pixel);
         let band_rows = AlignPyramid::BAND_ROWS;
         let streamed = match ctx.sample_format() {
-            SampleFormat::U16 => AlignPyramid::stream(extent, depth, band_rows, |rect, out| {
-                ctx.read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
-                    .map(drop)
-            }),
-            SampleFormat::F32 => AlignPyramid::stream(extent, depth, band_rows, |rect, out| {
-                ctx.read(ReadReq::plain(frame, rect), ReadBuf::F32(out))
-                    .map(drop)
-            }),
+            SampleFormat::U16 => {
+                AlignPyramid::stream_with_window(extent, depth, band_rows, window, |rect, out| {
+                    ctx.read(ReadReq::plain(frame, rect), ReadBuf::U16(out))
+                        .map(drop)
+                })
+            }
+            SampleFormat::F32 => {
+                AlignPyramid::stream_with_window(extent, depth, band_rows, window, |rect, out| {
+                    ctx.read(ReadReq::plain(frame, rect), ReadBuf::F32(out))
+                        .map(drop)
+                })
+            }
         };
         streamed.map_err(|e| match e {
             StreamError::Read(e) => e,
@@ -1100,18 +1121,28 @@ fn smooths_level0(region: Rect, (width, height): (u32, u32)) -> bool {
 fn smooth_level0(plane: &mut Plane) {
     let (w, h) = (plane.width() as usize, plane.height() as usize);
     let radius = SMOOTHING_PASS_RADIUS_PX as usize;
+    let taps = 2 * radius + 1;
     let cur = plane.data_mut();
-    let mut next = vec![0f32; cur.len()];
+    // Row `r` smoothed along x lives in ring slot `r % taps`. Row `y`'s column
+    // pass reads smoothed rows `y - radius ..= y + radius`, all taken from
+    // rows of `cur` that are not yet overwritten (`y` is written last).
+    let mut ring = vec![0f32; taps * w];
     for _ in 0..LEVEL0_SMOOTHING_PASSES {
-        for (src, dst) in cur.chunks_exact(w).zip(next.chunks_exact_mut(w)) {
-            smooth_row(src, dst);
-        }
-        for (y, out) in cur.chunks_exact_mut(w).enumerate() {
+        let mut smoothed_rows = 0;
+        for y in 0..h {
+            while smoothed_rows <= (y + radius).min(h - 1) {
+                let dst = &mut ring[(smoothed_rows % taps) * w..][..w];
+                smooth_row(&cur[smoothed_rows * w..][..w], dst);
+                smoothed_rows += 1;
+            }
             let row = |d: usize| {
                 let r = (y + d).saturating_sub(radius).min(h - 1);
-                &next[r * w..][..w]
+                &ring[(r % taps) * w..][..w]
             };
-            smooth_column([row(0), row(1), row(2), row(3), row(4)], out);
+            smooth_column(
+                [row(0), row(1), row(2), row(3), row(4)],
+                &mut cur[y * w..][..w],
+            );
         }
     }
 }
@@ -1215,25 +1246,36 @@ struct Level0Cache {
 }
 
 impl Level0Cache {
-    fn read(ctx: &AlignContext<'_>, frame: usize, region: Rect) -> Result<Self, AlgorithmError> {
-        let stack = ctx.stack();
-        let dims = (stack.width, stack.height);
-        let rect = grown_clamped(
+    /// The frame window the cache holds for solve region `region`.
+    fn window_for(region: Rect, dims: (u32, u32)) -> Rect {
+        grown_clamped(
             region,
             LEVEL0_WINDOW_LIMIT_PX + LEVEL0_SMOOTHING_RADIUS_PX,
             dims,
-        );
+        )
+    }
+
+    /// The cache for `region` from its own read of the window.
+    fn read(ctx: &AlignContext<'_>, frame: usize, region: Rect) -> Result<Self, AlgorithmError> {
+        let stack = ctx.stack();
+        let dims = (stack.width, stack.height);
+        let plane = read_luma_window(ctx, frame, Self::window_for(region, dims))?;
+        Ok(Self::from_window(region, dims, plane))
+    }
+
+    /// The cache for `region` from `plane`, the unsmoothed luma of
+    /// [`Self::window_for`]'s rect.
+    fn from_window(region: Rect, dims: (u32, u32), mut plane: Plane) -> Self {
         let smooth = smooths_level0(region, dims);
-        let mut plane = read_luma_window(ctx, frame, rect)?;
         if smooth {
             smooth_level0(&mut plane);
         }
-        Ok(Level0Cache {
-            rect,
+        Level0Cache {
+            rect: Self::window_for(region, dims),
             interior: grown_clamped(region, LEVEL0_WINDOW_LIMIT_PX, dims),
             smooth,
             plane,
-        })
+        }
     }
 
     /// `rect` cropped from the cache, or `None` when it lies outside `interior`.
@@ -1720,9 +1762,18 @@ impl ChainFrames {
 
     fn build(&self, ctx: &AlignContext<'_>, frame: usize) -> Result<FrameBuild, AlgorithmError> {
         let (width, height) = self.dims;
+        let region = PyramidalEcc::solve_region(width, height, 0);
+        let window = Level0Cache::window_for(region, self.dims);
+        let (pyramid, plane) =
+            PyramidalEcc::build_pyramid_with_window(ctx, frame, self.depth, Some(window))?;
+        // A pyramid of no levels reads nothing, so the window is read here.
+        let level0 = match plane {
+            Some(plane) => Level0Cache::from_window(region, self.dims, plane),
+            None => Level0Cache::read(ctx, frame, region)?,
+        };
         Ok(FrameBuild {
-            pyramid: Arc::new(PyramidalEcc::build_pyramid(ctx, frame, self.depth)?),
-            level0: Level0Cache::read(ctx, frame, PyramidalEcc::solve_region(width, height, 0))?,
+            pyramid: Arc::new(pyramid),
+            level0,
         })
     }
 
@@ -3547,6 +3598,42 @@ mod tests {
             fresh,
             "the interior bound is what keeps the crop exact"
         );
+    }
+
+    #[test]
+    fn a_streamed_level0_cache_equals_the_separate_read() {
+        // 16 x 16 puts the solve region against the frame edge: unsmoothed.
+        for (width, height, smooth) in [(W, H, true), (16, 16, false)] {
+            let dims = (width, height);
+            let region = PyramidalEcc::solve_region(width, height, 0);
+            assert_eq!(smooths_level0(region, dims), smooth, "{width}x{height}");
+            let rect = grown_clamped(
+                region,
+                LEVEL0_WINDOW_LIMIT_PX + LEVEL0_SMOOTHING_RADIUS_PX,
+                dims,
+            );
+            for (spp, wide) in [(1, false), (1, true), (3, false), (3, true)] {
+                let mem = InterleavedReader::new(width, height, spp, wide, 2);
+                let ctx =
+                    AlignContext::new(StackContext::new(2, width, height, spp as u32), 0, &mem);
+                let build = ChainFrames::new(ctx.stack(), 0, 1).build(&ctx, 1).unwrap();
+                let mut separate = read_luma_window(&ctx, 1, rect).unwrap();
+                if smooth {
+                    smooth_level0(&mut separate);
+                }
+                let cache = &build.level0;
+                assert_eq!(cache.rect, rect);
+                assert_eq!(cache.smooth, smooth);
+                assert_eq!(
+                    cache.interior,
+                    grown_clamped(region, LEVEL0_WINDOW_LIMIT_PX, dims)
+                );
+                assert_eq!(
+                    cache.plane, separate,
+                    "{width}x{height} spp {spp} wide {wide}"
+                );
+            }
+        }
     }
 
     /// `mem`'s frames, with every read of frame `failing` refused.

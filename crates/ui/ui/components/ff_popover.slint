@@ -3,16 +3,10 @@
 // A floating card opened from a header control: its content stacks top down.
 
 import { Theme } from "../theme.slint";
+import { FFFloatingSurface } from "ff_floating_surface.slint";
 
-export component FFPopover inherits Rectangle {
+export component FFPopover inherits FFFloatingSurface {
     height: content.preferred-height;
-    background: Theme.surface-raised;
-    border-radius: Theme.radius-md;
-    border-width: 1px;
-    border-color: Theme.border-strong;
-    drop-shadow-color: Theme.shadow-floating-color;
-    drop-shadow-offset-y: Theme.shadow-floating-offset-y;
-    drop-shadow-blur: Theme.shadow-floating-blur;
 
     // Swallows clicks between rows so they never reach what lies beneath.
     TouchArea { }

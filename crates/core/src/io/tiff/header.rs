@@ -103,12 +103,12 @@ impl ByteOrder {
         }
     }
 
-    fn u16_at(self, bytes: &[u8]) -> Option<u16> {
+    pub(crate) fn u16_at(self, bytes: &[u8]) -> Option<u16> {
         let arr: [u8; 2] = bytes.get(0..2)?.try_into().ok()?;
         Some(self.u16_from(arr))
     }
 
-    fn u32_at(self, bytes: &[u8]) -> Option<u32> {
+    pub(crate) fn u32_at(self, bytes: &[u8]) -> Option<u32> {
         let arr: [u8; 4] = bytes.get(0..4)?.try_into().ok()?;
         Some(match self {
             ByteOrder::Little => u32::from_le_bytes(arr),
@@ -121,9 +121,10 @@ impl ByteOrder {
     /// (the reference-stack frames use `SHORT` for
     /// `StripOffsets`/`StripByteCounts`, the fixtures use `LONG`), so this is
     /// generic over both rather than assuming one.
-    fn ints_at(self, field_type: u16, count: u32, bytes: &[u8]) -> Option<Vec<u64>> {
+    pub(crate) fn ints_at(self, field_type: u16, count: u32, bytes: &[u8]) -> Option<Vec<u64>> {
         let size = field_type_size(field_type)? as usize;
-        let mut out = Vec::with_capacity(count as usize);
+        // `count` is file data: reserve no more than `bytes` can hold.
+        let mut out = Vec::with_capacity((count as usize).min(bytes.len()));
         for i in 0..count as usize {
             let chunk = bytes.get(i * size..i * size + size)?;
             let value = match field_type {
@@ -171,17 +172,17 @@ impl From<&TiffHeader> for FrameDesc {
 
 /// One IFD entry, unresolved: its value is either the four inline payload
 /// bytes or an offset to them.
-struct RawEntry {
-    tag: u16,
-    field_type: u16,
-    count: u32,
-    payload: [u8; 4],
+pub(crate) struct RawEntry {
+    pub(crate) tag: u16,
+    pub(crate) field_type: u16,
+    pub(crate) count: u32,
+    pub(crate) payload: [u8; 4],
 }
 
 /// Read the entry table of the IFD at `offset`. Extracted so the EXIF
 /// sub-IFD behind tag 34665 is read by exactly the same code as IFD0 --
 /// a second, hand-rolled walk for the fallback is how the two drift apart.
-fn read_ifd<S: ByteSource>(
+pub(crate) fn read_ifd<S: ByteSource>(
     source: &S,
     byte_order: ByteOrder,
     offset: u64,
@@ -254,8 +255,66 @@ pub(crate) fn read_exif_metadata(blob: &[u8], path: &Path) -> SourceMetadata {
     }
 }
 
+/// The tags of an in-memory TIFF blob whose IFD0 is an EXIF IFD, filtered
+/// like an EXIF sub-IFD; empty when the blob is not a TIFF structure.
+pub(crate) fn read_exif_tags(blob: &[u8], path: &Path) -> Vec<TagEntry> {
+    let Some((byte_order, ifd0)) = blob_ifd0(blob) else {
+        return Vec::new();
+    };
+    let ctx = IfdContext {
+        source: &blob,
+        byte_order,
+        file_size: blob.len() as u64,
+        path,
+    };
+    ctx.read_tag_list(ifd0, "EXIF IFD", is_exif_tag, &mut Vec::new())
+}
+
+/// Whether an EXIF IFD's entry is descriptive metadata: not the MakerNote or
+/// the interoperability pointer.
+fn is_exif_tag(tag: u16) -> bool {
+    tag != TAG_MAKER_NOTE && tag != TAG_INTEROP_IFD
+}
+
+/// [`read_maker_note`] over an in-memory TIFF blob, with the blob's byte
+/// order; the offset counts from the blob's TIFF header.
+pub(crate) fn exif_maker_note(blob: &[u8]) -> Option<(ByteOrder, (Vec<u8>, u64))> {
+    let (byte_order, ifd0) = blob_ifd0(blob)?;
+    let note = read_maker_note(&blob, byte_order, ifd0, Path::new(""))?;
+    Some((byte_order, note))
+}
+
+/// The MakerNote's bytes and their offset in the TIFF stream, from the EXIF
+/// sub-IFD. `None` when it is absent, unreadable, or at most four bytes long
+/// and so stored in its entry.
+pub(crate) fn read_maker_note<S: ByteSource>(
+    source: &S,
+    byte_order: ByteOrder,
+    ifd0_offset: u64,
+    path: &Path,
+) -> Option<(Vec<u8>, u64)> {
+    let ifd0 = read_ifd(source, byte_order, ifd0_offset, path).ok()?;
+    let pointer = ifd0.iter().find(|entry| entry.tag == TAG_EXIF_IFD)?;
+    let exif_offset = *byte_order
+        .ints_at(pointer.field_type, pointer.count, &pointer.payload)?
+        .first()?;
+    let exif = read_ifd(source, byte_order, exif_offset, path).ok()?;
+    let entry = exif.iter().find(|entry| entry.tag == TAG_MAKER_NOTE)?;
+    let ctx = IfdContext {
+        source,
+        byte_order,
+        file_size: source.len(),
+        path,
+    };
+    let bytes = ctx.resolve_bytes(entry).ok()?;
+    if bytes.len() <= 4 {
+        return None;
+    }
+    Some((bytes, u64::from(byte_order.u32_at(&entry.payload)?)))
+}
+
 /// A blob's byte order and IFD0 offset, from its 8-byte TIFF header.
-fn blob_ifd0(blob: &[u8]) -> Option<(ByteOrder, u64)> {
+pub(crate) fn blob_ifd0(blob: &[u8]) -> Option<(ByteOrder, u64)> {
     let byte_order = match blob.get(0..2)? {
         b"II" => ByteOrder::Little,
         b"MM" => ByteOrder::Big,
@@ -269,17 +328,17 @@ fn blob_ifd0(blob: &[u8]) -> Option<(ByteOrder, u64)> {
 /// resolution and sub-IFD walks don't repeat them as separate arguments at
 /// every call: `read_tiff_metadata` resolves entries from IFD0 and from the
 /// EXIF/GPS sub-IFDs alike.
-struct IfdContext<'a, S: ByteSource> {
-    source: &'a S,
-    byte_order: ByteOrder,
-    file_size: u64,
-    path: &'a Path,
+pub(crate) struct IfdContext<'a, S: ByteSource> {
+    pub(crate) source: &'a S,
+    pub(crate) byte_order: ByteOrder,
+    pub(crate) file_size: u64,
+    pub(crate) path: &'a Path,
 }
 
 impl<S: ByteSource> IfdContext<'_, S> {
     /// Resolve one entry's raw bytes: inline when total size <= 4 bytes,
     /// otherwise seek to its offset.
-    fn resolve_bytes(&self, entry: &RawEntry) -> Result<Vec<u8>, TiffError> {
+    pub(crate) fn resolve_bytes(&self, entry: &RawEntry) -> Result<Vec<u8>, TiffError> {
         let Some(size) = field_type_size(entry.field_type) else {
             return Ok(Vec::new());
         };
@@ -438,12 +497,7 @@ pub(crate) fn read_tiff_metadata<S: ByteSource>(
     }
 
     if let Some(offset) = exif_ifd_offset {
-        exif.extend(ctx.read_tag_list(
-            offset,
-            "EXIF sub-IFD",
-            |tag| tag != TAG_MAKER_NOTE && tag != TAG_INTEROP_IFD,
-            &mut warnings,
-        ));
+        exif.extend(ctx.read_tag_list(offset, "EXIF sub-IFD", is_exif_tag, &mut warnings));
     }
 
     let gps = match gps_ifd_offset {

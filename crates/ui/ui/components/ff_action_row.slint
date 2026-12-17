@@ -7,26 +7,36 @@
 import { Theme } from "../theme.slint";
 import { FFTabGlyph } from "ff_tab_glyph.slint";
 import { FFStatusGlyph } from "ff_status_glyph.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFActionRow inherits Rectangle {
+    // Shown after the pointer rests on the row; empty shows nothing.
+    in property <string> tooltip: "";
     in property <image> icon;
     in property <string> label;
     in property <bool> enabled: true;
     // Empty shows `icon`; otherwise an `FFStatusGlyph` kind.
     in property <string> dot: "";
     in property <bool> checked: false;
+    // Drawn hovered whatever the pointer does.
+    in property <bool> hovered: false;
     callback clicked();
 
     private property <length> row-height: 28px;
+    @testable out property <length> text-overflow: max(0px, label-text.preferred-width - label-text.width);
 
     accessible-role: button;
     accessible-label: root.label;
     accessible-enabled: root.enabled;
     accessible-checked: root.checked;
     height: root.row-height;
-    border-radius: Theme.radius-sm;
-    background: (area.has-hover && root.enabled) || root.checked ? Theme.surface-hover : transparent;
+    border-radius: Theme.radius-small;
+    background: (area.has-hover || root.hovered) && root.enabled ? Theme.surface-hover : transparent;
 
+    if root.checked: tint := Rectangle {
+        border-radius: Theme.radius-small;
+        background: Theme.row-tint-neutral;
+    }
     HorizontalLayout {
         padding-left: Theme.space-2;
         padding-right: Theme.space-2;
@@ -46,7 +56,7 @@ export component FFActionRow inherits Rectangle {
             }
         }
 
-        Text {
+        label-text := Text {
             text: root.label;
             color: root.enabled ? Theme.text-primary : Theme.text-disabled;
             font-size: Theme.text-value.size;
@@ -69,5 +79,8 @@ export component FFActionRow inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
+    }
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

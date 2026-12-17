@@ -13,7 +13,20 @@ export component FFErrorRow inherits Rectangle {
     // secondary text) | "busy" (spinner, secondary text).
     in property <string> tone: "failure";
 
+    // The height a wrapped message may take; 0 sets no limit.
+    in property <length> height-limit: 0px;
+
+    // How far the elided message exceeds its box, or the wrapped message its
+    // `height-limit`; 0 when it fits.
+    @testable out property <length> text-overflow: root.wrap-message
+        ? (root.height-limit > 0px ? max(0px, message-text.preferred-height - root.height-limit) : 0px)
+        : max(0px, message-text.preferred-width - message-text.width);
+
     property <length> text-start: root.show-icon ? Theme.icon-sm + Theme.space-2 : 0px;
+    // In a band (`height-limit`) a message of one line keeps the icon centred
+    // on the row, where the row stands without wrapping.
+    property <bool> centred-icon: root.height-limit > 0px
+        && message-text.preferred-height < 1.5 * Theme.text-body.size * Theme.text-body.line-height;
 
     height: root.wrap-message
         ? max(ShellGeometry.param-error-height, message-text.preferred-height)
@@ -32,7 +45,7 @@ export component FFErrorRow inherits Rectangle {
     if root.show-icon && root.tone != "busy": Image {
         x: 0px;
         // A wrapped message keeps the icon on its first line.
-        y: root.wrap-message
+        y: root.wrap-message && !root.centred-icon
             ? message-text.y + (ShellGeometry.param-error-height - self.height) / 2
             : (parent.height - self.height) / 2;
         width: Theme.icon-sm;

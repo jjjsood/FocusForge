@@ -418,7 +418,7 @@ def launch(checkout: Path, name: str, gui_args: list[str], size: str = DEFAULT_S
     env.update(env_extra or {})
     args = [str(resolve(checkout, a)) if a.startswith(("fixtures/", ".scratch/")) else a for a in gui_args]
     full = [str(gui), *args, "--size", f"{w}x{h}", "--config-dir", str(scratch / "config"),
-            "--save-folder", str(scratch / "save")]
+            "--save-folder", str(scratch / "save"), "--language", "en"]
     log = open(scratch / "gui.log", "w")
     proc = subprocess.Popen(full, cwd=checkout, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     info = {"name": name, "port": port, "display": display, "gui_pid": proc.pid, "xvfb_pid": xvfb.pid,

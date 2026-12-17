@@ -48,6 +48,7 @@ pub static SHARP_AREA_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -66,6 +67,7 @@ pub static SHARP_AREA_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -86,6 +88,7 @@ pub static SHARP_AREA_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
     ]
@@ -203,7 +206,8 @@ pub(crate) fn eligible_backend(
 }
 
 /// The focus score of `frame` over `read`: from `backend` unless it declines,
-/// fails after a device loss, or has reported one, else on the CPU.
+/// is out of device memory at one tile in flight, fails after a device loss, or
+/// has reported one, else on the CPU.
 pub(crate) fn score_tile_on(
     backend: Option<&dyn SharpnessBackend>,
     reader: &dyn TileReader,
@@ -218,6 +222,9 @@ pub(crate) fn score_tile_on(
             Ok(None) => {}
             Err(error) if backend.device_lost() => {
                 tracing::info!(%error, "device lost; the sharpness scores finish on the CPU");
+            }
+            Err(error @ AlgorithmError::DeviceOutOfMemory { .. }) => {
+                tracing::warn!(%error, "the sharpness tile finishes on the CPU");
             }
             Err(error) => return Err(error.into()),
         }

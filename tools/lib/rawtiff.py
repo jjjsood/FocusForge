@@ -69,6 +69,7 @@ TAG_TILE_LENGTH = 323
 TAG_TILE_OFFSETS = 324
 TAG_TILE_BYTE_COUNTS = 325
 TAG_SAMPLE_FORMAT = 339
+TAG_EXIF_IFD = 34665
 
 
 @dataclass
@@ -381,6 +382,61 @@ def _disk_bytes(data: bytes, bits: int, byte_order: str) -> bytes:
     return bytes(out)
 
 
+def _ifd_value(endian: str, ttype: int, vals) -> tuple:
+    """(count, bytes) of one entry: ASCII str, UNDEFINED bytes, RATIONAL pairs, or integers."""
+    if ttype == 2:
+        data = vals.encode("utf-8") + b"\x00"
+        return len(data), data
+    if ttype == 7:
+        return len(vals), bytes(vals)
+    if ttype == 5:
+        return len(vals), b"".join(struct.pack(endian + "II", *pair) for pair in vals)
+    code = {3: "H", 4: "I", 13: "I"}[ttype]
+    return len(vals), struct.pack(f"{endian}{len(vals)}{code}", *vals)
+
+
+def pack_ifd(entries: list, at: int, byte_order: str) -> bytes:
+    """One IFD placed at offset `at`, followed by its out-of-line values.
+
+    `entries` are (tag, type, values) in any order; there is no next IFD. A
+    callable `values` is placed after every other value and called with its own
+    offset and the byte order, for a block whose offsets count from `at`'s base.
+    """
+    endian = _endian(byte_order)
+    entries = sorted(entries, key=lambda entry: entry[0])
+    head = bytearray(2 + 12 * len(entries) + 4)
+    struct.pack_into(endian + "H", head, 0, len(entries))
+    tail = bytearray()
+    for index, (tag, ttype, vals) in sorted(enumerate(entries), key=lambda item: callable(item[1][2])):
+        offset = at + len(head) + len(tail)
+        if callable(vals):
+            vals = vals(offset, byte_order)
+        count, data = _ifd_value(endian, ttype, vals)
+        pos = 2 + 12 * index
+        struct.pack_into(endian + "HHI", head, pos, tag, ttype, count)
+        if len(data) <= 4:
+            head[pos + 8 : pos + 8 + len(data)] = data
+        else:
+            struct.pack_into(endian + "I", head, pos + 8, offset)
+            tail += data + bytes(len(data) % 2)  # values start on a word boundary
+    return bytes(head + tail)
+
+
+def _tiff_head(ifd0: list, exif: list | None, byte_order: str) -> bytes:
+    """TIFF header, IFD0 with its values, then the EXIF sub-IFD with its values."""
+    header = byte_order.encode("ascii") + struct.pack(_endian(byte_order) + "HI", 42, 8)
+    if exif is None:
+        return header + pack_ifd(ifd0, 8, byte_order)
+    exif_at = 8 + len(pack_ifd([*ifd0, (TAG_EXIF_IFD, 4, [0])], 8, byte_order))
+    first = pack_ifd([*ifd0, (TAG_EXIF_IFD, 4, [exif_at])], 8, byte_order)
+    return header + first + pack_ifd(exif, exif_at, byte_order)
+
+
+def build_exif_payload(ifd0_extra: list, exif: list, byte_order: str = "II") -> bytes:
+    """The TIFF structure of a JPEG's APP1 Exif segment: IFD0 and EXIF IFD, no image."""
+    return _tiff_head(ifd0_extra, exif, byte_order)
+
+
 def _build_tiff(
     width: int,
     height: int,
@@ -393,6 +449,8 @@ def _build_tiff(
     compression: int,
     predictor: int,
     tile: tuple[int, int] | None,
+    ifd0_extra: list | None,
+    exif: list | None,
 ) -> bytes:
     """Serialise chunky classic TIFF with optional compressed strips or tiles."""
     if bits not in (8, 16):
@@ -416,7 +474,6 @@ def _build_tiff(
             f"pixels is {len(pixels)} bytes, expected {row_bytes * height} "
             f"for {width}x{height}x{spp} at {bits}-bit"
         )
-    endian = _endian(byte_order)
     n_strips = (height + rows_per_strip - 1) // rows_per_strip
 
     # PhotometricInterpretation 2 (RGB) needs three samples. A single-sample
@@ -424,17 +481,10 @@ def _build_tiff(
     # invalid and readers reject it.
     photometric = 2 if spp >= 3 else 1
 
-    entries = []  # [tag, type, count, value bytes]
+    entries = list(ifd0_extra or [])  # (tag, type, values)
 
     def add(tag, ttype, vals):
-        if ttype == 2:
-            data = vals.encode("utf-8") + b"\x00"
-            count = len(data)
-        else:
-            code = {3: "H", 4: "I"}[ttype]
-            count = len(vals)
-            data = struct.pack(f"{endian}{count}{code}", *vals)
-        entries.append([tag, ttype, count, data])
+        entries.append((tag, ttype, vals))
 
     add(TAG_IMAGE_WIDTH, 4, [width])
     add(TAG_IMAGE_LENGTH, 4, [height])
@@ -461,19 +511,10 @@ def _build_tiff(
         add(TAG_TILE_BYTE_COUNTS, 4, [0] * n_tiles)
     add(TAG_PLANAR_CONFIG, 3, [1])
     add(TAG_SAMPLE_FORMAT, 3, [1] * spp)
-    entries.sort(key=lambda e: e[0])
 
-    # Layout: header, IFD, out-of-line values, pixels. Every value begins on a
-    # word boundary, as TIFF requires.
-    n = len(entries)
-    cursor = 8 + 2 + 12 * n + 4
-    cursor += cursor % 2
-    offsets = {}
-    for tag, _ttype, _count, data in entries:
-        if len(data) > 4:
-            offsets[tag] = cursor
-            cursor += len(data) + len(data) % 2
-    pixel_start = cursor
+    # Layout: header, IFD0, its values, the EXIF IFD and its values, pixels.
+    # Offsets are still zero here; they do not change the head's length.
+    pixel_start = len(_tiff_head(entries, exif, byte_order))
 
     segments = []
     if tile is None:
@@ -513,28 +554,14 @@ def _build_tiff(
     for segment in encoded:
         segment_offsets.append(cursor)
         cursor += len(segment)
-    for entry in entries:
-        if entry[0] in (TAG_STRIP_OFFSETS, TAG_TILE_OFFSETS):
-            entry[3] = struct.pack(f"{endian}{len(segment_offsets)}I", *segment_offsets)
-        elif entry[0] in (TAG_STRIP_BYTE_COUNTS, TAG_TILE_BYTE_COUNTS):
-            entry[3] = struct.pack(f"{endian}{len(encoded)}I", *(len(segment) for segment in encoded))
+    byte_counts = [len(segment) for segment in encoded]
+    for index, (tag, ttype, _vals) in enumerate(entries):
+        if tag in (TAG_STRIP_OFFSETS, TAG_TILE_OFFSETS):
+            entries[index] = (tag, ttype, segment_offsets)
+        elif tag in (TAG_STRIP_BYTE_COUNTS, TAG_TILE_BYTE_COUNTS):
+            entries[index] = (tag, ttype, byte_counts)
 
-    buf = bytearray(pixel_start)
-    buf[0:2] = byte_order.encode("ascii")
-    struct.pack_into(endian + "HI", buf, 2, 42, 8)
-    struct.pack_into(endian + "H", buf, 8, n)
-    pos = 10
-    for tag, ttype, count, data in entries:
-        struct.pack_into(endian + "HHI", buf, pos, tag, ttype, count)
-        if len(data) <= 4:
-            buf[pos + 8 : pos + 8 + len(data)] = data
-        else:
-            struct.pack_into(endian + "I", buf, pos + 8, offsets[tag])
-            buf[offsets[tag] : offsets[tag] + len(data)] = data
-        pos += 12
-    struct.pack_into(endian + "I", buf, pos, 0)  # no next IFD
-
-    return bytes(buf) + b"".join(encoded)
+    return _tiff_head(entries, exif, byte_order) + b"".join(encoded)
 
 
 def write_tiff(
@@ -551,6 +578,8 @@ def write_tiff(
     compression: int = 1,
     predictor: int = 1,
     tile: tuple[int, int] | None = None,
+    ifd0_extra: list | None = None,
+    exif: list | None = None,
 ) -> None:
     """Write chunky classic TIFF. `pixels` is always native little-endian.
 
@@ -566,6 +595,9 @@ def write_tiff(
     tested against the layout it will actually meet. The last strip is short
     when the height is not a multiple of `rows_per_strip`, and StripByteCounts
     says so.
+
+    `ifd0_extra` and `exif` are (tag, type, values) lists as `pack_ifd` takes
+    them; `exif` adds an EXIF sub-IFD, in which a MakerNote is a callable.
     """
     with open(path, "wb") as fh:
         fh.write(
@@ -581,6 +613,8 @@ def write_tiff(
                 compression,
                 predictor,
                 tile,
+                ifd0_extra,
+                exif,
             )
         )
 
@@ -665,6 +699,57 @@ def _selftest() -> int:
 
         check("ii 2x2 rect", read_rect(p, 1, 1, 2, 2), want_rect(1, 1, 2, 2))
         check("ii 1x1 corner", read_rect(p, 4, 2, 1, 1), want_rect(4, 2, 1, 1))
+
+        check(
+            "default writer bytes",
+            sha256_file(p),
+            "9ce0fcadfb555f54ebdc14cb6b928e63c2fa3b2c9d3736f3c72f0bf278124e85",
+        )
+
+        # --- EXIF sub-IFD and MakerNote, in both byte orders ------------------
+        def ifd_at(data, endian, offset):
+            (count,) = struct.unpack_from(endian + "H", data, offset)
+            found = {}
+            for i in range(count):
+                tag, ttype, n, value = struct.unpack_from(endian + "HHI4s", data, offset + 2 + 12 * i)
+                size = _TYPE_SIZE[ttype] * n
+                if size > 4:
+                    (at,) = struct.unpack(endian + "I", value)
+                    found[tag] = (at, data[at : at + size])
+                else:
+                    found[tag] = (None, value[:size])
+            return found
+
+        def note(offset, byte_order):
+            return b"NOTE" + byte_order.encode() + struct.pack(_endian(byte_order) + "I", offset)
+
+        ifd0_extra = [(271, 2, "Maker")]
+        exif = [
+            (36867, 2, "2026:05:14 10:00:00"),
+            (33437, 5, [(40, 10)]),
+            (37500, 7, note),
+            (37521, 2, "250"),
+        ]
+        for order in ("II", "MM"):
+            pe = os.path.join(tmp, f"exif-{order}.tif")
+            write_tiff(pe, w, h, px, byte_order=order, ifd0_extra=ifd0_extra, exif=exif)
+            check(f"{order} exif pixels", read_rect(pe, 0, 0, w, h), px)
+            with open(pe, "rb") as fh:
+                from_file = fh.read()
+            for label, data in (("file", from_file), ("payload", build_exif_payload(ifd0_extra, exif, order))):
+                label = f"{order} {label}"
+                endian = _endian(order)
+                check(f"{label} byte order", data[:2], order.encode())
+                ifd0 = ifd_at(data, endian, 8)
+                check(f"{label} make", ifd0[271][1], b"Maker\x00")
+                (exif_at,) = struct.unpack(endian + "I", ifd0[34665][1])
+                sub = ifd_at(data, endian, exif_at)
+                check(f"{label} capture time", sub[36867][1], b"2026:05:14 10:00:00\x00")
+                check(f"{label} sub-seconds", sub[37521][1], b"250\x00")
+                check(f"{label} f-number", sub[33437][1], struct.pack(endian + "II", 40, 10))
+                note_at, note_bytes = sub[37500]
+                check(f"{label} maker note offset", note_bytes, note(note_at, order))
+                check(f"{label} maker note is last", note_at > sub[36867][0], True)
 
         # Deterministic: same arguments, same bytes.
         p2 = os.path.join(tmp, "ii2.tif")

@@ -18,6 +18,7 @@ use focusforge_gui::canvas::{
     needs_realloc, truncate_pane_label, truncate_tail, validate_display_format,
 };
 use focusforge_gui::job;
+use focusforge_gui::texts::{Text, TextKey};
 use focusforge_gui::viewport::PaneRect;
 use focusforge_gui::{AppController, OpenOutcome};
 use i_slint_backend_testing::ElementQuery;
@@ -1681,6 +1682,10 @@ fn brush_preview_update_cost() {
 
 const GEOMETRY_EPS: f32 = 0.5;
 
+/// The label pill is 24 high at +10/+10 from the pane's top-left and hugs its
+/// text (11 px padding at each end), capped at `pane-label-max-width` with
+/// the text eliding; the undock control is 26 x 26 at +9/+9 from the pane's
+/// top-right.
 #[test]
 fn pane_chrome_geometry() {
     common::init_window_backend();
@@ -1690,15 +1695,15 @@ fn pane_chrome_geometry() {
     // see `pane_chrome_hidden_without_a_project` for the default (`false`) case.
     app.global::<Shell>().set_project_loaded(true);
 
-    for pane in ["pane-left", "pane-right"] {
-        let pane_handle = ElementQuery::from_root(&app)
+    let chrome = |app: &AppWindow, pane: &str| {
+        let pane_handle = ElementQuery::from_root(app)
             .match_id(format!("FFCanvas::{pane}"))
             .find_first()
             .unwrap_or_else(|| panic!("no element matched id \"FFCanvas::{pane}\""));
         let pane_pos = pane_handle.absolute_position();
+        let pane_width = pane_handle.size().width;
 
-        // 120 x 22 label at +10/+10 from the pane's top-left.
-        let label = ElementQuery::from_root(&app)
+        let label = ElementQuery::from_root(app)
             .match_id("FFPane::pane-label")
             .find_all()
             .into_iter()
@@ -1708,30 +1713,74 @@ fn pane_chrome_geometry() {
                     && (p.y - (pane_pos.y + 10.0)).abs() < GEOMETRY_EPS
             })
             .unwrap_or_else(|| panic!("{pane}: no pane-label found at +10/+10"));
-        let label_size = label.size();
-        assert!(
-            (label_size.width - 120.0).abs() < GEOMETRY_EPS
-                && (label_size.height - 22.0).abs() < GEOMETRY_EPS,
-            "{pane}: label size {label_size:?}, expected 120x22"
-        );
-
-        // 26 x 22 undock control at +10/+10 from the pane's top-right.
-        let undock = ElementQuery::from_root(&app)
+        let undock = ElementQuery::from_root(app)
             .match_id("FFPane::pane-undock")
             .find_all()
             .into_iter()
             .find(|el| {
                 let p = el.absolute_position();
-                (p.x - (pane_pos.x + pane_handle.size().width - 10.0 - 26.0)).abs() < GEOMETRY_EPS
-                    && (p.y - (pane_pos.y + 10.0)).abs() < GEOMETRY_EPS
+                (p.x - (pane_pos.x + pane_width - 9.0 - 26.0)).abs() < GEOMETRY_EPS
+                    && (p.y - (pane_pos.y + 9.0)).abs() < GEOMETRY_EPS
             })
-            .unwrap_or_else(|| panic!("{pane}: no pane-undock found at +10/+10 from the right"));
-        let undock_size = undock.size();
-        assert!(
-            (undock_size.width - 26.0).abs() < GEOMETRY_EPS
-                && (undock_size.height - 22.0).abs() < GEOMETRY_EPS,
-            "{pane}: undock size {undock_size:?}, expected 26x22"
-        );
+            .unwrap_or_else(|| panic!("{pane}: no pane-undock found at +9/+9 from the right"));
+        let text = label
+            .query_descendants()
+            .match_id("FFPaneLabel::label-text")
+            .find_first()
+            .expect("the label's text");
+        let text_inset = text.absolute_position().x - label.absolute_position().x;
+        (label.size(), undock.size(), (text_inset, text.size().width))
+    };
+
+    // A short label: 24 high, its text starting 11 px in with 11 px left over
+    // on the other side, and a longer text makes a wider pill.
+    let shell = app.global::<Shell>();
+    let widths: Vec<(f32, f32)> = ["01.tif", "01-longer-name.tif"]
+        .iter()
+        .map(|text| {
+            shell.set_frame_label((*text).into());
+            shell.set_composite_label((*text).into());
+            let (left, left_undock, left_text) = chrome(&app, "pane-left");
+            let (right, right_undock, right_text) = chrome(&app, "pane-right");
+            for (label, (inset, text_width)) in [(&left, left_text), (&right, right_text)] {
+                assert_eq!(inset, 11.0, "{text}: left padding");
+                assert_eq!(
+                    label.width - inset - text_width,
+                    11.0,
+                    "{text}: right padding"
+                );
+            }
+            for undock in [left_undock, right_undock] {
+                assert!(
+                    (undock.width - 26.0).abs() < GEOMETRY_EPS
+                        && (undock.height - 26.0).abs() < GEOMETRY_EPS,
+                    "undock size {undock:?}, expected 26x26"
+                );
+            }
+            assert!(
+                (left.height - 24.0).abs() < GEOMETRY_EPS
+                    && (right.height - 24.0).abs() < GEOMETRY_EPS,
+                "label heights {left:?} {right:?}, expected 24"
+            );
+            (left.width, right.width)
+        })
+        .collect();
+    assert!(
+        widths[0].0 < widths[1].0,
+        "the pill hugs its text: {widths:?}"
+    );
+    assert_eq!(
+        widths[0].0, widths[0].1,
+        "both panes size the same text alike"
+    );
+
+    // A label past `pane-label-max-width` stops there; the text elides.
+    let long: slint::SharedString = "a".repeat(80).into();
+    shell.set_frame_label(long.clone());
+    shell.set_composite_label(long);
+    for pane in ["pane-left", "pane-right"] {
+        let (label, ..) = chrome(&app, pane);
+        assert_eq!(label.width, 300.0, "{pane}: a long label stops at 300 px");
     }
 }
 
@@ -1846,7 +1895,7 @@ fn pane_placeholder_shows_only_until_the_first_fuse() {
              {pane_pos:?} {pane_size:?}"
         );
 
-        // The 120x22 label at pane-right's own +10/+10 must still be found,
+        // The label at pane-right's own +10/+10 must still be found,
         // and the placeholder must not overlap it.
         let label_el = ElementQuery::from_root(&app)
             .match_id("FFPane::pane-label")
@@ -3338,13 +3387,31 @@ fn preparer_reuses_its_buffers_across_a_burst() {
         };
         let settle = |stamp: u64| preparer.recycle(take_stamp(&preparer, stamp));
 
-        // Warm-up reaches the full pipeline depth: a completion parked in
-        // the slot while a second one replaces it.
-        for round in 1..=2 {
-            request(&mut stamp, 64);
-            wait_for("the warm-up reads", || reader.finished() == 2 * round);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        // Takes both results of the request stamped `stamp` and keeps them.
+        let hold = |stamp: u64| {
+            let mut held = Vec::new();
+            wait_for("both results of the request", || {
+                if let Some(done) = preparer.take() {
+                    let (mine, older): (Vec<_>, Vec<_>) =
+                        done.into_iter().partition(|p| p.job.stamp == stamp);
+                    preparer.recycle(older);
+                    held.extend(mine);
+                }
+                held.len() == 2
+            });
+            held
+        };
+
+        // Warm-up puts a request's worth of buffers in each place one can
+        // sit: with the consumer, parked in the slot, and being read into.
+        request(&mut stamp, 64);
+        wait_for("the first warm-up reads", || reader.finished() == 2);
+        let held = hold(stamp);
+        request(&mut stamp, 64);
+        wait_for("the second warm-up reads", || reader.finished() == 4);
+        request(&mut stamp, 64);
+        wait_for("the third warm-up reads", || reader.finished() == 6);
+        preparer.recycle(held);
         settle(stamp);
         let warm = sample_bytes();
 
@@ -5495,6 +5562,8 @@ fn checkpoint_source_cursor_draws_no_centre_image() {
 /// the `Image` and square `Rectangle` children it draws ahead of the text.
 struct LabelParts {
     width: f32,
+    /// The width the label's text element is given.
+    text_width: f32,
     icons: Vec<f32>,
     squares: Vec<f32>,
 }
@@ -5522,6 +5591,13 @@ fn left_label(app: &AppWindow) -> LabelParts {
     };
     LabelParts {
         width: label.size().width,
+        text_width: label
+            .query_descendants()
+            .match_id("FFPaneLabel::label-text")
+            .find_first()
+            .expect("the label's text")
+            .size()
+            .width,
         icons: sides("Image"),
         squares: sides("Rectangle"),
     }
@@ -5549,7 +5625,7 @@ fn checkpoint_source_view_label_stays_within_300px_with_the_icon() {
     assert_eq!(short.icons, [14.0], "the layers icon is shown");
     assert!(short.squares.is_empty(), "no colour square beside the icon");
     assert!(
-        (120.0..300.0).contains(&short.width),
+        (22.0..300.0).contains(&short.width),
         "a short label hugs its text: {}",
         short.width
     );
@@ -5568,34 +5644,35 @@ fn checkpoint_source_view_label_frame_square_and_width_rule() {
     let app = label_app();
     let colour = slint::Color::from_rgb_u8(200, 120, 40);
 
-    // A frame label: the file name cut to 16 characters, a colour square in
-    // the icon's slot, text at +28.
+    // A frame label: the file name cut to 16 characters, a round colour dot
+    // in the icon's slot.
     let name = truncate_pane_label("20260829-IMG_9800-a-very-long-name.tif");
     assert_eq!(name.chars().count(), 16);
     app.global::<Shell>().set_frame_label(name.into());
     app.global::<Shell>().set_frame_label_swatch(true);
     app.global::<Shell>().set_frame_label_icon_color(colour);
     let square = left_label(&app);
-    assert_eq!(square.squares, [10.0], "a 10 px colour square");
+    assert_eq!(square.squares, [8.0], "an 8 px colour dot");
     assert!(square.icons.is_empty(), "no icon for a frame");
-    assert!(
-        square.width >= 120.0 && square.width < 300.0,
-        "{}",
-        square.width
+    assert_eq!(
+        square.width - square.text_width,
+        11.0 + 8.0 + 6.0 + 11.0,
+        "padding, 8 px dot and 6 px gap around the text"
     );
+    assert!(square.width < 300.0, "{}", square.width);
 
-    // Without a mark the label is today's: 120 px at least, hugging its text.
+    // Without a mark the label is its text and the padding.
     app.global::<Shell>().set_frame_label_swatch(false);
-    app.global::<Shell>().set_frame_label("01.tif".into());
     let plain = left_label(&app);
     assert!(plain.icons.is_empty() && plain.squares.is_empty());
-    assert_eq!(plain.width, 120.0, "a short name keeps the minimum width");
+    assert_eq!(plain.width - plain.text_width, 22.0, "padding only");
 
-    // The 300 px cap is the checkpoint label's alone.
+    // The 300 px cap holds for every form of the label.
     app.global::<Shell>().set_frame_label("a".repeat(80).into());
-    assert!(
-        left_label(&app).width > 300.0,
-        "a plain label still hugs its text"
+    assert_eq!(
+        left_label(&app).width,
+        300.0,
+        "a plain label stops at 300 px"
     );
 }
 
@@ -5611,11 +5688,7 @@ fn checkpoint_source_view_unreadable_scratch_render_is_refused_as_a_checkpoint()
     canvas.show_frame_pane(Some(FramePane::Checkpoint(junk.clone())), label);
     assert_eq!(
         canvas.frame_refusal(),
-        [
-            "Cannot show this checkpoint:".to_string(),
-            label.to_string()
-        ]
-        .as_slice()
+        [Text::new(TextKey::PaneCheckpointNamed), Text::plain(label)].as_slice()
     );
     canvas.show_frame_pane(Some(FramePane::Checkpoint(junk)), label);
     assert_eq!(
@@ -5625,6 +5698,12 @@ fn checkpoint_source_view_unreadable_scratch_render_is_refused_as_a_checkpoint()
     );
     canvas.show_frame_pane(Some(FramePane::Rendering), label);
     assert!(canvas.frame_refusal().is_empty(), "rendering shows nothing");
+    canvas.show_frame_pane(Some(FramePane::Refused), label);
+    assert_eq!(
+        canvas.frame_refusal(),
+        [Text::new(TextKey::PaneCheckpointNamed), Text::plain(label)].as_slice(),
+        "a failed render is refused under the same name"
+    );
 }
 
 /// One repaint's view of the composite ring: whether a preview layer is on the
@@ -6514,7 +6593,7 @@ fn a_frame_switch_to_an_unreadable_frame_shows_its_refusal() {
             "{leg}: the refusal names the frame"
         );
         assert!(
-            canvas.frame_refusal()[1].contains(state),
+            canvas.frame_refusal()[1].values[0].contains(state),
             "{leg}: {:?}",
             canvas.frame_refusal()
         );
@@ -6625,7 +6704,7 @@ fn a_frame_switch_to_an_unreadable_frame_shows_its_refusal() {
         job::frame_refusal_lines(&list[3]),
         "removed JPEG: the refusal names the frame"
     );
-    assert!(canvas.frame_refusal()[1].contains("missing: "));
+    assert!(canvas.frame_refusal()[1].values[0].contains("missing: "));
     assert_eq!(canvas.renderer().unwrap().frame_path(), None);
     renderer
         .set_frame(&list[3], None, job::host_budget())

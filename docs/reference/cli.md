@@ -86,8 +86,9 @@ focusforge-cli stack [OPTIONS] <DIR>
 
 Fuses the TIFF, JPEG or camera RAW frames in `<DIR>` and its subfolders into
 one project per stack; a folder with a `frames` subfolder is read through that
-subfolder alone. It writes projects, not images: use [`export`](#export) for
-the image. A stack holds one kind of frame; TIFF, JPEG and RAW cannot be mixed.
+subfolder alone. It writes projects: use [`export`](#export) for the image, or
+pass `--image` to get one image per stack and no project. A stack holds one kind
+of frame; TIFF, JPEG and RAW cannot be mixed.
 
 A folder whose `capture-log.ndjson` (written by [`capture run`](#capture-run))
 names every frame in it is one stack, taken in rail order however far apart the
@@ -108,7 +109,8 @@ stage and reads each part of a frame as it is needed.
 
 | option | meaning |
 |---|---|
-| `-o, --output <DIR>` | folder to collect the projects in; it must exist. Without it each project is written beside its frames |
+| `-o, --output <DIR>` | folder to collect the projects or images in; it must exist. Without it each one is written beside its frames |
+| `--image [EXT]` | write each stack's result as an image and keep no project. TIFF without a value; `tif`, `tiff`, `png`, `jpg`, `jpeg` or `dng` picks the format, with [`export`](#export)'s defaults. The file is `<stack>-<method>.<ext>`, without the method when the stack's name already ends in it. `dng` needs a camera RAW stack. An image is never written into a folder the run reads frames from: for frames lying directly in `<DIR>`, name another folder with `-o`. Put the option after `<DIR>` or write `--image=png` |
 | `--algorithm <ALGO>` | stacking method; required unless a preset names one. `focusforge-cli algorithms` lists them |
 | `--set <KEY=VALUE>` | set a method setting or a [project setting](#project-settings); repeatable, the last value of a key wins |
 | `--no-align` | do not align; frames are fused as they are |
@@ -119,11 +121,12 @@ stage and reads each part of a frame as it is needed.
 | `--align-set <KEY=VALUE>` | set an [alignment setting](#algorithms); repeatable |
 | `--groups <PATH>` | split the frames into stacks as this TOML file says |
 | `--write-groups <PATH>` | write the proposed split to this file, in the format `--groups` reads, and carry on |
-| `--only <NAME>` | run only the named stack; repeatable. The other stacks and their projects are left alone |
+| `--only <NAME>` | run only the named stack; repeatable. The other stacks and their projects are left alone. A run without `--only` or `--groups` does not fuse groups of single shots or of in-camera stacked frames; name one here to fuse it |
 | `--preset <PATH>` | read the method and settings from a preset file |
 | `--write-preset <PATH>` | write a preset that reproduces this run |
 | `--resume` | continue a run of the same stack that was cancelled |
 | `--dry-run` | show what would happen and exit without computing or writing anything |
+| `--explain` | print one line per frame (capture time, file number, camera sequence, exposure, focus distance, and why it starts a new stack or joins the one before) and exit. Needs no `--algorithm` and writes nothing but a `--write-groups` file; cannot be combined with `--groups`, `--only`, `--resume`, `--dry-run` or `--json` |
 | `--json` | print the report as JSON |
 | `--status <PATH>` | append one JSON line per stack to this file: its name, outcome, outputs and error |
 | `--cancel-file <PATH>` | cancel the run when this file appears, like the first Ctrl-C. The file must not exist when the run starts; the run never creates or deletes it |
@@ -131,11 +134,21 @@ stage and reads each part of a frame as it is needed.
 | `--no-progress` | print no progress line |
 | `--no-cache` | align and measure brightness afresh and do not store the results for later runs |
 | `--cpu` | use the processor only, not the graphics card (only in builds with graphics-card support) |
+| `--gpu` | use the graphics card without measuring which is faster, and fail when none is usable; cannot be combined with `--cpu` (only in builds with graphics-card support) |
 | `--max-host-memory <SIZE>` | upper limit on the RAM the run may use, for example `8GiB` or `512MiB`; it can only lower what FocusForge would use. It bounds what the stacker plans to hold in flight, not resident memory: memory-mapped TIFF pages are not counted, so peak memory can exceed it; see [How much free RAM a stack needs](../free-ram.md) |
 | `--max-vram <SIZE>` | the same limit for graphics-card memory (only in builds with graphics-card support) |
 | `--tile-size <PX>` | work on the image in blocks of this many pixels; by default the largest size both memory limits allow, never fewer blocks in flight than the method's usual size |
 | `--raw-precision <f16\|f32>` | the sample width a RAW stack's developed frames are kept at: `f16` (the default) rounds them to half precision, `f32` keeps them unrounded and takes twice the space, about 537 MB per 45 MP frame instead of 269 MB. The project remembers the choice and `info` reports it; a TIFF or JPEG stack ignores it |
 | `--trace-accounting` | add extra counters to the `--json` report; costs a little time |
+
+With graphics-card support, `laplacian`, `depth-map` and `weighted-average` run
+on the graphics card, and alignment runs alongside the fusing. On a computer
+whose graphics card shares the processor's memory, `stack` measures which of the
+two is faster for that kind of run and remembers the answer: the first run uses
+the graphics card and the second measures the processor, and the line `stack`
+prints names the choice. `--cpu` and `--gpu` skip the measurement. When the
+graphics card runs out of memory, `stack` works on fewer blocks at once, or
+lets the processor finish, and prints a notice.
 
 An unknown method, a setting outside its range, a missing `-o` folder and
 `--defect-mask` without `defect-removal` are refused before any frame is read.
@@ -277,7 +290,7 @@ reference frame is marked `(reference)` and a frame left in place is marked
 focusforge-cli export [OPTIONS] <PROJECT>
 ```
 
-Writes an image from a project. It is the only command that writes an image.
+Writes an image from a project.
 Give at least one of `-o`, `--zmap` and `--frame`. The output must not be the
 project file itself.
 
@@ -475,8 +488,9 @@ or a plain folder of `.ffp` projects. Each line has the stack's name, its
 outcome, the sharpness ratio, the number of source frames and a coherence
 value of the source map; `--` stands for a value that is not available, as for
 a failed stack, whose error is printed instead. A failed stack is a visible
-line, not a missing file. Nothing is written and no frame is read. `--json`
-prints the report as JSON.
+line, not a missing file. A stack written with `--image` is listed as completed
+without those values, since there is no project to read. Nothing is written and
+no frame is read. `--json` prints the report as JSON.
 
 ```bash
 focusforge-cli review projects/
@@ -517,16 +531,34 @@ Settings, for `stack --set` and `stack --align-set` (also in a preset's
 | method | id | values | default |
 |---|---|---|---|
 | `laplacian` | `levels` | 1 to 16 | chosen from the image size |
+| `laplacian` | `featureless-smoothing` | 0 to 1 | `0.0` |
+| `laplacian` | `range-projection` | `true`, `false` | `false` |
+| `laplacian` | `range-projection-radius` | 2 to 8 | `4` |
 | `weighted-average` | `radius` | 0 to 16 | `16` |
 | `weighted-average` | `weight-exponent` | 1 to 8 | `4.0` |
 | `depth-map` | `score-radius` | 0 to 16 | `4` |
 | `depth-map` | `smoothing-radius` | 0 to 16 | `8` |
+| `depth-map` | `featureless-smoothing` | 0 to 1 | `0.0` |
 | `pyramidal-ecc` | `mode` | `translation`, `rotation-scale` | `rotation-scale` |
 | `pyramidal-ecc` | `reference-frame` | `first`, `middle`, `last` | `middle` |
 | `pyramidal-ecc` | `reference-policy` | `anchor`, `chain` | `chain` |
 | `pyramidal-ecc` | `max-iterations` | 1 to 1000 | `400` |
 | `pyramidal-ecc` | `epsilon-px` | 0.000000001 to 1 | `0.0001` |
 | `pyramidal-ecc` | `pyramid-depth` | 0 to 16 | chosen from the image size |
+
+`featureless-smoothing` above 0 blends the frames where none is clearly sharper
+than the others, such as clear sky, out-of-focus background or smooth surfaces,
+instead of keeping the noisiest one; `0.3` is a sensible value, and higher
+values can soften real detail. With `laplacian` it
+runs on the processor, not the graphics card, and `stack` says so.
+
+`range-projection` pulls the `laplacian` result back into the brightness range
+of the source frames where it leaves that range over a wide area, such as the
+dark ring around a bright subject. It makes the stack slower and uses more
+memory. `range-projection-radius` is the size in pixels of the smallest such
+area it corrects; smaller values correct thinner rims but change more pixels
+in noisy images. The radius has an effect only with `range-projection=true`,
+and `algorithms laplacian` marks it "used only with range-projection=true".
 
 ```bash
 focusforge-cli algorithms
@@ -819,7 +851,7 @@ brightness equalised.
 
 | option | meaning |
 |---|---|
-| `--set <KEY=VALUE>` | set a `depth-map` setting (see [`algorithms`](#algorithms)); repeatable |
+| `--set <KEY=VALUE>` | set a `depth-map` setting (see [`algorithms`](#algorithms)); repeatable. `featureless-smoothing` above 0 is refused |
 | `--align` | align each frame to the first before folding it in, with the default aligner at `reference-policy=anchor`, `reference-frame=first` and otherwise its default settings; a frame that cannot be registered is folded unaligned |
 | `--cpu` | align on the processor only, not the graphics card, as for [`stack`](#stack) (only in builds with graphics-card support) |
 | `--frames <N>` | stop after this many accepted frames |

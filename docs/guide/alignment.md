@@ -8,7 +8,7 @@ frames give doubled edges and smeared detail.
 [Alignment](../glossary.md#alignment) fixes this before fusing: FocusForge
 moves every frame so that it lines up with one
 [reference frame](../glossary.md#reference-frame). It is on by default and
-needs no attention for most stacks. This page explains the **ALIGN** section
+needs no attention for most stacks. This page explains the **Align** section
 of the dock's **Settings** tab (see [Stacking settings](stacking.md) for the
 tab as a whole) and what to do when a frame cannot be aligned.
 
@@ -22,11 +22,11 @@ For every frame, FocusForge:
 
 1. **Picks the frame to compare with.** By default every frame is compared
    with its neighbour, step by step, on the way to the middle frame of the
-   stack (see [Chain or Anchor](#chain-or-anchor)).
+   stack (see [Which frame it compares with](#chain-or-anchor)).
 2. **Finds the movement.** It compares the two frames coarsely first, then
    improves the result at larger and larger sizes up to full size. It looks
-   for a shift, and with the default **Rotation + Scale** mode also a change
-   of size and a small rotation.
+   for a shift, and with the default **Shift, rotation and scale** also a
+   change of size and a small rotation.
 3. **Checks the answer.** A result that does not hold up across the frame, or
    whose match is too weak to be trusted, is rejected, and the frame counts as
    not aligned (see
@@ -34,56 +34,53 @@ For every frame, FocusForge:
 4. **Moves the frame** into place for fusing. Your source files are not
    changed.
 
-Finally, **[Auto-crop](../glossary.md#auto-crop)** in the **FINISH** section trims the result to the area
+Finally, **[Auto-crop](../glossary.md#auto-crop)** in the **Finish** section trims the result to the area
 every aligned frame covers.
 
-## The ALIGN settings
+## The Align settings
 
-![The ALIGN section with More... open: the Enabled switch on, Algorithm Pyramidal ECC, Mode Rotation + Scale, Max Iterations 400, Epsilon (px) 0.0001 on a slider with the scale 1e-9, 1e-6, 1e-3 and 1, Pyramid Depth 3, Reference Policy Chain and Reference Frame Middle.](../assets/manual/alignment/align-more.png)
+![The Align section with More open: the Enabled switch on, Method Pyramidal ECC, Corrects Shift, rotation and scale, Max iterations 400, Epsilon (px) 0.0001, Pyramid depth 3, Align each frame to Its neighbour and Reference frame Middle; below it the Fuse and Finish sections](../assets/manual/alignment/align-more.png)
 
-*The ALIGN section with its More... bar open, at the defaults.*
+*The Align section with **More** open, at the defaults.*
 
-**ALIGN** shows the **Enabled** switch and the **Algorithm** menu; the rest
-sits under its **More...** bar. **Pyramidal ECC** is the only alignment
-method, so the menu has one entry.
+**Align** shows the **Enabled** switch and the **Method** menu; the rest sits
+under **More**. **Pyramidal ECC** is the only alignment method.
 
-| Setting | Range | Default | What it does |
+| Setting | Choices | Default | What it does |
 |---|---|---|---|
-| **Enabled** | on / off | on | Lines every frame up with the reference frame before fusing. Off fuses the frames exactly as they were read. |
-| **Algorithm** | **Pyramidal ECC** | **Pyramidal ECC** | The alignment method. |
-| **Mode** | **Translation only**, **Rotation + Scale** | **Rotation + Scale** | Which movements are corrected: a shift only, or a shift plus a change of size and a small rotation. |
-| **Max Iterations** | 1 to 1000 | 400 | The most adjustment steps alignment may take for a frame at each size. |
-| **Epsilon (px)** | 0.000000001 to 1 | 0.0001 | How small, in pixels, an adjustment step must be before alignment counts a frame as settled. |
-| **Pyramid Depth** | 0 to 16 | worked out from the frame size | How many smaller, coarser versions of the frame are compared before the full-size one. |
-| **Reference Policy** | **Anchor**, **Chain** | **Chain** | Whether every frame is compared directly with the reference frame, or step by step through its neighbours. |
-| **Reference Frame** | **First**, **Middle**, **Last** | **Middle** | Which frame the others are lined up with. |
+| **Enabled** | on / off | on | Lines every frame up before fusing. Off fuses the frames exactly as they were read. |
+| **Corrects** | **Shift only**, **Shift, rotation and scale** | **Shift, rotation and scale** | Which movements are corrected. |
+| **Max iterations** | 1 to 1000 | 400 | How many correction steps alignment may spend on a frame. |
+| **Epsilon (px)** | 0.000000001 to 1 | 0.0001 | How small a correction, in pixels, counts as settled. |
+| **Pyramid depth** | 0 to 16 | automatic | How many reduced copies of a frame are compared before the full-size one. A higher number can catch larger movements. |
+| **Align each frame to** | **Its neighbour**, **The reference frame** | **Its neighbour** | What each frame is compared with. |
+| **Reference frame** | **First**, **Middle**, **Last** | **Middle** | The frame that stays where it is. |
 
-## Choose a mode
+Leave **Max iterations**, **Epsilon (px)** and **Pyramid depth** alone unless
+you have a reason.
 
-| Mode | Use it for |
+## Choose what alignment corrects
+
+| Corrects | Use it for |
 |---|---|
-| **Rotation + Scale** (default) | Stacks focused with the lens's focus ring or by the camera's own focus bracketing, where the image grows or shrinks a little from frame to frame; handheld stacks, which also twist slightly. When in doubt, use this. |
-| **Translation only** | A stack shot on a focus rail with a lens that does not breathe, where the only movement is a small drift. It solves for less, so it is cheaper. Also worth a try when **Rotation + Scale** reports frames it could not align. |
+| **Shift, rotation and scale** (default) | Stacks focused with the lens's focus ring or by the camera's own focus bracketing, where the image grows or shrinks a little from frame to frame; handheld stacks, which also twist slightly. When in doubt, use this. |
+| **Shift only** | A stack shot on a focus rail with a lens that does not breathe, where the only movement is a small drift. It is quicker. Also worth a try when frames could not be aligned. |
 
-To change it: open **More...** under **ALIGN**, click the **Mode** field and
-choose an entry.
+To change it, open **More** under **Align** and click the **Corrects** field.
 
-## Chain or Anchor
+## Its neighbour or the reference frame {#chain-or-anchor}
 
-**Reference Policy** decides what each frame is compared with:
+**Align each frame to** decides what each frame is compared with:
 
-- **Chain** (default) compares each frame with its neighbour, step by step
-  towards the reference frame. Neighbouring frames look alike, so this holds
-  up even when the first and last frames of a long stack look very different
-  (one sharp at the front, the other at the back).
-- **Anchor** compares every frame directly with the reference frame, all at
-  the same time. It is faster than **Chain** on a machine with many processor
-  cores. Use it for short stacks or stacks whose frames all look similar,
-  when speed matters.
+- **Its neighbour** (default) works step by step towards the reference frame.
+  Neighbouring frames look alike, so this holds up even when the first and
+  last frames of a long stack look very different.
+- **The reference frame** compares every frame with it directly. It can be
+  faster. Use it for short stacks or stacks whose frames all look similar.
 
 ## Choose the reference frame
 
-**Reference Frame** picks the frame that stays where it is; every other frame
+**Reference frame** picks the frame that stays where it is; every other frame
 is moved onto it. The result therefore has the framing and image size of the
 reference frame, and an exported image carries the camera data (EXIF) of
 that frame.
@@ -94,31 +91,13 @@ that frame.
   for example when the image size changes a lot across a long focus-ring stack
   and you want the result at the size of the nearest or farthest focus.
 
-## Settings you rarely change
-
-**Max Iterations**, **Epsilon (px)** and **Pyramid Depth** control how hard
-alignment works. Their defaults suit everything from small frames to very
-large ones; leave them unless you have a reason.
-
-- **Max Iterations** is the most adjustment steps a frame gets at each size.
-  Frames that settle earlier stop early. A frame that reaches the limit is not
-  rejected: it keeps the best position found so far.
-- **Epsilon (px)** is the precision at full size, in pixels. The default, a
-  ten-thousandth of a pixel, is already far finer than you can see; a larger
-  value makes alignment a little faster and less exact. The slider spans
-  several powers of ten, marked `1e-9` to `1`.
-- **Pyramid Depth** is how many coarser versions of the frame are compared
-  before the full-size one. The default is worked out from your frames. A
-  deeper setting can catch larger movements but has less detail to work with
-  at its coarsest step.
-
 ## Switch alignment off
 
-![The Settings tab with the ALIGN Enabled switch off: the Algorithm field and the More... bar below it are greyed, the ALIGN heading has no DEFAULT badge, and Reset All to Default at the bottom is available.](../assets/manual/alignment/align-off.png)
+![The Settings tab with the Align Enabled switch off: the Method field and the More bar below it are greyed, the Align heading has no "Default" note, and Reset all at the bottom is available.](../assets/manual/alignment/align-off.png)
 
-*Alignment switched off: the rest of the ALIGN section is greyed.*
+*Alignment switched off: the rest of the Align section is greyed.*
 
-Click the **Enabled** switch under **ALIGN** to turn alignment off. The rest
+Click the **Enabled** switch under **Align** to turn alignment off. The rest
 of the section greys out and keeps its values. The next fuse then uses the
 frames exactly as they were read, and the result keeps the full frame.
 
@@ -131,16 +110,16 @@ Switch it off when:
 - alignment makes things worse, for example on a subject made of a repeating
   pattern, and you want to compare.
 
-Switching alignment off (or off and on again) removes the **ALIGN**
-section's **DEFAULT** badge; **Reset All to Default** brings it back (see
-[Reset All to Default](stacking.md#reset-all-to-default)).
+Switching alignment off (or off and on again) removes the **Align**
+section's **Default** note; **Reset all** brings it back (see
+[Reset all](stacking.md#reset-all-to-default)).
 
 ## Fusing again is quicker
 
 Aligning is often the slowest part of a fuse, so FocusForge keeps each
 alignment it computes. When you fuse the same frames again after changing
 only the [fusion method](../glossary.md#fusion-method) or its settings under
-**FUSE**, the bottom bar briefly reads **Aligning** with "from cache" instead
+**Fuse**, the bottom bar briefly reads **Aligning** with "reused" instead
 of a frame count, and the fuse is much quicker. The kept alignment is found
 again even when the files were moved or renamed; frames you reshoot are
 aligned afresh. To delete it and free the disk space, see
@@ -157,8 +136,8 @@ unmoved, exactly where it was in the camera, finishes the run and then asks **Ke
 the frames it could not align (past five, the rest are counted). The dialog
 needs an answer: **Escape** does not close it.
 
-- **Keep** keeps the result. A notification "N frames unaligned" (or
-  "1 frame unaligned") records it; see
+- **Keep** keeps the result. A notification "N frames not aligned" (or
+  "1 frame not aligned") records it; see
   [Projects, notifications and quitting](batch-runs.md).
 - **Discard** throws the result away. The project stays as it was before the
   fuse.
@@ -176,12 +155,13 @@ If the result shows the problem:
 
 1. Click **Discard**.
 2. Try one change at a time and fuse again:
-   - Leave the named frames out with **Exclude** in
+   - Leave the named frames out with the eye button in
      [the Images panel](images-panel.md), when they add nothing the
      neighbouring frames do not.
-   - Switch **Mode** to **Translation only** when the stack was shot on a rail
-     and does not breathe.
-   - Switch **Reference Policy** between **Chain** and **Anchor**.
+   - Set **Corrects** to **Shift only** when the stack was shot on a rail and
+     does not breathe.
+   - Switch **Align each frame to** between **Its neighbour** and **The
+     reference frame**.
 3. If the frames are already lined up, switch alignment off.
 
 ## What alignment cannot fix
@@ -220,7 +200,7 @@ number of steps taken, and `rho`, how well the frame matches the reference, from
 `stack` would apply: the largest axis-aligned rectangle every warped frame
 covers.
 
-The **ALIGN** settings are the `pyramidal-ecc` parameters `mode`
+The **Align** settings are the `pyramidal-ecc` parameters `mode`
 (`translation`, `rotation-scale`), `max-iterations`, `epsilon-px`,
 `pyramid-depth`, `reference-policy` (`anchor`, `chain`) and
 `reference-frame` (`first`, `middle`, `last`). `align` takes them with
@@ -287,5 +267,5 @@ focusforge-cli stack path/to/frames/ --algorithm laplacian --no-align
 `--no-align` fuses the frames unwarped; `--no-crop` keeps alignment on but
 leaves the output at the full frame extent instead of cropping to the common
 region. In the window the same two choices are the **Enabled** switch under
-**ALIGN** and **Auto-crop** under **FINISH** (see
+**Align** and **Auto-crop** under **Finish** (see
 [Stacking settings](stacking.md#finish-trim-the-edges)).

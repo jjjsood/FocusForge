@@ -16,7 +16,7 @@ export component FFStatusGlyph inherits Rectangle {
 
     width: root.dot ? root.dot-size : Theme.icon-lg;
     height: root.dot ? root.dot-size : Theme.icon-lg;
-    border-radius: root.kind == "swatch" ? Theme.radius-sm : self.height / 2;
+    border-radius: root.kind == "swatch" ? Theme.radius-small : self.height / 2;
     border-width: root.kind == "not-connected" ? 1px : 0px;
     border-color: Theme.text-muted;
     background: root.kind == "swatch" ? Theme.text-disabled

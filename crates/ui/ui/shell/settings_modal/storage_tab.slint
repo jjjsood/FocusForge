@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The Storage section's content: the four locations the app uses, each with
-// a button opening its folder, and the stage cache clear.
+// The Storage section's content: the locations, the working folder and the cache clear.
 
 import { ShellGeometry } from "../../geometry.slint";
 import { FFSettingsSection } from "../../components/ff_settings_section.slint";
-import { FFSettingsPathRow } from "../../components/ff_settings_path_row.slint";
+import { FFSettingsRow } from "../../components/ff_settings_row.slint";
+import { FFFolderField } from "../../components/ff_folder_field.slint";
 import { FFSettingsActionRow } from "../../components/ff_settings_action_row.slint";
 import { Shell } from "../../shell_state.slint";
 
 export component FFStorageTab inherits Rectangle {
+    changed settings-reset => { settings-folder.take-pushed-text(); }
+    changed logs-reset => { log-folder.take-pushed-text(); }
+    changed crashes-reset => { crash-folder.take-pushed-text(); }
+    changed working-reset => { working-folder.take-pushed-text(); }
+    property <int> settings-reset: Shell.storage.settings.reset;
+    property <int> logs-reset: Shell.storage.logs.reset;
+    property <int> crashes-reset: Shell.storage.crashes.reset;
+    property <int> working-reset: Shell.storage.working.reset;
+
     VerticalLayout {
         padding-left: ShellGeometry.settings-content-inset-left;
         padding-right: ShellGeometry.settings-content-inset-right;
@@ -19,48 +28,85 @@ export component FFStorageTab inherits Rectangle {
         alignment: start;
 
         FFSettingsSection {
-            heading: "LOCATIONS";
+            heading: @tr("Storage tab, section heading" => "Locations");
 
-            FFSettingsPathRow {
-                label: "Settings file";
-                path: Shell.storage.settings-file.path;
-                missing: Shell.storage.settings-file.missing;
-                available: Shell.storage.settings-file.available;
-                open-requested => { Shell.storage-open-requested("settings-file"); }
+            FFSettingsRow {
+                label: @tr("Storage tab, row label" => "Settings folder");
+                label-tooltip: @tr("Storage tab, settings folder tooltip" => "Your preferences, shortcuts and recent projects.");
+                fill: true;
+                settings-folder := FFFolderField {
+                    text: Shell.storage.settings.text;
+                    choose-name: @tr("Storage tab, settings folder choose icon" => "Choose the folder for your settings");
+                    status: Shell.storage.settings.status;
+                    status-tone: Shell.storage.settings.status-tone;
+                    show-undo: Shell.storage.settings.pending;
+                    edited(text) => { Shell.storage-folder-edited("settings", text); }
+                    committed => { Shell.storage-folder-committed("settings"); }
+                    choose-requested => { Shell.storage-folder-choose-requested("settings"); }
+                    undo => { Shell.storage-folder-undo-requested("settings"); }
+                }
             }
-            FFSettingsPathRow {
-                label: "Logs";
-                path: Shell.storage.logs.path;
-                missing: Shell.storage.logs.missing;
-                available: Shell.storage.logs.available;
-                open-requested => { Shell.storage-open-requested("logs"); }
+            FFSettingsRow {
+                label: @tr("Storage tab, row label" => "Log folder");
+                label-tooltip: @tr("Storage tab, log folder tooltip" => "A record of what FocusForge does. Support files include it.");
+                fill: true;
+                log-folder := FFFolderField {
+                    text: Shell.storage.logs.text;
+                    choose-name: @tr("Storage tab, log folder choose icon" => "Choose the folder for logs");
+                    status: Shell.storage.logs.status;
+                    status-tone: Shell.storage.logs.status-tone;
+                    show-undo: Shell.storage.logs.pending;
+                    edited(text) => { Shell.storage-folder-edited("logs", text); }
+                    committed => { Shell.storage-folder-committed("logs"); }
+                    choose-requested => { Shell.storage-folder-choose-requested("logs"); }
+                    undo => { Shell.storage-folder-undo-requested("logs"); }
+                }
             }
-            FFSettingsPathRow {
-                label: "Crash reports";
-                path: Shell.storage.crashes.path;
-                missing: Shell.storage.crashes.missing;
-                available: Shell.storage.crashes.available;
-                open-requested => { Shell.storage-open-requested("crashes"); }
+            FFSettingsRow {
+                label: @tr("Storage tab, row label" => "Crash report folder");
+                label-tooltip: @tr("Storage tab, crash report folder tooltip" => "Written when FocusForge closes unexpectedly, so you can send it to help fix the problem.");
+                fill: true;
+                crash-folder := FFFolderField {
+                    text: Shell.storage.crashes.text;
+                    choose-name: @tr("Storage tab, crash report folder choose icon" => "Choose the folder for crash reports");
+                    status: Shell.storage.crashes.status;
+                    status-tone: Shell.storage.crashes.status-tone;
+                    show-undo: Shell.storage.crashes.pending;
+                    edited(text) => { Shell.storage-folder-edited("crashes", text); }
+                    committed => { Shell.storage-folder-committed("crashes"); }
+                    choose-requested => { Shell.storage-folder-choose-requested("crashes"); }
+                    undo => { Shell.storage-folder-undo-requested("crashes"); }
+                }
             }
-            FFSettingsPathRow {
-                label: "Working files";
-                path: Shell.storage.scratch.path;
-                missing: Shell.storage.scratch.missing;
-                available: Shell.storage.scratch.available;
-                open-requested => { Shell.storage-open-requested("scratch"); }
+            FFSettingsRow {
+                label: @tr("Storage tab, row label" => "Working folder");
+                label-tooltip: @tr("Storage tab, working folder tooltip" => "Developed frames, unsaved results and the cache while you work. Needs plenty of free space.");
+                fill: true;
+                working-folder := FFFolderField {
+                    text: Shell.storage.working.text;
+                    choose-name: @tr("Storage tab, working folder choose icon" => "Choose the folder for working files");
+                    status: Shell.storage.working.status;
+                    status-tone: Shell.storage.working.status-tone;
+                    show-undo: Shell.storage.working.pending;
+                    edited(text) => { Shell.storage-folder-edited("working", text); }
+                    committed => { Shell.storage-folder-committed("working"); }
+                    choose-requested => { Shell.storage-folder-choose-requested("working"); }
+                    undo => { Shell.storage-folder-undo-requested("working"); }
+                }
             }
         }
 
         FFSettingsSection {
-            heading: "CACHE";
+            heading: @tr("Storage tab, section heading" => "Cache");
 
             FFSettingsActionRow {
-                label: "Cache";
-                helper: "Speeds up fusing a stack again.";
-                button-text: "Clear cache";
+                label: @tr("Storage tab, row label" => "Cache");
+                helper: @tr("Storage tab, helper text" => "Speeds up fusing a stack again.");
+                button-text: @tr("Storage tab, button" => "Clear cache");
                 enabled: Shell.storage.clear-enabled;
                 status-text: Shell.storage.status;
                 status-tone: Shell.storage.status-tone;
+                button-tooltip: @tr("Storage tab, clear tooltip" => "Delete the stored intermediate results");
                 clicked => { Shell.storage-clear-requested(); }
             }
         }

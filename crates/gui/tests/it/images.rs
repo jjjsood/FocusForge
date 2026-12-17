@@ -14,10 +14,13 @@ use std::time::{Duration, Instant};
 use focusforge_core::io::test_frames::write_frame_with_capture_time;
 use focusforge_core::tile::HostBudget;
 use focusforge_gui::appearance_settings::{AppearanceSettings, SourcePresentation};
-use focusforge_gui::images::{DefaultButton, FrameSort, ImageRow, ImagesModel, ROW_HEIGHT};
+use focusforge_gui::images::{
+    DefaultButton, FrameSort, IMAGE_LIST_ROW_HEIGHT, ImageRow, ImagesModel, ROW_HEIGHT,
+};
 use focusforge_gui::input_map::PointerKind;
 use focusforge_gui::job;
 use focusforge_gui::source_previews::{self, PreviewError};
+use focusforge_gui::texts::{Text, TextKey, english};
 use focusforge_gui::{AppController, FramePane, LabelMark, OpenAs, OpenOutcome, ShellMode};
 
 use common::{
@@ -101,12 +104,12 @@ fn image_list_queues_only_the_visible_window_plus_two_rows() {
         presentation: SourcePresentation::ImageList,
         ..AppearanceSettings::default()
     });
-    controller.set_images_viewport_height(120.0);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT);
     let snapshot = controller.source_preview_snapshot();
     assert_eq!(snapshot.scheduled, 3);
     assert!(frame_row_visible(&controller, 0));
     assert!(!frame_row_visible(&controller, 1));
-    controller.images_viewport_scrolled(360.0);
+    controller.images_viewport_scrolled(3.0 * IMAGE_LIST_ROW_HEIGHT);
     assert_eq!(controller.source_preview_snapshot().scheduled, 5);
     assert!(frame_row_visible(&controller, 3));
     assert!(!frame_row_visible(&controller, 4));
@@ -120,7 +123,7 @@ fn image_list_keeps_a_fractional_thousand_row_viewport_to_the_two_row_margin() {
         ..AppearanceSettings::default()
     });
 
-    controller.set_images_viewport_height(120.5);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT + 0.5);
     assert_eq!(
         controller.source_preview_snapshot().scheduled,
         4,
@@ -130,7 +133,7 @@ fn image_list_keeps_a_fractional_thousand_row_viewport_to_the_two_row_margin() {
     assert!(frame_row_visible(&controller, 1));
     assert!(!frame_row_visible(&controller, 2));
 
-    controller.images_viewport_scrolled(500.0 * 120.0 + 0.25);
+    controller.images_viewport_scrolled(500.0 * IMAGE_LIST_ROW_HEIGHT + 0.25);
     assert_eq!(
         controller.source_preview_snapshot().scheduled,
         6,
@@ -193,7 +196,7 @@ fn every_directed_source_presentation_transition_preserves_identity_and_tab_stat
         // five rows in a 120 px viewport.
         let row_height = match to {
             SourcePresentation::List => ROW_HEIGHT,
-            SourcePresentation::ImageList => 120.0,
+            SourcePresentation::ImageList => IMAGE_LIST_ROW_HEIGHT,
             SourcePresentation::Large => 200.0,
         };
         controller.images_viewport_scrolled(1.0e6);
@@ -225,7 +228,7 @@ fn source_preview_cap_change_replaces_an_unchanged_visible_set() {
         presentation: SourcePresentation::ImageList,
         ..AppearanceSettings::default()
     });
-    controller.set_images_viewport_height(120.0);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT);
     let before = controller.source_preview_snapshot();
     assert_eq!(before.scheduled, 3);
     assert!(before.admission_bytes > 1);
@@ -249,7 +252,7 @@ fn processing_refuses_when_retained_preview_bytes_consume_the_host_cap() {
     assert!(!controller.start_fuse());
     assert!(!controller.any_job_running());
     assert_eq!(
-        controller.last_refusal(),
+        controller.last_refusal().map(english).as_deref(),
         Some("The image previews use all free memory. Close or change them, then try again.")
     );
 }
@@ -265,7 +268,7 @@ fn live_processing_reserves_cached_native_preview_growth_during_resize() {
         ..AppearanceSettings::default()
     });
     controller.set_host_memory_cap("1MiB");
-    controller.set_images_viewport_height(120.0);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT);
     let deadline = Instant::now() + Duration::from_secs(5);
     while controller.source_preview_snapshot().cache_entries < 3 {
         controller.poll_source_previews();
@@ -300,7 +303,10 @@ fn live_processing_reserves_cached_native_preview_growth_during_resize() {
     assert!(controller.lock().unwrap().start_fuse());
     assert!(controller.lock().unwrap().job_running());
 
-    controller.lock().unwrap().set_images_viewport_height(360.0);
+    controller
+        .lock()
+        .unwrap()
+        .set_images_viewport_height(3.0 * IMAGE_LIST_ROW_HEIGHT);
     focusforge_gui::bridge::push_images_panel(&app, &controller.lock().unwrap());
     let after = controller.lock().unwrap().source_preview_snapshot();
     assert_eq!(after.native_bytes, 3 * PIXELS);
@@ -329,7 +335,7 @@ fn an_idle_tab_cannot_schedule_source_previews_while_another_tab_processes() {
         presentation: SourcePresentation::ImageList,
         ..AppearanceSettings::default()
     });
-    controller.set_images_viewport_height(120.0);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT);
 
     let other = tree("preview_global_job_guard_second_tab");
     for name in [
@@ -349,8 +355,8 @@ fn an_idle_tab_cannot_schedule_source_previews_while_another_tab_processes() {
     assert!(controller.any_job_running());
 
     controller.select_project(1);
-    controller.set_images_viewport_height(360.5);
-    controller.images_viewport_scrolled(120.25);
+    controller.set_images_viewport_height(3.0 * IMAGE_LIST_ROW_HEIGHT + 0.5);
+    controller.images_viewport_scrolled(IMAGE_LIST_ROW_HEIGHT + 0.25);
     let snapshot = controller.source_preview_snapshot();
     assert_eq!(snapshot.scheduled, 0);
     assert_eq!(snapshot.admission_bytes, 0);
@@ -448,7 +454,7 @@ fn list_shows_every_frame() {
         assert!(!row.excluded);
         assert!(!row.unresolved);
     }
-    assert!(panel.header_text.contains('4'));
+    assert_eq!(panel.header_count, 4);
 }
 
 #[test]
@@ -486,7 +492,7 @@ fn a_directory_with_a_prior_fuses_own_outputs_lists_only_its_real_frames() {
         assert_ne!(row.name, focusforge_core::io::COMPOSITE_FILENAME);
         assert_ne!(row.name, focusforge_core::io::ZMAP_FILENAME);
     }
-    assert!(panel.header_text.contains('3'));
+    assert_eq!(panel.header_count, 3);
 }
 
 #[test]
@@ -513,13 +519,14 @@ fn absent_capture_time_is_shown_as_absent() {
     // field to omit.
     let ImagesModel {
         rows: _,
-        header_text: _,
+        header_count: _,
+        header_excluded: _,
     } = panel;
 }
 
 #[test]
-fn rows_retain_the_recorded_capture_stamp_for_image_metadata() {
-    let root = tree("capture_stamp");
+fn rows_carry_the_frame_position_and_the_time_of_day() {
+    let root = tree("position_text");
     write_timed(&root, "00.tif", Some("2026:08:29 10:00:00"));
     write_timed(&root, "01.tif", None);
     let mut controller = AppController::new();
@@ -534,8 +541,8 @@ fn rows_retain_the_recorded_capture_stamp_for_image_metadata() {
 
     let panel = controller.images_panel();
     assert_eq!(panel.rows[0].trailing_text, "10:00:00");
-    assert_eq!(panel.rows[0].capture_stamp, "2026:08:29 10:00:00");
-    assert_eq!(panel.rows[1].capture_stamp, "");
+    assert_eq!(panel.rows[0].frame, Some(0));
+    assert_eq!(panel.rows[1].frame, Some(1));
 }
 
 #[test]
@@ -554,6 +561,7 @@ fn rows_carry_no_index() {
             method: _,
             strokes: _,
             badges: _,
+            reasons: _,
             collapsed: _,
             top: _,
             height: _,
@@ -561,7 +569,6 @@ fn rows_carry_no_index() {
             chip: _,
             name: _,
             trailing_text: _,
-            capture_stamp: _,
             excluded: _,
             unresolved: _,
             selected: _,
@@ -743,23 +750,17 @@ fn exclude_does_not_repoint_indices() {
 #[test]
 fn exclude_is_reversible_and_counted() {
     let mut controller = controller_with_timed_frames("exclude_reversible", 3);
-    assert_eq!(
-        controller.images_panel().header_text,
-        "3 frames \u{b7} 0 excluded"
-    );
+    assert_eq!(controller.images_panel().header_count, 3);
+    assert_eq!(controller.images_panel().header_excluded, Some(0));
 
     controller.toggle_frame_excluded(0);
-    assert_eq!(
-        controller.images_panel().header_text,
-        "3 frames \u{b7} 1 excluded"
-    );
+    assert_eq!(controller.images_panel().header_count, 3);
+    assert_eq!(controller.images_panel().header_excluded, Some(1));
     assert!(controller.images_panel().rows[0].excluded);
 
     controller.toggle_frame_excluded(0);
-    assert_eq!(
-        controller.images_panel().header_text,
-        "3 frames \u{b7} 0 excluded"
-    );
+    assert_eq!(controller.images_panel().header_count, 3);
+    assert_eq!(controller.images_panel().header_excluded, Some(0));
     assert!(!controller.images_panel().rows[0].excluded);
 }
 
@@ -797,7 +798,7 @@ fn frame_set_change_warns_with_a_count() {
         .pending_frame_change()
         .expect("a checkpoint already exists, so removing must warn first");
     assert!(
-        warning.body.contains('1'),
+        english(&warning.body).contains('1'),
         "the warning must state the count"
     );
     // Nothing applied yet.
@@ -843,7 +844,7 @@ fn sorting_by_name_after_a_checkpoint_asks_about_name() {
     let warning = controller
         .pending_frame_change()
         .expect("sorting a checkpointed project raises the question");
-    assert_eq!(warning.title, "Sort by name and fuse again?");
+    assert_eq!(english(&warning.title), "Sort by name and fuse again?");
 
     controller.cancel_frame_change();
     assert!(controller.pending_frame_change().is_none());
@@ -930,7 +931,7 @@ fn import_of_a_renamed_copy_is_a_conflict_by_content() {
         .pending_frame_change()
         .expect("a content-identical file must ask before replacing");
     assert!(
-        warning.body.contains("00.tif"),
+        english(&warning.body).contains("00.tif"),
         "names the existing conflicting frame, not the incoming one"
     );
     assert_eq!(
@@ -1528,7 +1529,7 @@ fn a_sealed_tab_reads_as_having_a_checkpoint() {
     let warning = controller
         .pending_frame_change()
         .expect("a checkpoint now exists, so removing must warn");
-    assert!(warning.body.contains('1'));
+    assert!(english(&warning.body).contains('1'));
 
     let project_path = save_to_proposed(&mut controller);
     let mut reopened = AppController::new();
@@ -1540,7 +1541,7 @@ fn a_sealed_tab_reads_as_having_a_checkpoint() {
     let reopened_warning = reopened
         .pending_frame_change()
         .expect("the count read back from disk must gate the same way");
-    assert!(reopened_warning.body.contains('1'));
+    assert!(english(&reopened_warning.body).contains('1'));
 }
 
 // ---------------------------------------------------------------------
@@ -1709,7 +1710,7 @@ fn a_source_deleted_after_load_is_refused_on_fuse_then_shown_unresolved() {
     assert_eq!(row.trailing_text, "10:00:00");
 
     assert!(!controller.start_fuse());
-    let refusal = controller.last_refusal().expect("the fuse is refused");
+    let refusal = english(controller.last_refusal().expect("the fuse is refused"));
     assert!(
         refusal == "01.tif is missing. Put it back to fuse again.",
         "{refusal}"
@@ -1816,9 +1817,9 @@ fn presentation_switches_drag_and_scroll_geometry_without_reusing_list_height() 
         ..AppearanceSettings::default()
     });
     controller.frame_drag_pointer(0, PointerKind::Down, 10.0);
-    controller.frame_drag_pointer(0, PointerKind::Move, 190.0);
+    controller.frame_drag_pointer(0, PointerKind::Move, 10.0 + 1.6 * IMAGE_LIST_ROW_HEIGHT);
     assert_eq!(controller.drag_target_row(), Some(2));
-    assert_eq!(controller.drag_offset(), 180.0);
+    assert_eq!(controller.drag_offset(), 1.6 * IMAGE_LIST_ROW_HEIGHT);
 
     controller.set_source_presentation(SourcePresentation::Large);
     assert_eq!(
@@ -1923,8 +1924,7 @@ fn row_hover_survives_image_name_timestamp_and_action_surfaces_in_every_presenta
     let app = focusforge_gui::AppWindow::new().unwrap();
     app.window().set_size(slint::PhysicalSize::new(1440, 900));
     app.global::<Shell>().set_project_loaded(true);
-    app.global::<Shell>()
-        .set_images_header_text("1 image".into());
+    app.global::<Shell>().set_images_header_count("1".into());
 
     let row = focusforge_gui::ImageRowView {
         kind: "frame".into(),
@@ -1939,7 +1939,7 @@ fn row_hover_survives_image_name_timestamp_and_action_surfaces_in_every_presenta
         chip: slint::Color::from_rgb_u8(220, 201, 55),
         name: "IMG_9819-long-filename.tif".into(),
         time_text: "16:42:09".into(),
-        capture_stamp: "2026:08:29 16:42:09".into(),
+        position_text: "Frame 1".into(),
         full_name: "".into(),
         excluded: false,
         unresolved: false,
@@ -2013,11 +2013,30 @@ fn row_hover_survives_image_name_timestamp_and_action_surfaces_in_every_presenta
         }
 
         let name_after = mounted(name_slot);
-        assert_eq!(
-            (name_after.absolute_position(), name_after.size()),
-            name_before,
-            "{presentation}: filename width stays fixed while actions replace the timestamp"
-        );
+        if presentation == "image-list" {
+            // The image-list row has no timestamp column: the filename keeps
+            // its origin and stops short of the actions.
+            assert_eq!(
+                (name_after.absolute_position(), name_after.size().height),
+                (name_before.0, name_before.1.height),
+                "{presentation}: filename stays put while actions show"
+            );
+            let exclude_left = mounted(exclude_button).absolute_position().x;
+            assert!(
+                name_after.absolute_position().x + name_after.size().width <= exclude_left,
+                "{presentation}: filename ends before the actions"
+            );
+            assert!(
+                name_after.size().width < name_before.1.width,
+                "{presentation}: filename gives up the width the actions take"
+            );
+        } else {
+            assert_eq!(
+                (name_after.absolute_position(), name_after.size()),
+                name_before,
+                "{presentation}: filename width stays fixed while actions replace the timestamp"
+            );
+        }
 
         let exclude = element_center(&mounted(exclude_button));
         let remove = element_center(&mounted(remove_button));
@@ -2202,6 +2221,127 @@ fn source_rows_take_keyboard_focus_and_select_the_next_resolved_source() {
     );
 }
 
+// tier: mantis-64; layer: GUI view
+#[test]
+fn image_row_ring_follows_the_keyboard() {
+    if common::ran_in_child("images::image_row_ring_follows_the_keyboard") {
+        return;
+    }
+    use i_slint_backend_testing::ElementQuery;
+    use slint::ComponentHandle;
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    use std::sync::{Arc, Mutex};
+
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let mut controller = controller_with_frames("image_row_ring", 2);
+    fuse(&mut controller);
+    stop_editing(&mut controller);
+    let controller = Arc::new(Mutex::new(controller));
+    let _installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    app.global::<Shell>().set_project_loaded(true);
+    app.global::<Shell>().set_dock_tab("images".into());
+    let settle = || {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+        focusforge_gui::bridge::push_images_panel(&app, &controller.lock().unwrap());
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+    };
+    let rings = || {
+        ElementQuery::from_root(&app)
+            .match_id("FFImageRow::ring")
+            .find_all()
+            .len()
+    };
+    let press = |key: Key| {
+        let text: slint::SharedString = key.into();
+        app.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        app.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        settle();
+    };
+    let click = |position: slint::LogicalPosition| {
+        app.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        app.window().dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+        settle();
+    };
+    // Top to bottom: the result row, then the two frame rows.
+    let row = |index: usize| click(element_center(&common::image_row(&app, index)));
+    let heading = |label: &'static str| {
+        let heading = ElementQuery::from_root(&app)
+            .match_descendants()
+            .match_accessible_role(i_slint_backend_testing::AccessibleRole::Button)
+            .match_predicate(move |element| element.accessible_label().as_deref() == Some(label))
+            .find_first()
+            .unwrap_or_else(|| panic!("no {label} heading"));
+        click(element_center(&heading));
+    };
+    let frame = || controller.lock().unwrap().frame_pane_label();
+    let rows = || controller.lock().unwrap().images_panel().rows.len();
+
+    for presentation in [SourcePresentation::List, SourcePresentation::Large] {
+        controller
+            .lock()
+            .unwrap()
+            .set_source_presentation(presentation);
+        settle();
+
+        row(1);
+        assert_eq!(rings(), 0, "{presentation:?}: a clicked frame row");
+        row(0);
+        assert_eq!(rings(), 0, "{presentation:?}: a clicked result row");
+        for (folded, index, kept) in [("Results", 1, "frame"), ("Frames", 0, "result")] {
+            row(index);
+            let open = rows();
+            heading(folded);
+            assert!(rows() < open, "{presentation:?}: {folded} folds");
+            assert_eq!(rings(), 0, "{presentation:?}: {folded} folded, {kept} row");
+            heading(folded);
+            assert_eq!(rows(), open, "{presentation:?}: {folded} opens");
+            assert_eq!(rings(), 0, "{presentation:?}: {folded} opened, {kept} row");
+        }
+
+        row(1);
+        press(Key::DownArrow);
+        assert_eq!(frame(), "01.tif", "{presentation:?}: Down selects");
+        assert_eq!(rings(), 1, "{presentation:?}: Down");
+        press(Key::UpArrow);
+        assert_eq!(frame(), "00.tif", "{presentation:?}: Up selects");
+        assert_eq!(rings(), 1, "{presentation:?}: Up");
+        row(1);
+        assert_eq!(rings(), 0, "{presentation:?}: a click after the keyboard");
+        press(Key::Tab);
+        assert_eq!(rings(), 0, "{presentation:?}: the keyboard left the list");
+        press(Key::Backtab);
+        assert_eq!(rings(), 1, "{presentation:?}: Tab back into the list");
+    }
+
+    let reached = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    app.on_canvas_key_pressed({
+        let reached = reached.clone();
+        move |text, _, _, _| reached.borrow_mut().push(text.to_string())
+    });
+    app.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "x".into() });
+    assert_eq!(
+        *reached.borrow(),
+        ["x"],
+        "other keys still reach the window"
+    );
+}
+
 #[test]
 fn keyboard_selection_skips_missing_reanchors_at_edges_and_stays_read_only_in_editor() {
     let mut controller = controller_with_timed_frames("keyboard_visible_selection", 3);
@@ -2264,7 +2404,7 @@ fn editor_source_list_follows_appearance_presentation() {
     assert_eq!(editor.mode(), ShellMode::Editor);
     for (presentation, row_height, queues_previews) in [
         (SourcePresentation::List, 26.0, false),
-        (SourcePresentation::ImageList, 120.0, true),
+        (SourcePresentation::ImageList, IMAGE_LIST_ROW_HEIGHT, true),
         (SourcePresentation::Large, 200.0, true),
     ] {
         editor.install_appearance(AppearanceSettings {
@@ -2573,8 +2713,7 @@ fn elided_filename_tooltip_uses_available_window_width_before_wrapping() {
     app.window().set_size(slint::PhysicalSize::new(720, 480));
     app.global::<Shell>().set_project_loaded(true);
     app.global::<Shell>().set_images_presentation("list".into());
-    app.global::<Shell>()
-        .set_images_header_text("1 image".into());
+    app.global::<Shell>().set_images_header_count("1".into());
     app.global::<Shell>().set_images_rows(
         std::rc::Rc::new(slint::VecModel::from(vec![focusforge_gui::ImageRowView {
             kind: "frame".into(),
@@ -2589,7 +2728,7 @@ fn elided_filename_tooltip_uses_available_window_width_before_wrapping() {
             chip: slint::Color::from_rgb_u8(220, 201, 55),
             name: "IMG_9819_composite-exposure-calibrated-master-source-frame.tif".into(),
             time_text: "16:42:09".into(),
-            capture_stamp: "2026:08:29 16:42:09".into(),
+            position_text: "Frame 1".into(),
             full_name: "".into(),
             excluded: false,
             unresolved: false,
@@ -2646,8 +2785,7 @@ fn constrained_filename_tooltip_balances_wrapped_lines_within_the_viewport() {
     app.window().set_size(slint::PhysicalSize::new(360, 480));
     app.global::<Shell>().set_project_loaded(true);
     app.global::<Shell>().set_images_presentation("list".into());
-    app.global::<Shell>()
-        .set_images_header_text("1 image".into());
+    app.global::<Shell>().set_images_header_count("1".into());
     app.global::<Shell>().set_images_rows(
         std::rc::Rc::new(slint::VecModel::from(vec![focusforge_gui::ImageRowView {
             kind: "frame".into(),
@@ -2663,7 +2801,7 @@ fn constrained_filename_tooltip_balances_wrapped_lines_within_the_viewport() {
             name: "IMG_9819_calibrated-composite-exposure-source-frame-with-reference-metadata.tif"
                 .into(),
             time_text: "16:42:09".into(),
-            capture_stamp: "2026:08:29 16:42:09".into(),
+            position_text: "Frame 1".into(),
             full_name: "".into(),
             excluded: false,
             unresolved: false,
@@ -3048,7 +3186,7 @@ fn dragging_at_images_viewport_edges_auto_scrolls_and_keeps_the_selected_source_
         loaded.set_source_presentation(presentation);
         let row_height = match presentation {
             SourcePresentation::List => ROW_HEIGHT,
-            SourcePresentation::ImageList => 120.0,
+            SourcePresentation::ImageList => IMAGE_LIST_ROW_HEIGHT,
             SourcePresentation::Large => 200.0,
         };
         let controller = Arc::new(Mutex::new(loaded));
@@ -3709,7 +3847,7 @@ fn mounted(app: &focusforge_gui::AppWindow, id: &str) -> i_slint_backend_testing
 /// The row height the dock gives a row in `presentation`.
 fn presentation_row_height(presentation: &str) -> f32 {
     match presentation {
-        "image-list" => 120.0,
+        "image-list" => IMAGE_LIST_ROW_HEIGHT,
         "large" => 200.0,
         _ => ROW_HEIGHT,
     }
@@ -4834,7 +4972,7 @@ fn source_row_actions_and_panel_header_buttons_carry_their_names() {
                 chip: slint::Color::from_rgb_u8(220, 201, 55),
                 name: "IMG_9819.tif".into(),
                 time_text: "16:42:09".into(),
-                capture_stamp: "2026:08:29 16:42:09".into(),
+                position_text: "Frame 1".into(),
                 full_name: "".into(),
                 excluded,
                 unresolved: false,
@@ -4894,14 +5032,19 @@ fn result<'a>(rows: &'a [ImageRow], key: &str) -> &'a ImageRow {
 }
 
 fn badges_of(rows: &[ImageRow], key: &str) -> Vec<String> {
-    result(rows, key).badges.clone()
+    let badges = &result(rows, key).badges;
+    badges
+        .iter()
+        .map(|&badge| english(&Text::new(badge)))
+        .collect()
 }
 
 /// Three `mantis-64` frames fused twice by different methods and saved, then
 /// two retouches saved on top (one stroke, then three), the second row
-/// labelled and the first fuse's neighbour stripped of its colour number.
+/// labelled and the first fuse's neighbour stripped of its colour number;
+/// `head_label` names the last retouch as well.
 /// Returns the edited project and its ids in creation order.
-fn saved_chain(name: &str) -> (PathBuf, Vec<String>) {
+fn saved_chain(name: &str, head_label: Option<&str>) -> (PathBuf, Vec<String>) {
     let mut controller = common::controller_with_frames(name, 3);
     fuse(&mut controller);
     let (path, a, b) = common::save_two_fuses(&mut controller);
@@ -4935,6 +5078,9 @@ fn saved_chain(name: &str) -> (PathBuf, Vec<String>) {
             if id == ids[2] {
                 record["label"] = "Halo fix".into();
             }
+            if let (true, Some(label)) = (id == ids[3], head_label) {
+                record["label"] = label.into();
+            }
             bytes = serde_json::to_vec(&record).unwrap();
         }
         writer.put_bytes(entry, &bytes).unwrap();
@@ -4945,7 +5091,15 @@ fn saved_chain(name: &str) -> (PathBuf, Vec<String>) {
 
 /// [`saved_chain`] reopened in a fresh controller, in the editor on its head.
 fn reopened_chain(name: &str) -> (AppController, PathBuf, Vec<String>) {
-    let (path, ids) = saved_chain(name);
+    reopened_chain_headed(name, None)
+}
+
+/// [`reopened_chain`] whose head carries `head_label`.
+fn reopened_chain_headed(
+    name: &str,
+    head_label: Option<&str>,
+) -> (AppController, PathBuf, Vec<String>) {
+    let (path, ids) = saved_chain(name, head_label);
     let mut controller = common::scratch_controller(&format!("{name}_reopened"));
     assert!(matches!(
         common::open_and_settle(&mut controller, std::slice::from_ref(&path)),
@@ -5072,18 +5226,19 @@ fn long_op_chain(dir: &Path, retouches: usize) -> PathBuf {
 }
 
 /// FNV-1a over `rows`' debug text, with the time texts blanked because the
-/// local time zone writes them.
+/// local time zone writes them and the empty lookup lists of worded texts left
+/// out.
 fn rows_digest(rows: &[ImageRow]) -> u64 {
     let rows: Vec<ImageRow> = rows
         .iter()
         .cloned()
         .map(|mut row| {
             row.trailing_text.clear();
-            row.capture_stamp.clear();
             row
         })
         .collect();
     format!("{rows:?}")
+        .replace(", lookups: []", "")
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -5130,7 +5285,7 @@ fn editor_rows_on_a_long_op_chain_match_the_pin() {
             .iter()
             .find(|row| row.kind == RowKind::Hidden)
             .expect("the 8x8 rows are hidden");
-        assert_eq!(hidden.name, "4 hidden: different size");
+        assert_eq!(hidden.reasons, [Text::new(TextKey::HiddenSize).count(4)]);
         assert_eq!(
             rows.iter().filter(|row| row.selected).count(),
             1,
@@ -5140,7 +5295,7 @@ fn editor_rows_on_a_long_op_chain_match_the_pin() {
     }
     assert_eq!(
         digests,
-        [7_890_132_746_852_871_757, 13_948_066_686_418_514_293],
+        [13_010_964_508_289_146_775, 2_884_994_395_740_804_587],
         "rows, hidden counts and selection match the pin at 50 and 500 retouches"
     );
 }
@@ -5191,7 +5346,6 @@ fn results_group() {
     expected.push(RowKind::FramesHeading);
     expected.extend([RowKind::Frame; 3]);
     assert_eq!(kinds, expected, "no hidden line while every grid matches");
-    assert_eq!(panel.rows[0].name, "Results");
     assert_eq!(
         panel.rows[0].trailing_text, "4",
         "the heading counts the rows"
@@ -5201,7 +5355,7 @@ fn results_group() {
         .map(|row| row.key.clone().unwrap())
         .collect();
     assert_eq!(keys, ids, "checkpoint-panel order");
-    assert_eq!(panel.rows[5].name, "3 frames");
+    assert_eq!(panel.rows[5].trailing_text, "3");
     for (i, row) in panel.rows[6..].iter().enumerate() {
         assert_eq!(row.frame, Some(i), "a frame row names its frame");
         assert!(row.key.is_none());
@@ -5237,19 +5391,12 @@ fn checkpoint_row_text() {
     assert_eq!(rows.len(), 5, "four saved rows and the held retouch");
     let held_colour = history.next_colour_index();
     for (key, colour, method, strokes, name, time) in [
-        (
-            "held:0".to_string(),
-            held_colour,
-            &b.algorithm,
-            "\u{b7} 1 stroke",
-            "",
-            None,
-        ),
+        ("held:0".to_string(), held_colour, &b.algorithm, 1, "", None),
         (
             ids[3].clone(),
             history.colour_index(&ids[3]).unwrap(),
             &r3.algorithm,
-            "\u{b7} 3 strokes",
+            3,
             "",
             Some(r3.created_at),
         ),
@@ -5257,24 +5404,24 @@ fn checkpoint_row_text() {
             ids[2].clone(),
             history.colour_index(&ids[2]).unwrap(),
             &r1.algorithm,
-            "\u{b7} 1 stroke",
+            1,
             "Halo fix",
             Some(r1.created_at),
         ),
         // The derived number follows creation order.
-        (ids[1].clone(), 1, &b.algorithm, "", "", Some(b.created_at)),
+        (ids[1].clone(), 1, &b.algorithm, 0, "", Some(b.created_at)),
         (
             ids[0].clone(),
             history.colour_index(&ids[0]).unwrap(),
             &a.algorithm,
-            "",
+            0,
             "",
             Some(a.created_at),
         ),
     ] {
         let row = result(&rows, &key);
         assert_eq!(row.chip, checkpoint_color(colour, 3), "{key}: colour");
-        assert_eq!(row.method, method_label(method), "{key}: method");
+        assert_eq!(&row.method, method, "{key}: method");
         assert_eq!(row.strokes, strokes, "{key}: strokes");
         assert_eq!(row.name, name, "{key}: name");
         assert_eq!(row.frame, None, "{key}: no position");
@@ -5286,7 +5433,7 @@ fn checkpoint_row_text() {
             );
         }
         assert_eq!(row.trailing_text.len(), 8, "{key}: HH:MM:SS");
-        for text in [&row.method, &row.name, &row.strokes] {
+        for text in [&row.method, &row.name] {
             assert!(!text.contains("Retouch"), "{key}: {text}");
         }
     }
@@ -5300,8 +5447,8 @@ fn checkpoint_badges() {
 
     // A saved retouched base marks the fuse it grew from.
     let rows = results_of(&controller);
-    assert_eq!(badges_of(&rows, &ids[3]), ["BASE"]);
-    assert_eq!(badges_of(&rows, &ids[1]), ["FUSION"]);
+    assert_eq!(badges_of(&rows, &ids[3]), ["Base"]);
+    assert_eq!(badges_of(&rows, &ids[1]), ["Fusion"]);
     assert_eq!(badges_of(&rows, &ids[2]), none);
     assert_eq!(badges_of(&rows, &ids[0]), none);
 
@@ -5312,7 +5459,7 @@ fn checkpoint_badges() {
         open_session(&mut controller);
         let rows = results_of(&controller);
         for id in &ids {
-            let expected: &[&str] = if id == fuse_id { &["BASE"] } else { &[] };
+            let expected: &[&str] = if id == fuse_id { &["Base"] } else { &[] };
             assert_eq!(badges_of(&rows, id), expected, "base {fuse_id}, row {id}");
         }
     }
@@ -5321,8 +5468,8 @@ fn checkpoint_badges() {
     open_session(&mut controller);
     retouch(&mut controller, &[30]);
     let rows = results_of(&controller);
-    assert_eq!(badges_of(&rows, "held:0"), ["BASE", "UNSAVED"]);
-    assert_eq!(badges_of(&rows, &ids[0]), ["FUSION"]);
+    assert_eq!(badges_of(&rows, "held:0"), ["Base", "Unsaved"]);
+    assert_eq!(badges_of(&rows, &ids[0]), ["Fusion"]);
     for id in &ids[1..] {
         assert_eq!(badges_of(&rows, id), none, "row {id}");
     }
@@ -5334,14 +5481,27 @@ fn checkpoint_badges() {
     retouch(&mut unsaved, &[20]);
     let rows = results_of(&unsaved);
     assert_eq!(rows.len(), 2);
-    assert_eq!(badges_of(&rows, "held:1"), ["BASE", "UNSAVED"]);
-    assert_eq!(badges_of(&rows, "held:0"), ["FUSION", "UNSAVED"]);
+    assert_eq!(badges_of(&rows, "held:1"), ["Base", "Unsaved"]);
+    assert_eq!(badges_of(&rows, "held:0"), ["Fusion", "Unsaved"]);
+}
+
+/// The hidden line's words as the window shows them.
+fn shown_hidden_line(controller: &mut AppController) -> String {
+    use slint::Model as _;
+    common::init_window_backend();
+    // Rows are published only inside the list's viewport.
+    controller.set_images_viewport_height(10_000.0);
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    focusforge_gui::bridge::push_images_panel(&app, controller);
+    let rows = app.global::<Shell>().get_images_rows();
+    let line = rows.iter().find(|row| row.kind == "hidden");
+    line.expect("the hidden line").name.into()
 }
 
 #[test]
 fn hidden_checkpoints_line() {
     // Two reasons at once, in `GridMismatch` order; the base alone is listed.
-    let controller = grids_apart("hidden_checkpoints_line", true);
+    let mut controller = grids_apart("hidden_checkpoints_line", true);
     let panel = controller.images_panel();
     assert_eq!(
         results_of(&controller)
@@ -5357,7 +5517,7 @@ fn hidden_checkpoints_line() {
         .collect();
     assert_eq!(hidden.len(), 1, "one combined line");
     assert_eq!(
-        hidden[0].name,
+        shown_hidden_line(&mut controller),
         "2 hidden: 1 different frames, 1 different alignment"
     );
     assert_eq!(
@@ -5367,14 +5527,17 @@ fn hidden_checkpoints_line() {
     assert_eq!(panel.rows[0].trailing_text, "1");
 
     // One reason names itself without a count.
-    let controller = grids_apart("hidden_checkpoints_line_one", false);
+    let mut controller = grids_apart("hidden_checkpoints_line_one", false);
     let panel = controller.images_panel();
     let hidden = panel
         .rows
         .iter()
         .find(|row| row.kind == RowKind::Hidden)
         .expect("the three-frame fuse is hidden");
-    assert_eq!(hidden.name, "1 hidden: different frames");
+    assert_eq!(
+        shown_hidden_line(&mut controller),
+        "1 hidden: different frames"
+    );
     assert_eq!(hidden.height, 26.0);
     let keys: Vec<_> = results_of(&controller)
         .into_iter()
@@ -5426,7 +5589,6 @@ fn results_group_collapse() {
     assert_eq!(kinds(&controller), collapsed, "no rows, no hidden line");
     let panel = controller.images_panel();
     assert!(panel.rows[0].collapsed);
-    assert_eq!(panel.rows[0].name, "Results");
     assert_eq!(
         panel.rows[0].trailing_text, "1",
         "the heading keeps its count"
@@ -5497,7 +5659,7 @@ fn results_group_geometry() {
     };
 
     for (presentation, row) in [
-        (SourcePresentation::ImageList, 120.0),
+        (SourcePresentation::ImageList, IMAGE_LIST_ROW_HEIGHT),
         (SourcePresentation::Large, 200.0),
     ] {
         for collapsed in [false, true] {
@@ -5515,13 +5677,13 @@ fn results_group_geometry() {
             }
             let label = format!("{presentation:?}, collapsed {collapsed}");
 
-            // 26 px heading, 44 px hidden line for two reasons, a 12 px gap
-            // above the 26 px Frames heading.
-            let mut heights = vec![(26.0, false)];
+            // 32 px heading, 44 px hidden line for two reasons, a 2 px gap
+            // above the 32 px Frames heading.
+            let mut heights = vec![(32.0, false)];
             if collapsed {
-                heights.push((38.0, false));
+                heights.push((34.0, false));
             } else {
-                heights.extend([(row, true), (44.0, false), (38.0, false)]);
+                heights.extend([(row, true), (44.0, false), (34.0, false)]);
             }
             heights.extend(vec![(row, true); frame_count(&controller)]);
             let panel = controller.images_panel();
@@ -5549,9 +5711,12 @@ fn results_group_geometry() {
                 "{label}: keep visible"
             );
 
-            let results_end = if collapsed { 64.0 } else { 26.0 + row + 44.0 };
+            let results_end = if collapsed { 66.0 } else { 32.0 + row + 44.0 };
             for scroll in [40.0, results_end, top - VIEWPORT] {
                 controller.images_viewport_scrolled(scroll);
+                // The offset stops at the content's end.
+                let scroll = controller.images_scroll_y();
+                assert!(scroll <= top - VIEWPORT, "{label}: clamped to the end");
                 assert_eq!(
                     controller.source_preview_snapshot().scheduled,
                     requests(&heights, scroll),
@@ -5559,10 +5724,14 @@ fn results_group_geometry() {
                 );
                 if !collapsed && scroll == 40.0 {
                     // Still inside the Results group: its checkpoint row is
-                    // requested; no frame row is near in Large, one is in
-                    // Image list.
+                    // requested; no frame row is near in Large, the first two
+                    // are in Image list.
                     let near = controller.source_preview_snapshot().scheduled;
-                    assert_eq!(near, if row == 120.0 { 2 } else { 1 }, "{label}");
+                    assert_eq!(
+                        near,
+                        if row == IMAGE_LIST_ROW_HEIGHT { 3 } else { 1 },
+                        "{label}"
+                    );
                 }
                 let visible = controller.visible_image_rows(&panel);
                 for (index, model) in panel.rows.iter().enumerate() {
@@ -5758,7 +5927,7 @@ fn source_preview_arrives_without_a_standing_timer() {
         ..AppearanceSettings::default()
     });
     let events = common::record_events(&mut controller);
-    controller.set_images_viewport_height(120.0);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT);
     let deadline = Instant::now() + Duration::from_secs(30);
     while !events
         .lock()
@@ -5888,7 +6057,7 @@ fn visible_image_rows_follow_the_clamped_offset_in_both_layouts() {
         for mode in [ShellMode::Stacking, ShellMode::Editor] {
             controller.set_mode_for_test(mode);
             controller.refresh_source_previews();
-            for offset in [0.0, 120.0 + 37.5, end] {
+            for offset in [0.0, IMAGE_LIST_ROW_HEIGHT + 37.5, end] {
                 controller.images_viewport_scrolled(offset);
                 let label = format!("{mode:?}, {viewport} px, offset {offset}");
                 check(&controller, viewport, &label);
@@ -6175,8 +6344,11 @@ fn images_panel_stacking_lists_results() {
             .any(|row| row.kind == RowKind::Hidden),
         "the hidden line is shown"
     );
-    assert_eq!(stacking.rows[split].name, "2 frames \u{b7} 0 excluded");
-    assert_eq!(stacking.rows[split].name, stacking.header_text);
+    assert_eq!(
+        stacking.rows[split].trailing_text,
+        stacking.header_count.to_string()
+    );
+    assert_eq!(stacking.header_excluded, Some(0));
     let frames: Vec<_> = stacking.rows[split + 1..]
         .iter()
         .map(|row| (row.kind, row.frame))
@@ -6217,7 +6389,11 @@ fn images_panel_stacking_without_checkpoint_has_no_groups() {
             );
             assert_eq!(row.top, i as f32 * row.height, "{what}");
         }
-        assert_eq!(panel.header_text, "3 frames \u{b7} 0 excluded", "{what}");
+        assert_eq!(
+            (panel.header_count, panel.header_excluded),
+            (3, Some(0)),
+            "{what}"
+        );
     };
     let mut controller = controller_with_frames_from("mantis-64", "stacking_no_checkpoint", 3);
     frames_alone(&controller, "a fresh open");
@@ -6269,7 +6445,7 @@ fn export_copy_of(controller: &mut AppController) -> String {
     controller.checkpoint_export_requested();
     let copy = controller
         .export_copy()
-        .map(str::to_string)
+        .map(english)
         .expect("the export dialog is open");
     controller.cancel_export();
     copy
@@ -6317,7 +6493,7 @@ fn click_result_and_check(
         .expect("the row is listed");
     let label = controller.frame_pane_label();
     assert!(label.starts_with("Checkpoint \u{b7} "), "{key}: {label}");
-    assert!(label.contains(&row.method), "{key}: {label}");
+    assert!(label.contains(&method_label(&row.method)), "{key}: {label}");
     assert!(matches!(
         controller.frame_pane_label_mark(),
         Some(LabelMark::Icon(_))
@@ -6507,14 +6683,11 @@ fn stacking_frame_click_after_result() {
 /// Clicks result `key` and checks the pane refuses it, naming the result.
 fn assert_result_refused(controller: &mut AppController, key: &str) {
     controller.select_image_row(result_row(controller, key));
-    let FramePane::Refused(lines) = pane_settled(controller) else {
-        panic!("{key}: the left pane refuses the result");
-    };
     assert_eq!(
-        lines.first().map(String::as_str),
-        Some("Cannot show this checkpoint:")
+        pane_settled(controller),
+        FramePane::Refused,
+        "{key}: the left pane refuses the result"
     );
-    assert_eq!(lines.last(), Some(&controller.frame_pane_label()));
     assert!(controller.composite_message_lines().is_empty());
 }
 
@@ -6713,7 +6886,7 @@ fn settle_visible_thumbnails(controller: &mut AppController, timeout: Duration) 
 #[ignore = "measurement: prints thumbnail renders and wall times while scrolling the reference stack"]
 fn thumbnail_scroll_round_trip_render_count() {
     const SETTLE: Duration = Duration::from_secs(900);
-    const ROW: f32 = 120.0;
+    const ROW: f32 = IMAGE_LIST_ROW_HEIGHT;
     const STEP_PAUSE: Duration = Duration::from_millis(100);
     let Some(stack) = std::env::var_os("FOCUSFORGE_REFERENCE_STACK").map(PathBuf::from) else {
         println!("SKIP: FOCUSFORGE_REFERENCE_STACK is not set");
@@ -6837,7 +7010,7 @@ fn image_list(controller: &mut AppController) {
         presentation: SourcePresentation::ImageList,
         ..AppearanceSettings::default()
     });
-    controller.set_images_viewport_height(120.0);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT);
 }
 
 #[test]
@@ -6938,7 +7111,7 @@ fn scroll_step_keeps_the_running_thumbnail_batch() {
         presentation: SourcePresentation::ImageList,
         ..AppearanceSettings::default()
     });
-    controller.set_images_viewport_height(120.5);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT + 0.5);
     assert_eq!(controller.source_preview_snapshot().scheduled, 4);
     // Nothing is drained, so all four outcomes stay parked in the worker.
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -6951,7 +7124,7 @@ fn scroll_step_keeps_the_running_thumbnail_batch() {
         std::thread::yield_now();
     }
 
-    controller.images_viewport_scrolled(120.25);
+    controller.images_viewport_scrolled(IMAGE_LIST_ROW_HEIGHT + 0.25);
     assert_eq!(
         controller.source_preview_snapshot().scheduled,
         5,
@@ -7386,4 +7559,896 @@ fn thumbnail_pixels_match_the_pin() {
             ("op checkpoint", 16_019_436_606_248_119_836),
         ]
     );
+}
+
+/// A 1440 x 900 window over `controller`, the Images tab showing its list.
+fn images_window(
+    controller: AppController,
+) -> (
+    focusforge_gui::AppWindow,
+    std::sync::Arc<std::sync::Mutex<AppController>>,
+    focusforge_gui::bridge::Installed,
+) {
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let controller = std::sync::Arc::new(std::sync::Mutex::new(controller));
+    let installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    app.global::<Shell>().set_project_loaded(true);
+    app.global::<Shell>().set_dock_tab("images".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    focusforge_gui::bridge::push_images_panel(&app, &controller.lock().unwrap());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    (app, controller, installed)
+}
+
+/// An image-list frame row is a 55 px band on a 57 px pitch with the
+/// thumbnail at (8, 6) 64 x 43, the colour bar at x 82 22 x 6, the name at
+/// x 114 over "Frame N" and no capture stamp; a press on the thumbnail or the
+/// name starts a drag in stacking, a press on the colour bar does not.
+// tier: synthetic; layer: GUI view
+#[test]
+fn image_list_row_follows_the_frame_row_layout() {
+    use i_slint_backend_testing::ElementQuery;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let g = common::geometry_px;
+    let mut controller = controller_with_timed_frames("image_list_row_layout", 4);
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    let tops: Vec<f32> = controller
+        .images_panel()
+        .rows
+        .iter()
+        .map(|row| row.top)
+        .collect();
+    assert_eq!(
+        tops,
+        [0.0, 57.0, 114.0, 171.0],
+        "row tops on the 57 px pitch"
+    );
+    let (app, controller, _installed) = images_window(controller);
+
+    let rects = |id: &str| -> Vec<(f32, f32, f32, f32)> {
+        ElementQuery::from_root(&app)
+            .match_id(id)
+            .find_all()
+            .iter()
+            .map(|e| {
+                let (p, s) = (e.absolute_position(), e.size());
+                (p.x, p.y, s.width, s.height)
+            })
+            .collect()
+    };
+    for legend in [false, true] {
+        let mode = if legend { "editor" } else { "stacking" };
+        app.global::<Shell>().set_mode(mode.into());
+        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+        let bands = rects("FFImageRow::area");
+        let thumbs = rects("FFImageRow::image-list-details");
+        let bars = rects("FFImageRow::color-bar");
+        let names = rects("FFImageRow::image-list-name-slot");
+        assert!(bands.len() >= 3, "{mode}: rows are drawn");
+        for i in [0usize, 2] {
+            let (bx, by, bw, bh) = bands[i];
+            let case = format!("{mode}, row {}", i + 1);
+            assert_eq!(
+                (bw, bh),
+                (
+                    g("image-row-band-width"),
+                    g("image-list-row-height") - g("row-gap")
+                ),
+                "{case}: band"
+            );
+            let (tx, ty, tw, th) = thumbs[i];
+            assert_eq!(
+                (tx - bx, ty - by, tw, th),
+                (
+                    8.0,
+                    6.0,
+                    g("image-list-preview-width"),
+                    g("image-list-preview-height")
+                ),
+                "{case}: thumbnail"
+            );
+            let (cx, _, cw, ch) = bars[i];
+            assert_eq!(
+                (cx - bx, cw, ch),
+                (
+                    82.0,
+                    g("image-list-color-width"),
+                    g("image-list-color-height")
+                ),
+                "{case}: colour bar"
+            );
+            assert_eq!(names[i].0 - bx, 114.0, "{case}: name column");
+            assert_eq!(
+                labelled(&app, &format!("Frame {}", i + 1)),
+                1,
+                "{case}: Frame N line"
+            );
+        }
+        assert_eq!(
+            bands[2].1 - bands[0].1,
+            2.0 * g("image-list-row-height"),
+            "{mode}: pitch"
+        );
+        assert_eq!(
+            labelled(&app, "2026:08:29 10:00:00"),
+            0,
+            "{mode}: no capture stamp"
+        );
+    }
+
+    app.global::<Shell>().set_mode("stacking".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    let band = rects("FFImageRow::area")[0];
+    let dispatch = |event: WindowEvent| {
+        app.window().dispatch_event(event);
+        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    };
+    let press_at = |x: f32, y: f32| -> bool {
+        let position = slint::LogicalPosition::new(x, y);
+        dispatch(WindowEvent::PointerMoved { position });
+        dispatch(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        let dragging = controller.lock().unwrap().dragging_row().is_some();
+        dispatch(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+        dragging
+    };
+    let thumb = rects("FFImageRow::image-list-details")[0];
+    let name = rects("FFImageRow::image-list-name-slot")[0];
+    let bar = rects("FFImageRow::color-bar")[0];
+    assert!(
+        press_at(thumb.0 + thumb.2 / 2.0, thumb.1 + thumb.3 / 2.0),
+        "thumbnail drags"
+    );
+    assert!(
+        press_at(name.0 + name.2 / 2.0, name.1 + name.3 / 2.0),
+        "name drags"
+    );
+    assert!(
+        !press_at(bar.0 + bar.2 / 2.0, bar.1 + bar.3 / 2.0),
+        "the colour bar does not drag; band at {band:?}"
+    );
+}
+
+/// Draws the Results rows of `controller` in the With thumbnails
+/// presentation at `size` and checks each against its `ImageRow`: a row
+/// holding strokes has one text reading exactly its stroke count, inside its
+/// band and as wide as in a 1440 x 900 window, next to its time; a row without
+/// strokes has none. A row with pills has them on its name line, right of its
+/// name; two pills of an unnamed row may move under the time. Returns the keys of the rows whose hover tooltip repeats the whole
+/// line, which it does only for an elided name.
+fn assert_stroke_text_per_result_row(
+    controller: AppController,
+    case: &str,
+    size: (u32, u32),
+) -> Vec<String> {
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+    let rows = results_of(&controller);
+    let (app, _controller, _installed) = images_window(controller);
+    app.global::<Shell>().set_mode("editor".into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+
+    let draw = || {
+        let list = ElementQuery::from_root(&app)
+            .match_id("FFImagesPanel::list")
+            .find_first()
+            .expect("the list is drawn");
+        let mut bands: Vec<ElementHandle> = list
+            .query_descendants()
+            .match_id("FFImageRow::area")
+            .find_all();
+        bands.sort_by(|a, b| a.absolute_position().y.total_cmp(&b.absolute_position().y));
+        let texts = list
+            .query_descendants()
+            .match_accessible_role(AccessibleRole::Text)
+            .find_all();
+        let badges = list
+            .query_descendants()
+            .match_type_name("FFBadge")
+            .find_all();
+        (bands, texts, badges)
+    };
+    let label = |t: &ElementHandle| {
+        t.accessible_label()
+            .map(|l| l.to_string())
+            .unwrap_or_default()
+    };
+    let (wide_bands, wide_texts, _) = draw();
+    let preferred: Vec<f32> = wide_bands
+        .iter()
+        .map(|band| {
+            let (by, bh) = (band.absolute_position().y, band.size().height);
+            wide_texts
+                .iter()
+                .filter(|t| {
+                    let mid = t.absolute_position().y + t.size().height / 2.0;
+                    mid >= by && mid < by + bh && label(t).starts_with('\u{b7}')
+                })
+                .map(|t| t.size().width)
+                .fold(0.0, f32::max)
+        })
+        .collect();
+    app.window()
+        .set_size(slint::PhysicalSize::new(size.0, size.1));
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+
+    let (bands, texts, badges) = draw();
+    assert!(
+        bands.len() >= rows.len(),
+        "{case}: every result row is drawn"
+    );
+
+    let mut stroked = 0;
+    let mut elided = Vec::new();
+    for (index, (band, row)) in bands.iter().zip(&rows).enumerate() {
+        let (bx, by) = (band.absolute_position().x, band.absolute_position().y);
+        let (bw, bh) = (band.size().width, band.size().height);
+        let within = |y: f32, h: f32| y + h / 2.0 >= by && y + h / 2.0 < by + bh;
+        let in_row: Vec<_> = texts
+            .iter()
+            .filter(|t| within(t.absolute_position().y, t.size().height))
+            .collect();
+        let case = format!("{case}, row {:?}", row.key);
+        assert!(
+            in_row.iter().any(|t| label(t) == row.trailing_text),
+            "{case}: the time {:?} stays shown",
+            row.trailing_text
+        );
+        let method = method_label(&row.method);
+        let first_line = if row.name.is_empty() {
+            &method
+        } else {
+            &row.name
+        };
+        let name = in_row
+            .iter()
+            .find(|t| label(t) == *first_line)
+            .unwrap_or_else(|| panic!("{case}: the name line {first_line:?} is drawn"));
+        let (name_pos, name_size) = (name.absolute_position(), name.size());
+        app.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                position: common::element_center(name),
+            });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+        let tooltip = ElementQuery::from_root(&app)
+            .match_predicate(|e| e.type_name().as_deref() == Some("FFTooltip"))
+            .find_first();
+        if tooltip.is_some_and(|tooltip| {
+            tooltip
+                .query_descendants()
+                .match_accessible_role(AccessibleRole::Text)
+                .find_all()
+                .iter()
+                .any(|text| label(text).contains(&row.trailing_text))
+        }) {
+            elided.extend(row.key.clone());
+        }
+        let pills: Vec<_> = badges
+            .iter()
+            .filter(|b| within(b.absolute_position().y, b.size().height))
+            .collect();
+        assert_eq!(pills.len(), row.badges.len(), "{case}: its pills");
+        for pill in &pills {
+            let (p, s) = (pill.absolute_position(), pill.size());
+            let centre = p.y + s.height / 2.0;
+            let below =
+                row.name.is_empty() && pills.len() > 1 && centre > name_pos.y + name_size.height;
+            if below {
+                assert!(
+                    p.y + s.height <= by + bh,
+                    "{case}: a pill stays in the band"
+                );
+            } else {
+                assert!(
+                    centre >= name_pos.y && centre <= name_pos.y + name_size.height,
+                    "{case}: a pill sits on the name line"
+                );
+                assert!(
+                    name_pos.x + name_size.width <= p.x,
+                    "{case}: the name ends left of the pills"
+                );
+            }
+            assert!(
+                p.x + s.width <= bx + bw,
+                "{case}: the pills end in the band"
+            );
+        }
+        let strokes: Vec<_> = in_row
+            .iter()
+            .filter(|t| label(t).starts_with('\u{b7}'))
+            .collect();
+        if row.strokes == 0 {
+            assert!(strokes.is_empty(), "{case}: no stroke text");
+            continue;
+        }
+        stroked += 1;
+        assert_eq!(strokes.len(), 1, "{case}: one stroke text");
+        let count = english(&Text::new(TextKey::ImagesStrokes).count(row.strokes));
+        assert_eq!(
+            label(strokes[0]),
+            format!("\u{b7} {count}"),
+            "{case}: its stroke count"
+        );
+        let (p, s) = (strokes[0].absolute_position(), strokes[0].size());
+        assert!(
+            p.y >= by && p.y + s.height <= by + bh,
+            "{case}: inside the band"
+        );
+        assert!(p.x + s.width <= bx + bw, "{case}: inside the band's width");
+        assert!(
+            s.width >= preferred[index],
+            "{case}: the stroke text keeps its width ({} of {})",
+            s.width,
+            preferred[index]
+        );
+    }
+    assert!(stroked > 0, "{case}: a stroked row was checked");
+    elided
+}
+
+/// A With thumbnails result row whose result holds strokes draws its stroke
+/// count as its own text after the time, in a saved chain (one stroke, three
+/// strokes, a named result, fusions without strokes) and on a row that also
+/// carries the Base and Unsaved pills.
+// tier: synthetic; layer: GUI view
+#[test]
+fn image_list_result_row_shows_its_stroke_count() {
+    let image_list = AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    };
+    let (mut chain, _, _) = reopened_chain("image_list_stroke_count");
+    retouch(&mut chain, &[20]);
+    chain.install_appearance(image_list);
+    assert_eq!(
+        results_of(&chain)
+            .iter()
+            .map(|row| row.strokes)
+            .collect::<Vec<_>>(),
+        [1, 3, 1, 0, 0],
+        "the chain's stroke counts"
+    );
+    assert_stroke_text_per_result_row(chain, "chain", (1440, 900));
+
+    let mut narrow = controller_in_editor_mode("image_list_stroke_count_narrow");
+    open_session(&mut narrow);
+    retouch(&mut narrow, &[1]);
+    narrow.install_appearance(image_list);
+    let both = [TextKey::BadgeBase, TextKey::BadgeUnsaved];
+    let both_pills = results_of(&narrow)
+        .iter()
+        .any(|row| row.strokes > 0 && row.badges == both);
+    assert!(both_pills, "a stroked row carries Base and Unsaved");
+    assert_stroke_text_per_result_row(narrow, "narrow", (1440, 900));
+}
+
+/// At the default 1200 x 760 window a With thumbnails result row carrying the
+/// Base and Unsaved pills keeps its whole stroke count and puts the pills on
+/// its name line; a name wider than the space left of the pills elides before
+/// them and the time and stroke count stay whole.
+// tier: synthetic; layer: GUI view
+#[test]
+fn image_list_result_row_with_two_pills_shows_its_whole_stroke_count() {
+    let image_list = AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    };
+    let window = (1200, 760);
+
+    let mut two_pills = controller_in_editor_mode("image_list_two_pills");
+    open_session(&mut two_pills);
+    retouch(&mut two_pills, &[1]);
+    two_pills.install_appearance(image_list);
+    let both = [TextKey::BadgeBase, TextKey::BadgeUnsaved];
+    assert!(
+        results_of(&two_pills)
+            .iter()
+            .any(|row| row.strokes > 0 && row.badges == both),
+        "a stroked row carries Base and Unsaved"
+    );
+    assert_stroke_text_per_result_row(two_pills, "two pills", window);
+
+    let long = "A result named well past the width the details column leaves beside its pills";
+    let (mut chain, _, _) = reopened_chain_headed("image_list_two_pills_long_name", Some(long));
+    chain.install_appearance(image_list);
+    assert!(
+        results_of(&chain)
+            .iter()
+            .any(|row| row.name == long && row.strokes > 0 && !row.badges.is_empty()),
+        "the long-named result holds strokes and carries pills: {:?}",
+        results_of(&chain)
+            .iter()
+            .map(|row| (&row.name, &row.strokes, &row.badges))
+            .collect::<Vec<_>>()
+    );
+    let long_key = results_of(&chain)
+        .into_iter()
+        .find(|row| row.name == long)
+        .and_then(|row| row.key)
+        .expect("the long-named result has a key");
+    let elided = assert_stroke_text_per_result_row(chain, "long name", window);
+    assert_eq!(
+        elided,
+        [long_key],
+        "only the long name is cut: its tooltip repeats the whole line"
+    );
+}
+
+/// In editor mode the Results and Frames headings are 32 high with their
+/// label and count, the first result band sits at y 155 and the Frames
+/// heading at y 213 with one result row (270 with two), and the role pills
+/// read "Base" and "Unsaved".
+// tier: mantis-64; layer: GUI view
+#[test]
+fn editor_groups_read_label_and_count() {
+    use i_slint_backend_testing::ElementQuery;
+    let mut controller = controller_in_editor_mode("editor_groups_label_count");
+    controller.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    let (app, controller, _installed) = images_window(controller);
+    app.global::<Shell>().set_mode("editor".into());
+
+    let headings = |app: &focusforge_gui::AppWindow| -> Vec<(String, String, f32, f32)> {
+        let mut found: Vec<_> = ElementQuery::from_root(app)
+            .match_id("FFImagesPanel::list")
+            .find_first()
+            .expect("the list is drawn")
+            .query_descendants()
+            .match_type_name("FFSectionHeading")
+            .find_all()
+            .iter()
+            .map(|heading| {
+                let texts: Vec<String> = heading
+                    .query_descendants()
+                    .match_accessible_role(i_slint_backend_testing::AccessibleRole::Text)
+                    .find_all()
+                    .iter()
+                    .filter_map(|t| t.accessible_label().map(|l| l.to_string()))
+                    .collect();
+                (
+                    texts.first().cloned().unwrap_or_default(),
+                    texts.get(1).cloned().unwrap_or_default(),
+                    heading.absolute_position().y,
+                    heading.size().height,
+                )
+            })
+            .collect();
+        found.sort_by(|a, b| a.2.total_cmp(&b.2));
+        found
+    };
+    let first_band_y = |app: &focusforge_gui::AppWindow| {
+        ElementQuery::from_root(app)
+            .match_id("FFImageRow::area")
+            .find_first()
+            .expect("a result row is drawn")
+            .absolute_position()
+            .y
+    };
+
+    let one = headings(&app);
+    assert_eq!(
+        one,
+        [
+            ("Results".to_string(), "1".to_string(), 122.0, 32.0),
+            ("Frames".to_string(), "3".to_string(), 213.0, 32.0),
+        ],
+        "one result row"
+    );
+    assert_eq!(first_band_y(&app), 155.0, "first result band");
+    assert_eq!(labelled(&app, "Base"), 1);
+
+    common::retouch(&mut controller.lock().unwrap(), &[1]);
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    focusforge_gui::bridge::push_images_panel(&app, &controller.lock().unwrap());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    let two = headings(&app);
+    assert_eq!(
+        two,
+        [
+            ("Results".to_string(), "2".to_string(), 122.0, 32.0),
+            ("Frames".to_string(), "3".to_string(), 270.0, 32.0),
+        ],
+        "two result rows"
+    );
+    assert!(labelled(&app, "Base") >= 1);
+    assert!(labelled(&app, "Unsaved") >= 1);
+    assert_eq!(labelled(&app, "BASE") + labelled(&app, "UNSAVED"), 0);
+}
+
+/// The Live frame row's slot in code and in the layout are one number: the
+/// rows the bridge places and the rows the list draws cannot drift apart.
+#[test]
+fn live_row_height_matches_the_geometry_slot() {
+    assert_eq!(
+        focusforge_gui::images::LIVE_ROW_HEIGHT,
+        common::geometry_px("live-row-height")
+    );
+}
+
+/// A checkpoint row of the large or list presentation, as the bridge hands it
+/// to the window.
+fn checkpoint_row(
+    method: &str,
+    name: &str,
+    time: &str,
+    badges: &[&str],
+) -> focusforge_gui::ImageRowView {
+    focusforge_gui::ImageRowView {
+        kind: "checkpoint".into(),
+        method: method.into(),
+        strokes: "".into(),
+        badges: std::rc::Rc::new(slint::VecModel::from(
+            badges
+                .iter()
+                .map(|badge| (*badge).into())
+                .collect::<Vec<slint::SharedString>>(),
+        ))
+        .into(),
+        collapsed: false,
+        warning: "".into(),
+        top: 0.0,
+        height: 200.0,
+        index: 0,
+        chip: slint::Color::from_rgb_u8(220, 201, 55),
+        name: name.into(),
+        time_text: time.into(),
+        position_text: "".into(),
+        full_name: "".into(),
+        excluded: false,
+        unresolved: false,
+        selected: false,
+        hovered: false,
+        focused: false,
+        job_disabled: false,
+        preview: slint::Image::default(),
+        preview_state: "ready".into(),
+    }
+}
+
+/// The result line's text element and how far its text overflows.
+fn result_line(app: &focusforge_gui::AppWindow) -> (i_slint_backend_testing::ElementHandle, f32) {
+    let line = i_slint_backend_testing::ElementQuery::from_root(app)
+        .match_id("CheckpointLine::line-text")
+        .find_first()
+        .expect("the result line is drawn");
+    let overflow = line
+        .testable_property_value("text-overflow")
+        .expect("the line measures itself")
+        .parse()
+        .unwrap();
+    (line, overflow)
+}
+
+/// The words of the tooltip that opens when the pointer rests on `target`.
+fn tooltip_words(
+    app: &focusforge_gui::AppWindow,
+    target: &i_slint_backend_testing::ElementHandle,
+) -> String {
+    use i_slint_backend_testing::{AccessibleRole, ElementQuery};
+    use slint::platform::WindowEvent;
+
+    app.window().dispatch_event(WindowEvent::PointerMoved {
+        position: common::element_center(target),
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+    let tooltip = ElementQuery::from_root(app)
+        .match_predicate(|e| e.type_name().as_deref() == Some("FFTooltip"))
+        .find_first()
+        .expect("the tooltip opens");
+    tooltip
+        .query_descendants()
+        .match_accessible_role(AccessibleRole::Text)
+        .find_all()
+        .iter()
+        .filter_map(|text| text.accessible_label())
+        .map(|label| label.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A result line without a typed name keeps its method and time whole
+/// whatever the clock time's width: the pills that do not fit are left out,
+/// the first one first, and the tooltip names them.
+// tier: synthetic; layer: GUI view
+#[test]
+fn a_result_line_without_room_names_its_badge_in_the_tooltip() {
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    app.global::<Shell>().set_project_loaded(true);
+    app.global::<Shell>().set_images_header_count("1".into());
+    app.global::<Shell>()
+        .set_images_presentation("large".into());
+
+    let pills = [
+        "\u{181}\u{e1}\u{15b}\u{e9}",
+        "\u{da}\u{f1}\u{15b}\u{e1}\u{1b6}\u{e9}\u{111}",
+    ];
+    let method = "F\u{f3}\u{e7}\u{fa}\u{161} m\u{e1}p ~~~";
+    for time in ["11:11:11", "20:00:00"] {
+        let row = checkpoint_row(method, "", time, &pills);
+        app.global::<Shell>()
+            .set_images_rows(std::rc::Rc::new(slint::VecModel::from(vec![row])).into());
+        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+
+        let (line, overflow) = result_line(&app);
+        assert_eq!(overflow, 0.0, "{time}: the method and the time are whole");
+        let drawn = drawn_pills(&app).len();
+        assert!(drawn < pills.len(), "{time}: a pill is left out");
+        assert_eq!(
+            drawn_pills(&app)
+                .iter()
+                .map(|pill| pill.0.as_str())
+                .collect::<Vec<_>>(),
+            pills[pills.len() - drawn..],
+            "{time}: the last pill is the one that stays"
+        );
+
+        let words = tooltip_words(&app, &line);
+        for pill in &pills[..pills.len() - drawn] {
+            assert!(
+                words.contains(pill),
+                "{time}: {pill:?} is named in {words:?}"
+            );
+        }
+    }
+}
+
+/// A result line with no pill names none in its tooltip: wider than its room,
+/// the detail is the line's plain text, in the list, in the large row and
+/// with a typed name.
+// tier: synthetic; layer: GUI view
+#[test]
+fn a_result_line_without_a_badge_has_its_plain_text_as_tooltip_detail() {
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    app.global::<Shell>().set_project_loaded(true);
+    app.global::<Shell>().set_images_header_count("1".into());
+
+    for (presentation, name) in [("large", ""), ("list", ""), ("list", "A typed result name")] {
+        app.global::<Shell>()
+            .set_images_presentation(presentation.into());
+        let mut row = checkpoint_row(
+            "Focus map with a method name no line of this window can hold whole",
+            name,
+            "20:00:00",
+            &[],
+        );
+        if !name.is_empty() {
+            row.strokes = "\u{b7} 1 stroke".into();
+        }
+        app.global::<Shell>()
+            .set_images_rows(std::rc::Rc::new(slint::VecModel::from(vec![row])).into());
+        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+
+        let (line, overflow) = result_line(&app);
+        assert!(overflow > 0.0, "{presentation} {name:?}: the line is cut");
+
+        let words = tooltip_words(&app, &line);
+        assert!(
+            !words.contains('\u{b7}') || !name.is_empty(),
+            "{presentation} {name:?}: no separator without a pill in {words:?}"
+        );
+        assert!(
+            !words.trim_end().ends_with('\u{b7}'),
+            "{presentation} {name:?}: no dangling separator in {words:?}"
+        );
+        assert!(
+            words.contains("20:00:00"),
+            "{presentation} {name:?}: the whole line is named in {words:?}"
+        );
+        assert!(
+            words.contains("1 stroke") != name.is_empty(),
+            "{presentation} {name:?}: the stroke count is named in {words:?}"
+        );
+    }
+}
+
+/// The role pills drawn in `app`, left to right: label and right edge.
+fn drawn_pills(app: &focusforge_gui::AppWindow) -> Vec<(String, f32)> {
+    use i_slint_backend_testing::{AccessibleRole, ElementQuery};
+
+    let mut pills: Vec<(f32, String, f32)> = ElementQuery::from_root(app)
+        .match_type_name("FFBadge")
+        .find_all()
+        .iter()
+        .map(|pill| {
+            let label = pill
+                .query_descendants()
+                .match_accessible_role(AccessibleRole::Text)
+                .find_first()
+                .and_then(|text| text.accessible_label())
+                .map(|label| label.to_string())
+                .unwrap_or_default();
+            let (x, width) = (pill.absolute_position().x, pill.size().width);
+            (x, label, x + width)
+        })
+        .collect();
+    pills.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pills
+        .into_iter()
+        .map(|(_, label, right)| (label, right))
+        .collect()
+}
+
+/// What a result line draws once `row` is shown in `presentation`: its text,
+/// how far that text overflows, and the pills.
+struct DrawnLine {
+    text: String,
+    overflow: f32,
+    pills: Vec<(String, f32)>,
+}
+
+fn draw_result_line(
+    app: &focusforge_gui::AppWindow,
+    presentation: &str,
+    row: focusforge_gui::ImageRowView,
+) -> DrawnLine {
+    app.global::<Shell>()
+        .set_images_presentation(presentation.into());
+    app.global::<Shell>()
+        .set_images_rows(std::rc::Rc::new(slint::VecModel::from(vec![row])).into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    let (line, overflow) = result_line(app);
+    DrawnLine {
+        text: line
+            .accessible_label()
+            .map(|label| label.to_string())
+            .unwrap_or_default(),
+        overflow,
+        pills: drawn_pills(app),
+    }
+}
+
+fn result_line_window() -> focusforge_gui::AppWindow {
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1200, 760));
+    app.global::<Shell>().set_project_loaded(true);
+    app.global::<Shell>().set_images_header_count("1".into());
+    app
+}
+
+/// A result line without a typed name gives way in four stages as its text
+/// grows: first the stroke count as a whole, then the first pill, then the
+/// last pill; the method and the time stay whole until the last stage, and the
+/// pills that stay end where a line without strokes ends its pills. The
+/// tooltip names what is missing at each stage.
+// tier: synthetic; layer: GUI view
+#[test]
+fn a_result_line_gives_way_stroke_count_first_then_first_pill_then_last_pill() {
+    let app = result_line_window();
+    let pills = ["Base", "Unsaved"];
+    let row = |time: &str, method: &str, strokes: &str| {
+        let mut row = checkpoint_row(method, "", time, &pills);
+        row.strokes = strokes.into();
+        row
+    };
+    // The large view's line is narrower than the list's; a short clock lets
+    // the first stage show there.
+    for (presentation, time) in [("list", "17:06:40"), ("large", "1")] {
+        let row = |method: &str, strokes: &str| row(time, method, strokes);
+        let reference = draw_result_line(&app, presentation, row("m", ""));
+        let edge = reference.pills.last().expect("the pills are drawn").1;
+
+        let mut stages: Vec<(bool, Vec<String>)> = Vec::new();
+        let mut firsts: Vec<String> = Vec::new();
+        for length in 0..=160 {
+            let method = "m".repeat(length);
+            let drawn = draw_result_line(&app, presentation, row(&method, "\u{b7} 1 stroke"));
+            let stage = (
+                drawn.text.contains("stroke"),
+                drawn.pills.iter().map(|pill| pill.0.clone()).collect(),
+            );
+            if stages.last() != Some(&stage) {
+                if !stage.1.is_empty() {
+                    assert_eq!(
+                        drawn.overflow, 0.0,
+                        "{presentation}: method and time whole with pills at {length}"
+                    );
+                    assert_eq!(
+                        drawn.pills.last().map(|pill| pill.1),
+                        Some(edge),
+                        "{presentation}: the pills end at the right edge"
+                    );
+                }
+                stages.push(stage);
+                firsts.push(method);
+            }
+        }
+        let wanted = |stroked: bool, names: &[&str]| {
+            (stroked, names.iter().map(|name| name.to_string()).collect())
+        };
+        assert_eq!(
+            stages,
+            [
+                wanted(true, &pills),
+                wanted(false, &pills),
+                wanted(false, &pills[1..]),
+                wanted(false, &[]),
+            ],
+            "{presentation}: the stages in order"
+        );
+
+        let words: Vec<String> = firsts
+            .iter()
+            .map(|method| {
+                draw_result_line(&app, presentation, row(method, "\u{b7} 1 stroke"));
+                let (line, _) = result_line(&app);
+                app.window()
+                    .dispatch_event(slint::platform::WindowEvent::PointerExited);
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+                tooltip_words(&app, &line)
+            })
+            .collect();
+        assert!(
+            !words[0].contains("stroke") && !words[0].contains("Base"),
+            "{presentation}: nothing is missing: {:?}",
+            words[0]
+        );
+        assert!(
+            words[1].contains("1 stroke") && !words[1].contains("Base"),
+            "{presentation}: the stroke count is named alone: {:?}",
+            words[1]
+        );
+        assert!(
+            words[2].contains("1 stroke") && words[2].contains("Base"),
+            "{presentation}: the stroke count and the first pill are named: {:?}",
+            words[2]
+        );
+        assert!(
+            words[3].contains("1 stroke")
+                && words[3].contains("Base")
+                && words[3].contains("Unsaved"),
+            "{presentation}: the stroke count and both pills are named: {:?}",
+            words[3]
+        );
+        for (stage, text) in words.iter().enumerate() {
+            assert!(
+                !text.trim_end().ends_with('\u{b7}'),
+                "{presentation}: no dangling separator at stage {stage}: {text:?}"
+            );
+        }
+    }
+}
+
+/// In English a result line with the method "Details", one stroke and the
+/// pills Base and Unsaved keeps both pills and leaves out the stroke count,
+/// whole in the tooltip, in the list and in the large view.
+// tier: synthetic; layer: GUI view
+#[test]
+fn an_english_details_result_line_with_two_pills_leaves_out_its_stroke_count() {
+    let app = result_line_window();
+    for presentation in ["list", "large"] {
+        let mut row = checkpoint_row("Details", "", "17:06:40", &["Base", "Unsaved"]);
+        row.strokes = "\u{b7} 1 stroke".into();
+        let drawn = draw_result_line(&app, presentation, row);
+        assert_eq!(
+            drawn.pills.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+            ["Base", "Unsaved"],
+            "{presentation}: both pills"
+        );
+        assert_eq!(
+            drawn.text, "Details 17:06:40",
+            "{presentation}: no stroke count"
+        );
+        assert_eq!(drawn.overflow, 0.0, "{presentation}: nothing cut");
+    }
 }

@@ -39,6 +39,7 @@ component FieldSlot inherits Rectangle {
 
     caption := FFRowLabel {
         label-text: root.view.label;
+        tooltip: root.view.help;
         width: self.preferred-width;
         height: self.preferred-height;
         x: root.label-side == "right" ? root.width + Theme.space-2 : (root.width - self.width) / 2;
@@ -83,8 +84,11 @@ export component FFCalculatorOverlay inherits FFAppear {
         1, ShellGeometry.calculator-max-scale);
     out property <length> drawing-x: (frame.width - root.drawing-scale * ShellGeometry.calculator-drawing-width) / 2
         - root.drawing-scale * ShellGeometry.calculator-drawing-x;
-    out property <length> drawing-y: (root.plain-body-height - ShellGeometry.summary-band-height
-        - root.drawing-scale * (ShellGeometry.calculator-drawing-height + root.grow)) / 2
+    // Room left between the drawing and the summary band; negative when the drawing is
+    // taller than the body, which then pushes it up instead of into the band.
+    property <length> drawing-slack: root.plain-body-height - ShellGeometry.summary-band-height
+        - root.drawing-scale * (ShellGeometry.calculator-drawing-height + root.grow);
+    out property <length> drawing-y: min(root.drawing-slack, root.drawing-slack / 2)
         - root.drawing-scale * ShellGeometry.calculator-drawing-y;
 
     // While the Overlap violation line shows, the inset card is taller by this much
@@ -117,7 +121,7 @@ export component FFCalculatorOverlay inherits FFAppear {
         }
 
         frame := FFOverlayFrame {
-            title: "Step calculator";
+            title: @tr("Step calculator, title" => "Step calculator");
             footer-height: Theme.space-12 + Theme.space-2
                 - (root.below-line-shown ? ShellGeometry.violation-line-height + ShellGeometry.violation-line-gap : 0px);
             close-requested => { Shell.calculator-toggled(); }
@@ -125,17 +129,18 @@ export component FFCalculatorOverlay inherits FFAppear {
             FFRowLabel {
                 x: Theme.space-4;
                 y: Theme.space-3 + 2px;
-                label-text: "Optics";
+                label-text: @tr("Step calculator, field label" => "Optics");
+                tooltip: Shell.calculator-optics-help;
             }
             optics := FFSegmented {
                 x: Theme.space-4;
                 y: 35px;
-                width: 240px;
+                width: max(240px, self.preferred-width + 4 * Theme.space-2);
                 height: ShellGeometry.field-height;
-                section: true;
                 segments: Shell.calculator-optics-labels;
+                segment-ids: Shell.calculator-optics-ids;
                 selected: Shell.calculator-optics-selected;
-                segment-selected(label) => { Shell.calculator-optics-chosen(label); }
+                segment-selected(variant) => { Shell.calculator-optics-chosen(variant); }
             }
 
             drawing := Rectangle {
@@ -157,9 +162,9 @@ export component FFCalculatorOverlay inherits FFAppear {
                     x: 542.2px;
                     y: 357.5px + root.grow;
                     width: illustration.stack-span;
-                    label: "Frames";
+                    label: @tr("Step calculator, dimension label" => "Frames");
                     value: Shell.calculator-frames;
-                    label2: "Duration";
+                    label2: @tr("Step calculator, dimension label" => "Duration");
                     value2: Shell.calculator-duration;
                 }
                 FFDimensionMark {
@@ -170,12 +175,12 @@ export component FFCalculatorOverlay inherits FFAppear {
                 FFRowLabel {
                     x: 542.2px - self.preferred-width / 2;
                     y: 404px + root.grow - self.preferred-height / 2;
-                    label-text: "Start";
+                    label-text: @tr("Step calculator, range end label" => "Start");
                 }
                 FFRowLabel {
                     x: 803.2px - self.preferred-width / 2;
                     y: 404px + root.grow - self.preferred-height / 2;
-                    label-text: "End";
+                    label-text: @tr("Step calculator, range end label" => "End");
                 }
                 inset := FFCalculatorInset {
                     x: 456.5px;
@@ -261,12 +266,12 @@ export component FFCalculatorOverlay inherits FFAppear {
         if Shell.live-stack-selected: apply := FFButton {
             x: frame.width - Theme.space-4 - self.width;
             y: frame.footer-y + (frame.footer-height - self.height) / 2;
-            width: 160px;
+            width: max(160px, self.preferred-width);
             kind: "primary";
-            compact: true;
             has-icon: true;
             icon-source: @image-url("../../../../assets/icons/check.svg");
-            text: "Apply values";
+            text: @tr("Step calculator, button" => "Apply values");
+            tooltip: @tr("Step calculator, apply tooltip" => "Put this step and range into the Range fields");
             clicked => { Shell.calculator-apply-requested(); }
         }
     }

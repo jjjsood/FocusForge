@@ -26,6 +26,7 @@ use focusforge_gui::analytics::{
     AnalyticsRow, AnalyticsView, CountPriority, OverlapSegment, RowValue,
 };
 use focusforge_gui::input_map::Modifiers;
+use focusforge_gui::texts::{Text, english};
 use focusforge_gui::{AppController, AppWindow, ChromeKey, ShellMode};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery, mock_elapsed_time};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -525,7 +526,7 @@ fn unreadable_frame_shows_the_error() {
     assert!(overlap_bar(&rig).is_none(), "a failure draws no bar");
     assert_eq!(labelled(&rig, "Analysis failed"), 1);
     assert_eq!(
-        labelled(&rig, "SHARP AREAS PER IMAGE"),
+        labelled(&rig, "Sharp areas per image"),
         0,
         "a failure shows the panel without the list heading"
     );
@@ -1029,7 +1030,7 @@ fn long_names_keep_their_tail_in_analytics_and_dock_rows() {
     for (presentation, budget) in [
         (SourcePresentation::List, 21),
         (SourcePresentation::Large, 21),
-        (SourcePresentation::ImageList, 13),
+        (SourcePresentation::ImageList, 24),
     ] {
         let mut controller = rig.controller.lock().unwrap();
         controller.set_source_presentation(presentation);
@@ -1087,6 +1088,17 @@ fn drawn_segments(rig: &Rig) -> usize {
         .len()
 }
 
+/// `segments` with each tooltip line as its English words.
+fn in_english(mut segments: Vec<OverlapSegment>) -> Vec<OverlapSegment> {
+    for segment in &mut segments {
+        segment.tooltip = segment
+            .tooltip
+            .each_ref()
+            .map(|line| Text::plain(english(line)));
+    }
+    segments
+}
+
 /// The segment views the window holds, as the view they came from.
 fn shown_segments(rig: &Rig) -> Vec<OverlapSegment> {
     rig.app
@@ -1098,7 +1110,10 @@ fn shown_segments(rig: &Rig) -> Vec<OverlapSegment> {
             has_data: view.has_data,
             dimmed: view.dimmed,
             percent: view.percent.to_string(),
-            tooltip: view.tooltip.to_string(),
+            tooltip: {
+                let (pair, verdict) = view.tooltip.split_once('\n').unwrap_or_default();
+                [Text::plain(pair), Text::plain(verdict)]
+            },
         })
         .collect()
 }
@@ -1122,7 +1137,7 @@ fn boundary_numbers(rig: &Rig) -> Vec<(u32, f32)> {
 
 /// The y of the heading over the per-image list.
 fn list_heading_y(rig: &Rig) -> f32 {
-    ElementHandle::find_by_accessible_label(&rig.app, "SHARP AREAS PER IMAGE")
+    ElementHandle::find_by_accessible_label(&rig.app, "Sharp areas per image")
         .next()
         .expect("the overlay has the list heading")
         .absolute_position()
@@ -1446,7 +1461,11 @@ fn cached_counts_show_at_once() {
     assert_eq!(rig.app.global::<Shell>().get_analytics_state(), "rows");
     assert_eq!(row_states(&rig), ["final"; 3]);
     assert_eq!(spinners(&rig), 0);
-    assert_eq!(shown_segments(&rig), counted_segments, "reopened");
+    assert_eq!(
+        shown_segments(&rig),
+        in_english(counted_segments.clone()),
+        "reopened"
+    );
 
     // A second stack counts on its own; the first shows its kept rows again.
     {
@@ -1470,7 +1489,7 @@ fn cached_counts_show_at_once() {
     rig.pump();
     assert_eq!(
         shown_segments(&rig),
-        counted_segments,
+        in_english(counted_segments),
         "after a tab round trip"
     );
     assert_eq!(row_states(&rig), ["final"; 3]);
@@ -1600,13 +1619,14 @@ fn overlap_bar_matches_the_core_overlaps() {
         assert_eq!(segment.dimmed, pair.either < 10, "{at}: dimmed");
         assert_eq!(segment.percent, percent_of(share), "{at}: percent");
         assert!(
-            segment.tooltip.starts_with(&format!(
-                "Images {} and {} \u{b7} {k:02}.tif, {:02}.tif\n",
-                k + 1,
-                k + 2,
-                k + 1
-            )),
-            "{at}: {}",
+            english(&segment.tooltip[0])
+                == format!(
+                    "Images {} and {} \u{b7} {k:02}.tif, {:02}.tif",
+                    k + 1,
+                    k + 2,
+                    k + 1
+                ),
+            "{at}: {:?}",
             segment.tooltip
         );
         expected_share.push(share);
@@ -1645,9 +1665,34 @@ fn overlap_bar_renders_one_segment_per_pair() {
 
     assert_eq!(rig.app.global::<Shell>().get_analytics_state(), "rows");
     assert_eq!(drawn_segments(&rig), 7, "one segment per pair");
-    assert_eq!(shown_segments(&rig), expected, "the views, in order");
+    assert_eq!(
+        shown_segments(&rig),
+        in_english(expected),
+        "the views, in order"
+    );
     let numbers: Vec<u32> = boundary_numbers(&rig).iter().map(|n| n.0).collect();
     assert_eq!(numbers, (1..=8).collect::<Vec<_>>());
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn the_overlap_and_boundary_tooltips_are_worded_in_the_window_language() {
+    let mut controller = controller_with_identical_frames("analytics_tooltip_language", 2);
+    count_now(&mut controller);
+    let rig = rig_with(controller);
+    rig.pump();
+    focusforge_gui::window_language::apply(Some("qps"));
+    focusforge_gui::bridge::push_analytics(&rig.app, &rig.controller.lock().unwrap());
+
+    let shell = rig.app.global::<Shell>();
+    let boundary = shell.get_analytics_boundary_tooltips().row_data(1).unwrap();
+    assert!(!boundary.contains("Image"), "{boundary}");
+    assert!(boundary.contains("01.tif"), "{boundary}");
+    let segment = shell.get_analytics_segments().row_data(0).unwrap().tooltip;
+    let (pair, verdict) = segment.split_once('\n').expect("two lines");
+    assert!(!pair.contains("Images"), "{pair}");
+    assert!(pair.contains("00.tif") && pair.contains("01.tif"), "{pair}");
+    assert!(!verdict.contains("sharp areas"), "{verdict}");
 }
 
 #[test]
@@ -1701,6 +1746,52 @@ fn overlap_bar_thins_boundary_numbers() {
     }
 }
 
+/// Segments are drawn left to right with a constant `overlap-segment-gap`
+/// between neighbours, whatever the stack length, and the last one ends at
+/// the bar's right edge.
+#[test]
+fn overlap_segments_keep_their_gap_on_a_long_stack() {
+    let gap = common::geometry_px("overlap-segment-gap");
+    for (frames, width, height) in [(61usize, 1200u32, 760u32), (2, 1440, 900)] {
+        let at = format!("{frames} frames at {width}x{height}");
+        let mut controller =
+            controller_with_identical_frames(&format!("analytics_gap_{frames}"), frames);
+        count_now(&mut controller);
+        let rig = rig_with(controller);
+        rig.app
+            .window()
+            .set_size(slint::PhysicalSize::new(width, height));
+        rig.pump();
+
+        let bar = overlap_bar(&rig).expect("the overlay draws the bar");
+        let mut segments = analytics_overlay(&rig)
+            .query_descendants()
+            .match_type_name("FFOverlapSegment")
+            .find_all();
+        segments.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+        assert_eq!(segments.len(), frames - 1, "{at}: one segment per pair");
+        for (i, segment) in segments.iter().enumerate() {
+            assert!(segment.size().width > 0.0, "{at}: segment {i} has no width");
+        }
+        for (i, pair) in segments.windows(2).enumerate() {
+            let apart = pair[1].absolute_position().x
+                - (pair[0].absolute_position().x + pair[0].size().width);
+            assert!(
+                (apart - gap).abs() < 1e-3,
+                "{at}: segments {i} and {} are {apart} px apart, not {gap}",
+                i + 1
+            );
+        }
+        let last = segments.last().expect("segments");
+        let end = last.absolute_position().x + last.size().width;
+        let bar_end = bar.absolute_position().x + bar.size().width;
+        assert!(
+            (end - bar_end).abs() < 1e-3,
+            "{at}: the last segment ends at {end}, the bar at {bar_end}"
+        );
+    }
+}
+
 #[test]
 fn overlap_bar_absent_without_pairs() {
     // No stack: the waiting panel alone, without a bar.
@@ -1718,7 +1809,7 @@ fn overlap_bar_absent_without_pairs() {
         0
     );
     assert_eq!(
-        labelled(&rig, "SHARP AREAS PER IMAGE"),
+        labelled(&rig, "Sharp areas per image"),
         0,
         "the waiting panel stands alone, without the list heading"
     );
@@ -1743,7 +1834,7 @@ fn overlap_bar_absent_without_pairs() {
         0
     );
     assert_eq!(labelled(&rig, "Not enough images"), 1);
-    assert_eq!(labelled(&rig, "SHARP AREAS PER IMAGE"), 0);
+    assert_eq!(labelled(&rig, "Sharp areas per image"), 0);
 
     // Two frames: the bar block sits above the list heading.
     let mut controller = controller_with_identical_frames("analytics_overlap_two", 2);
@@ -1752,7 +1843,7 @@ fn overlap_bar_absent_without_pairs() {
     rig.pump();
     let bar = overlap_bar(&rig).expect("two frames show the bar");
     assert_eq!(labelled(&rig, "Not enough images"), 0);
-    assert_eq!(list_heading_y(&rig) - bar.absolute_position().y, 54.0);
+    assert_eq!(list_heading_y(&rig) - bar.absolute_position().y, 68.0);
 }
 
 #[test]
@@ -1769,7 +1860,9 @@ fn overlap_bar_settles_when_the_count_ends() {
     let pending = shown_segments(&rig);
     assert_eq!(pending.len(), 1);
     assert!(
-        pending[0].percent.is_empty() && pending[0].tooltip.is_empty() && !pending[0].has_data,
+        pending[0].percent.is_empty()
+            && pending[0].tooltip == [Text::plain(""), Text::plain("")]
+            && !pending[0].has_data,
         "{pending:?}"
     );
     let bar = overlap_bar(&rig).expect("the bar shows while counting");
@@ -1795,7 +1888,7 @@ fn overlap_bar_settles_when_the_count_ends() {
     );
     assert_eq!(drawn_segments(&rig), 1);
     let finished = segments_of(&rig.controller.lock().unwrap());
-    assert_eq!(shown_segments(&rig), finished);
+    assert_eq!(shown_segments(&rig), in_english(finished));
     assert_ne!(shown_segments(&rig), pending, "the final view replaced it");
     gate.finish(&rig);
 }
@@ -1865,12 +1958,12 @@ fn boundary_point(
     dy: f32,
 ) -> slint::LogicalPosition {
     let (pos, width) = (bar.absolute_position(), bar.size().width);
-    // The segments sit `pitch` apart with a 1 px gap; ticks are 1 px wide.
-    let pitch = (width + 1.0) / (frames - 1) as f32;
+    // The segments sit `pitch` apart with a 3 px gap; ticks are 1 px wide.
+    let pitch = (width + 3.0) / (frames - 1) as f32;
     let tick_x = match k {
         1 => 0.0,
         k if k == frames => width - 1.0,
-        k => (k - 1) as f32 * pitch - 1.0,
+        k => (k - 1) as f32 * pitch - 2.0,
     };
     slint::LogicalPosition::new(pos.x + tick_x + 0.5 + dx, pos.y + dy)
 }
@@ -1879,8 +1972,8 @@ fn boundary_point(
 /// `i` (0-based) on a bar over `frames` images.
 fn segment_point(bar: &ElementHandle, frames: usize, i: usize, dy: f32) -> slint::LogicalPosition {
     let (pos, width) = (bar.absolute_position(), bar.size().width);
-    let pitch = (width + 1.0) / (frames - 1) as f32;
-    slint::LogicalPosition::new(pos.x + i as f32 * pitch + (pitch - 1.0) / 2.0, pos.y + dy)
+    let pitch = (width + 3.0) / (frames - 1) as f32;
+    slint::LogicalPosition::new(pos.x + i as f32 * pitch + (pitch - 3.0) / 2.0, pos.y + dy)
 }
 
 /// The overlay's per-image rows, top to bottom.
@@ -1891,6 +1984,64 @@ fn analytics_rows(rig: &Rig) -> Vec<ElementHandle> {
         .find_all();
     rows.sort_by(|a, b| a.absolute_position().y.total_cmp(&b.absolute_position().y));
     rows
+}
+
+/// The rows are 32 px bands on a 34 px pitch, inset 16 px from both edges of
+/// the overlay.
+fn assert_inset_bands(rig: &Rig, rows: usize, at: &str) {
+    let overlay = analytics_overlay(rig);
+    let (origin, width) = (overlay.absolute_position(), overlay.size().width);
+    let bands = analytics_rows(rig);
+    assert_eq!(bands.len(), rows, "{at}: one band per row");
+    let top = bands[0].absolute_position().y;
+    for (i, band) in bands.iter().enumerate() {
+        let (pos, size) = (band.absolute_position(), band.size());
+        assert_eq!(pos.x - origin.x, 16.0, "{at}: band {i} x");
+        assert_eq!(size.width, width - 32.0, "{at}: band {i} width");
+        assert_eq!(size.height, 32.0, "{at}: band {i} height");
+        assert_eq!(pos.y - top, 34.0 * i as f32, "{at}: band {i} pitch");
+    }
+}
+
+#[test]
+fn analytics_rows_are_inset_bands() {
+    for (width, height) in [(1440u32, 900u32), (1200, 760)] {
+        for count in [2usize, 8] {
+            let at = format!("stacking, {count} rows at {width}x{height}");
+            let mut controller =
+                controller_with_identical_frames(&format!("analytics_bands_{count}"), count);
+            count_now(&mut controller);
+            let rig = rig_with(controller);
+            rig.app
+                .window()
+                .set_size(slint::PhysicalSize::new(width, height));
+            rig.pump();
+            assert_inset_bands(&rig, count, &at);
+
+            let at = format!("capture, {count} rows at {width}x{height}");
+            let rig = rig_with(AppController::new());
+            rig.app
+                .window()
+                .set_size(slint::PhysicalSize::new(width, height));
+            let rows: Vec<focusforge_gui::AnalyticsRowView> = (0..count)
+                .map(|i| focusforge_gui::AnalyticsRowView {
+                    chip: slint::Color::from_rgb_u8(120, 120, 120),
+                    name: format!("{i:02}.tif").into(),
+                    mm_text: format!("{i}.000 mm").into(),
+                    fraction: 0.5,
+                    count: 3,
+                    value_state: "final".into(),
+                    tinted: i % 2 == 0,
+                })
+                .collect();
+            let shell = rig.app.global::<Shell>();
+            shell.set_analytics_state("capture".into());
+            shell.set_analytics_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+            shell.set_analytics_open(true);
+            slint::platform::update_timers_and_animations();
+            assert_inset_bands(&rig, count, &at);
+        }
+    }
 }
 
 /// What a frame selection leaves behind: the selected frame, what the frame
@@ -2208,7 +2359,7 @@ fn analytics_clicks_outside_a_boundary_or_row_are_ignored() {
     assert_eq!(labelled(&rig, "Not enough images"), 1);
 }
 
-/// The overlap bar's selection marker as drawn now: the x of its 2 x 23 line
+/// The overlap bar's selection marker as drawn now: the x of its 2 x 28 line
 /// from the bar's left edge, `None` without a bar or a marker. The read is a
 /// drawn frame's, so a slide a change started runs from here.
 fn marker_x(rig: &Rig) -> Option<f32> {
@@ -2219,7 +2370,7 @@ fn marker_x(rig: &Rig) -> Option<f32> {
         .match_type_name("Rectangle")
         .find_all()
         .into_iter()
-        .filter(|r| r.size() == slint::LogicalSize::new(2.0, 23.0))
+        .filter(|r| r.size() == slint::LogicalSize::new(2.0, 28.0))
         .collect();
     let triangles = bar.query_descendants().match_type_name("Path").find_all();
     assert!(
@@ -2230,17 +2381,17 @@ fn marker_x(rig: &Rig) -> Option<f32> {
     );
     let (line, triangle) = (lines.first()?, &triangles[0]);
     let (line_at, triangle_at) = (line.absolute_position(), triangle.absolute_position());
-    assert_eq!(triangle.size(), slint::LogicalSize::new(12.0, 9.0));
+    assert_eq!(triangle.size(), slint::LogicalSize::new(10.0, 7.0));
     assert!(
-        (line_at.y - origin.y).abs() < 0.01,
-        "the line starts at the bar's top"
+        (line_at.y + 3.0 - origin.y).abs() < 0.01,
+        "the line starts 3 px above the bar"
     );
     assert!(
-        (triangle_at.y + 10.0 - origin.y).abs() < 0.01,
-        "the triangle's apex sits 1 px above the bar"
+        (triangle_at.y + 7.0 - line_at.y).abs() < 0.01,
+        "the triangle's apex sits on the line's top"
     );
     assert!(
-        (triangle_at.x + 6.0 - (line_at.x + 1.0)).abs() < 0.01,
+        (triangle_at.x + 5.0 - (line_at.x + 1.0)).abs() < 0.01,
         "the triangle is centred on the line"
     );
     Some(line_at.x - origin.x)
@@ -2264,21 +2415,16 @@ fn marker(rig: &Rig) -> Option<usize> {
     Some(k.unwrap_or_else(|| panic!("the marker at x {x} sits on no boundary of {frames}")))
 }
 
-/// The overlay's rows, top to bottom, that draw the selected look's 4 px
-/// chip bar at their left edge.
+/// The overlay's rows, top to bottom, that draw the selected look's tint.
 fn highlighted_rows(rig: &Rig) -> Vec<usize> {
     analytics_rows(rig)
         .iter()
         .enumerate()
         .filter(|(_, row)| {
-            let (x, height) = (row.absolute_position().x, row.size().height);
             row.query_descendants()
-                .match_type_name("Rectangle")
-                .find_all()
-                .iter()
-                .any(|r| {
-                    r.size() == slint::LogicalSize::new(4.0, height) && r.absolute_position().x == x
-                })
+                .match_id("FFAnalyticsRow::tint")
+                .find_first()
+                .is_some()
         })
         .map(|(i, _)| i)
         .collect()

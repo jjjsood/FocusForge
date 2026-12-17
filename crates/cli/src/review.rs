@@ -9,12 +9,14 @@
 //! project's manifest; only the Z-Map is streamed, because no run stores a
 //! spread number. A stack the run attempted and did not finish is
 //! still a record -- outcome `failed`, its own error string -- because the
-//! manifest lists it.
+//! manifest lists it. A result written as an image has no project to
+//! measure and is listed without numbers.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use focusforge_core::project::export::ExportFormat;
 use focusforge_core::project::{PROJECT_EXTENSION, Project, ReviewMetrics};
 use serde::{Deserialize, Serialize};
 
@@ -236,8 +238,22 @@ fn record_from_manifest_entry(reviewed_dir: &Path, entry: &groups::ManifestEntry
             Vec::new(),
         );
     };
-    let project_path = resolve_output(reviewed_dir, first_output);
-    open_and_measure(identity, entry.wall_seconds, project_path)
+    let output = resolve_output(reviewed_dir, first_output);
+    if ExportFormat::from_extension(&output).is_some() {
+        return no_metrics_record(
+            base_record(
+                identity,
+                "completed",
+                None,
+                vec![output.display().to_string()],
+                entry.wall_seconds,
+                None,
+            ),
+            "the run wrote an image, not a project",
+            Vec::new(),
+        );
+    }
+    open_and_measure(identity, entry.wall_seconds, output)
 }
 
 /// A record built straight from a `*.ffp` file when no manifest exists to

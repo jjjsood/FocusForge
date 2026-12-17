@@ -1,52 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The dock's stacking/editor mode switch: a pill track with an accent pill
-// that slides under the active half; each label's colour follows how much of
-// its half the pill covers.
+// The dock's stacking/editor mode switch.
 
-import { Theme } from "../../theme.slint";
-import { FFModeLabel } from "../../components/ff_mode_label.slint";
-import { FFModePill } from "../../components/ff_mode_pill.slint";
+import { FFSegmented } from "../../components/ff_segmented.slint";
 import { Shell } from "../../shell_state.slint";
 
-export component FFModeSwitch inherits Rectangle {
-    // How much of each half the sliding pill covers, 0 to 1.
-    property <float> editor-cover: max(0.0, min(1.0, pill.x / pill.width));
-    property <float> stacking-cover: 1.0 - root.editor-cover;
-
-    height: 28px;
-    background: Theme.surface-overlay;
-    border-radius: min(Theme.radius-full, self.height / 2);
-
-    pill := FFModePill {
-        x: Shell.mode == "editor" ? root.width / 2 : 0px;
-        width: root.width / 2;
-        height: 100%;
-        animate x { duration: Theme.motion-fast; easing: ease-out; }
-    }
-
-    HorizontalLayout {
-        stacking-half := Rectangle {
-            width: root.width / 2;
-            FFModeLabel {
-                text: "STACKING";
-                cover: root.stacking-cover;
-            }
-            TouchArea {
-                clicked => { Shell.mode-selected("stacking"); }
-            }
-        }
-        editor-half := Rectangle {
-            width: root.width / 2;
-            FFModeLabel {
-                text: "EDITOR";
-                cover: root.editor-cover;
-                disabled: !Shell.editor-enabled;
-            }
-            TouchArea {
-                enabled: Shell.editor-enabled;
-                clicked => { Shell.mode-selected("editor"); }
-            }
-        }
-    }
+export component FFModeSwitch inherits FFSegmented {
+    private property <string> stacking-label: @tr("Mode switch, segment" => "Stacking");
+    private property <string> editor-label: @tr("Mode switch, segment" => "Editor");
+    segments: [root.stacking-label, root.editor-label];
+    disabled-segments: [false, !Shell.editor-enabled];
+    selected: Shell.mode == "editor" ? root.editor-label : root.stacking-label;
+    segment-selected(label) => { Shell.mode-selected(label == root.editor-label ? "editor" : "stacking"); }
 }

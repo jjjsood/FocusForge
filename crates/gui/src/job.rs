@@ -18,6 +18,7 @@ use std::time::Duration;
 use crate::brush::RunningDistance;
 use crate::diagnostics::{EditSpanFields, measurement_scope, measurement_scope_with_edit};
 use crate::source_previews::PreviewPixels;
+use crate::texts::{Text, TextKey};
 use focusforge_core::algorithm::{
     AlignAlgorithm, AlignStatus, ReadReq, StackAlgorithm, TileReader,
 };
@@ -30,9 +31,7 @@ use focusforge_core::gpu::{AlignBackend, TileBackend};
 use focusforge_core::io::{
     COMPOSITE_FILENAME, FrameError, FrameReader, TiffStack, ZMAP_FILENAME, open_frame_set_with,
 };
-pub use focusforge_core::io::{
-    DNG_EXTENSIONS, JPEG_EXTENSIONS, PNG_EXTENSIONS, RawPrecision, TIFF_EXTENSIONS,
-};
+pub use focusforge_core::io::{JPEG_EXTENSIONS, PNG_EXTENSIONS, RawPrecision, TIFF_EXTENSIONS};
 use focusforge_core::job::StageCache;
 use focusforge_core::params::ParamValues;
 use focusforge_core::pipeline::{
@@ -43,7 +42,7 @@ pub use focusforge_core::project::PendingState;
 pub use focusforge_core::project::ProjectSnapshot;
 pub use focusforge_core::project::export::{
     ExportFormat, ExportOptions, JpegSubsampling, MetadataOptions, PngBits, PngCompression,
-    params_for,
+    params_for, proposed_export_name,
 };
 use focusforge_core::project::{self, Project, ProjectError};
 use focusforge_core::registry::{self, LookupError};
@@ -63,7 +62,7 @@ pub use focusforge_core::equalize::UNIT_GAIN;
 pub use focusforge_core::io::DevelopedStore;
 pub use focusforge_core::job::{ControlState, JobControl, JobProgress, JobStage, StageCacheError};
 pub use focusforge_core::pipeline::{
-    FreeSpaceProbe, FuseOutcome, PipelineError, VolumeShortfall, check_free_space,
+    FreeSpaceProbe, FuseOutcome, PipelineError, VolumeShortfall, check_free_space, free_space,
 };
 pub use focusforge_core::project::entry_colour_index;
 pub use focusforge_core::project::strokes_using_in;
@@ -96,13 +95,13 @@ pub enum FailedOperation {
 
 impl FailedOperation {
     /// The failure toast's own short summary -- never the full error text.
-    pub fn summary(self) -> &'static str {
-        match self {
-            FailedOperation::Setup => "Setup failed",
-            FailedOperation::Alignment => "Alignment failed",
-            FailedOperation::Fusion => "Fusion failed",
-            FailedOperation::Save => "Save failed",
-        }
+    pub fn summary(self) -> Text {
+        Text::new(match self {
+            FailedOperation::Setup => TextKey::SetupFailed,
+            FailedOperation::Alignment => TextKey::AlignmentFailed,
+            FailedOperation::Fusion => TextKey::FusionFailed,
+            FailedOperation::Save => TextKey::SaveFailed,
+        })
     }
 }
 
@@ -110,33 +109,60 @@ impl FailedOperation {
 /// stage line and the plain sentence the notification's message opens with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailureCopy {
-    pub title: String,
-    pub stage: String,
-    pub lead: String,
+    pub title: Text,
+    pub stage: Text,
+    pub lead: Text,
+}
+
+/// The card stage of a run cancelled while on `phase`: `Stopped while fusing`.
+pub fn cancelled_stage(phase: Phase) -> Text {
+    Text::new(match phase {
+        Phase::Developing => TextKey::CardStoppedDeveloping,
+        Phase::Preparing => TextKey::CardStoppedPreparing,
+        Phase::Aligning => TextKey::CardStoppedAligning,
+        Phase::Fusing => TextKey::CardStoppedFusing,
+        Phase::Writing => TextKey::CardStoppedFinishing,
+    })
 }
 
 /// Title, card stage and lead sentence for a run that failed in `operation`
 /// while on `phase`, derived together so they always name the same stage. A
 /// setup or alignment failure names that class; any other names the phase,
 /// with the align phase read as fusing (crop, staging and the resume ledger
-/// run under it). `file` is the run's frame the error names, if any.
-pub fn failure_copy(operation: FailedOperation, phase: Phase, file: Option<&str>) -> FailureCopy {
-    let (word, stage) = match (operation, phase) {
-        (FailedOperation::Setup, _) => ("Setup", "SETTING UP"),
-        (FailedOperation::Alignment, _) => ("Alignment", "ALIGNING"),
-        (_, Phase::Aligning | Phase::Fusing) => ("Fusing", "FUSING"),
-        (_, Phase::Developing) => ("Developing", "DEVELOPING"),
-        (_, Phase::Preparing) => ("Preparing", "PREPARING"),
-        (_, Phase::Writing) => ("Writing", "WRITING"),
+/// run under it). `file` is the run's frame the error names, if any;
+/// `disk_full` leads with the full disk instead of the stage, unless a frame
+/// is named.
+pub fn failure_copy(
+    operation: FailedOperation,
+    phase: Phase,
+    file: Option<&str>,
+    disk_full: bool,
+) -> FailureCopy {
+    use TextKey::*;
+    let (title, stopped, stage) = match (operation, phase) {
+        (FailedOperation::Setup, _) => (SetupFailed, RunNotStarted, CardFailedSettingUp),
+        (FailedOperation::Alignment, _) => {
+            (AlignmentFailed, StoppedWhileAlignment, CardFailedAligning)
+        }
+        (_, Phase::Aligning | Phase::Fusing) => {
+            (FusingFailed, StoppedWhileFusing, CardFailedFusing)
+        }
+        (_, Phase::Developing) => (
+            DevelopingFailed,
+            StoppedWhileDeveloping,
+            CardFailedDeveloping,
+        ),
+        (_, Phase::Preparing) => (PreparingFailed, StoppedWhilePreparing, CardFailedPreparing),
+        (_, Phase::Writing) => (WritingFailed, StoppedWhileWriting, CardFailedWriting),
     };
-    let lead = match (file, operation) {
-        (Some(file), _) => format!("{file} can't be read. It may be damaged or changed."),
-        (None, FailedOperation::Setup) => "The run could not start.".to_string(),
-        (None, _) => format!("The run stopped while {}.", word.to_lowercase()),
+    let lead = match file {
+        Some(file) => Text::new(FrameUnreadable).value(file),
+        None if disk_full => Text::new(WorkingFolderDiskFull),
+        None => Text::new(stopped),
     };
     FailureCopy {
-        title: format!("{word} failed"),
-        stage: format!("FAILED WHILE {stage}"),
+        title: Text::new(title),
+        stage: Text::new(stage),
         lead,
     }
 }
@@ -210,6 +236,9 @@ pub struct JobRequest {
     /// A ceiling on the device budget the first GPU use probes; it only
     /// lowers it, and only the first use in a process takes effect.
     pub max_vram: Option<u64>,
+    /// Answers the free-space query before a run; `None` asks the operating
+    /// system.
+    pub free_space: Option<FreeSpaceProbe>,
 }
 
 /// How often the pipeline's poll thread ticks progress -- the window's
@@ -261,6 +290,13 @@ pub fn spawn_developed_fill(reader: &Arc<dyn FrameReader>, root: PathBuf, order:
             }
         })
         .expect("the OS starts the developed-frame fill thread");
+}
+
+/// Removes the store directories under `base` of processes that have ended;
+/// whether anything is left, which a running process holds.
+pub fn holds_live_stores(base: &Path) -> bool {
+    remove_orphaned_developed_dirs(base);
+    std::fs::read_dir(base).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 /// Removes the developed-frame store directories under `base` that belong to
@@ -324,7 +360,16 @@ pub fn resolve_backend(
             "fusion backend: cpu — GPU processing is off".to_string(),
         );
     }
-    let (backend, message) = focusforge_gpu::harness::backend_for(fuse_id, false, max_vram);
+    let data_dir = focusforge_diagnostics::data_dir_from_env();
+    let (backend, message) = match focusforge_gpu::harness::backend_for(
+        fuse_id,
+        focusforge_gpu::DeviceRequest::Measured,
+        max_vram,
+        data_dir.as_deref(),
+    ) {
+        Ok(chosen) => chosen,
+        Err(message) => (None, message),
+    };
     match backend {
         Some(backend) if backend.device_lost() => (
             None,
@@ -723,13 +768,82 @@ mod stage_tests {
         let primitive = include_str!("../../ui/ui/components/ff_stage_view.slint");
         assert!(primitive.contains("duration: Theme.motion-slow;"));
     }
+
+    #[test]
+    fn out_of_memory_notice_reaches_the_notice_list() {
+        let observer = GuiObserver::new();
+        let line = "GPU ran out of device memory in fuse; tiles in flight 4 → 2; every tile fused on the device";
+        StageObserver::notice(&observer, line);
+        assert_eq!(observer.notices(), [(None, line.to_string())]);
+        assert_eq!(observer.rerun_reason(), None);
+    }
 }
 
 #[cfg(test)]
 mod spawn_tests {
     use std::sync::{Arc, mpsc};
 
+    use super::{FailedOperation, Phase, failure_copy, unaligned_notice};
     use super::{GuiObserver, JobControl, JobRequest, PipelineError, resolve_request, spawn_after};
+    use crate::texts::{Text, TextKey, english};
+
+    #[test]
+    fn failure_copy_keys_title_and_lead_for_every_operation_and_phase() {
+        use TextKey::*;
+        let phases = [
+            Phase::Developing,
+            Phase::Preparing,
+            Phase::Aligning,
+            Phase::Fusing,
+            Phase::Writing,
+        ];
+        for operation in [
+            FailedOperation::Setup,
+            FailedOperation::Alignment,
+            FailedOperation::Fusion,
+            FailedOperation::Save,
+        ] {
+            for phase in phases {
+                let (title, stopped, stage) = match (operation, phase) {
+                    (FailedOperation::Setup, _) => {
+                        (SetupFailed, RunNotStarted, CardFailedSettingUp)
+                    }
+                    (FailedOperation::Alignment, _) => {
+                        (AlignmentFailed, StoppedWhileAlignment, CardFailedAligning)
+                    }
+                    (_, Phase::Developing) => (
+                        DevelopingFailed,
+                        StoppedWhileDeveloping,
+                        CardFailedDeveloping,
+                    ),
+                    (_, Phase::Preparing) => {
+                        (PreparingFailed, StoppedWhilePreparing, CardFailedPreparing)
+                    }
+                    (_, Phase::Writing) => (WritingFailed, StoppedWhileWriting, CardFailedWriting),
+                    (_, Phase::Aligning | Phase::Fusing) => {
+                        (FusingFailed, StoppedWhileFusing, CardFailedFusing)
+                    }
+                };
+                let copy = failure_copy(operation, phase, None, false);
+                assert_eq!(copy.title, Text::new(title), "{operation:?} in {phase:?}");
+                assert_eq!(copy.lead, Text::new(stopped), "{operation:?} in {phase:?}");
+                assert_eq!(copy.stage, Text::new(stage), "{operation:?} in {phase:?}");
+                let named = failure_copy(operation, phase, Some("{0}.tif"), false);
+                assert_eq!(named.title, Text::new(title));
+                assert_eq!(named.lead, Text::new(FrameUnreadable).value("{0}.tif"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_unaligned_notice_names_the_count() {
+        assert_eq!(unaligned_notice(0), None);
+        for (count, words) in [(1, "1 frame not aligned"), (4, "4 frames not aligned")] {
+            let notice = unaligned_notice(count).expect("unaligned frames raise a notice");
+            assert_eq!(notice, Text::new(TextKey::FramesNotAligned).count(count));
+            assert_eq!(english(&notice), words);
+        }
+    }
 
     #[test]
     fn spawn_after_keeps_backend_and_cache_work_behind_the_background_barrier() {
@@ -755,6 +869,7 @@ mod spawn_tests {
             max_host_memory: Some(1024 * 1024),
             raw_precision: Default::default(),
             max_vram: None,
+            free_space: None,
         };
         let algorithms = resolve_request(&request).unwrap();
         let observer = Arc::new(GuiObserver::new());
@@ -823,7 +938,7 @@ pub fn fuse_request(
         resume: false,
         cache: true,
         poll: POLL,
-        free_space: None,
+        free_space: request.free_space,
         raw_precision: request.raw_precision,
     }
 }
@@ -913,7 +1028,7 @@ pub enum StageView {
     Picture(StageImage),
     /// No image yet: a card with a title and one line.
     Placeholder {
-        title: &'static str,
+        title: TextKey,
         body: &'static str,
     },
 }
@@ -921,8 +1036,8 @@ pub enum StageView {
 /// One stage image with its overlays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageImage {
-    /// The pane label; `AppController::stage_view` fills it.
-    pub label: String,
+    /// The pane label; `AppController::stage_view` names the aligned frame.
+    pub label: Text,
     /// The index of the aligned frame the image shows, `None` for the composite.
     pub frame: Option<usize>,
     pub pixels: Arc<PreviewPixels>,
@@ -943,9 +1058,9 @@ pub struct StageTileMark {
     pub front: bool,
 }
 
-const PREPARING: (&str, &str) = ("Preparing frames", "");
-const ALIGNMENT_REUSED: (&str, &str) = ("Already aligned", "");
-const FUSING: (&str, &str) = ("Fusing", "");
+const PREPARING: (TextKey, &str) = (TextKey::StageCardPreparing, "");
+const ALIGNMENT_REUSED: (TextKey, &str) = (TextKey::StageCardAligned, "");
+const FUSING: (TextKey, &str) = (TextKey::PhaseFusing, "");
 
 /// How long the landing fade takes; the stage view's `animate` uses
 /// `Theme.motion-slow`, the same 400 ms.
@@ -1213,7 +1328,7 @@ impl GuiObserver {
         let images = self.stage_images();
         let image = |frame, pixels: &Arc<PreviewPixels>, extent, tiles| {
             Some(StageView::Picture(StageImage {
-                label: String::new(),
+                label: Text::new(TextKey::PaneComposite),
                 frame,
                 pixels: Arc::clone(pixels),
                 extent,
@@ -1254,7 +1369,7 @@ impl GuiObserver {
         let images = self.stage_images();
         let c = images.composite.as_ref()?;
         Some(StageImage {
-            label: "Composite".to_string(),
+            label: Text::new(TextKey::PaneComposite),
             frame: None,
             pixels: Arc::clone(&c.complete),
             extent: Rect {
@@ -1285,7 +1400,7 @@ impl GuiObserver {
             .clone()
     }
 
-    fn set_backend_line(&self, line: String) {
+    pub(crate) fn set_backend_line(&self, line: String) {
         *self
             .backend_line
             .lock()
@@ -1311,6 +1426,24 @@ impl Default for GuiObserver {
 }
 
 impl StageObserver for GuiObserver {
+    fn device_choice(&self, device: bool, line: &str) {
+        let path = if device { "gpu" } else { "cpu" };
+        // A device verdict keeps the adapter clause of the line the run resolved.
+        let adapter = self
+            .backend_line()
+            .filter(|_| device)
+            .and_then(|resolved| {
+                let (_, clause) = resolved.split_once("adapter selected: ")?;
+                Some(format!(
+                    "adapter selected: {}; ",
+                    clause.rsplit_once("; ")?.0
+                ))
+            })
+            .unwrap_or_default();
+        let account = format!("fusion backend: {path} — {adapter}{line}");
+        self.set_backend_line(account);
+    }
+
     fn stage(&self, stage: RunStage) {
         if matches!(
             stage,
@@ -1447,7 +1580,7 @@ impl StageObserver for GuiObserver {
     }
 }
 
-/// The run's own phases, in order. A phase declares its name and whether it
+/// The run's own phases, in order. A phase declares its words and whether it
 /// counts frames ([`Phase::frames`]) -- the one place either is decided, so a
 /// phase added later needs only an arm here. The fuse phase counts tiles,
 /// which [`progress_text`] renders.
@@ -1461,14 +1594,15 @@ pub enum Phase {
 }
 
 impl Phase {
-    pub fn name(self) -> &'static str {
-        match self {
-            Phase::Developing => "Developing",
-            Phase::Preparing => "Preparing",
-            Phase::Aligning => "Aligning",
-            Phase::Fusing => "Fusing",
-            Phase::Writing => "Finishing",
-        }
+    /// The phase as the bottom bar heads it.
+    pub fn heading(self) -> Text {
+        Text::new(match self {
+            Phase::Developing => TextKey::PhaseDeveloping,
+            Phase::Preparing => TextKey::PhasePreparing,
+            Phase::Aligning => TextKey::PhaseAligning,
+            Phase::Fusing => TextKey::PhaseFusing,
+            Phase::Writing => TextKey::PhaseFinishing,
+        })
     }
 
     /// `Some((done, total))` while `self` counts work and `progress`
@@ -1510,31 +1644,24 @@ pub fn progress_phase(progress: Option<&JobProgress>) -> Phase {
     }
 }
 
-/// The stage word the bar shows for `state`/`progress` -- `Developing`,
-/// `Preparing`, `Aligning`, `Fusing`, `Finishing`, `Paused`, `Cancelling`, `Failed` or a
-/// completed run's own `fused HH:MM`. `progress` picks the phase word while
-/// running, via `progress_phase`.
-pub fn stage_word(state: &RunState, progress: Option<&JobProgress>) -> String {
+/// The stage word the bar shows for `state`/`progress`: the running phase's
+/// heading (`progress` picks it, via `progress_phase`), the held, failed or
+/// queued state, or a completed run's time.
+pub fn stage_word(state: &RunState, progress: Option<&JobProgress>) -> Text {
     match state {
-        RunState::Paused => "Paused".to_string(),
-        RunState::Cancelling => "Cancelling".to_string(),
-        RunState::Failed(_) => "Failed".to_string(),
-        RunState::Idle => String::new(),
-        RunState::Fused { at, .. } => format!("fused {at}"),
-        RunState::Queued { position } => format!("Queued ({position})"),
-        RunState::Running => progress_phase(progress).name().to_string(),
+        RunState::Paused => Text::new(TextKey::RunPaused),
+        RunState::Cancelling => Text::new(TextKey::RunCancelling),
+        RunState::Failed(_) => Text::new(TextKey::RunFailed),
+        RunState::Idle => Text::plain(""),
+        RunState::Fused { at, .. } => Text::new(TextKey::RunFusedAt).value(at.as_str()),
+        RunState::Queued { position } => Text::new(TextKey::RunQueued).value(position.to_string()),
+        RunState::Running => progress_phase(progress).heading(),
     }
 }
 
-/// The notice a kept run with unregistered frames raises, `None` for none:
-/// `"4 frames not aligned"`, `"1 frame not aligned"`.
-pub fn unaligned_notice(unaligned: usize) -> Option<String> {
-    let frames = match unaligned {
-        0 => return None,
-        1 => "frame",
-        _ => "frames",
-    };
-    Some(format!("{unaligned} {frames} not aligned"))
+/// The notice a kept run with unregistered frames raises, `None` for none.
+pub fn unaligned_notice(unaligned: usize) -> Option<Text> {
+    (unaligned > 0).then(|| Text::new(TextKey::FramesNotAligned).count(unaligned))
 }
 
 /// The toolbar's own run-state vocabulary for `state`: a completed run reads
@@ -1585,42 +1712,73 @@ pub fn current_phase(state: &RunState, progress: Option<&JobProgress>) -> Option
     }
 }
 
-/// The bottom bar's step-text slot: `"<done> of <total>"` while the current
-/// phase counts frames and `progress` carries a total for it
-/// ([`Phase::frames`]), `"<p>%"` of the tiles fused while the fuse stage
-/// reports a tile total, `"reused"` while the align stage has no total (the
-/// alignment is served from the stage cache), empty for any other name-only
-/// phase (`Writing`, a fuse stage with no total yet),
-/// outside a running state, or with no progress to derive a phase from.
-pub fn progress_text(state: &RunState, progress: Option<&JobProgress>) -> String {
+/// How far the current phase of a running job is.
+enum Step {
+    Count(usize, usize),
+    Reused,
+    Percent(usize),
+    None,
+}
+
+/// `Count` while the current phase counts frames and `progress` carries a
+/// total for it ([`Phase::frames`]), `Percent` of the tiles fused while the
+/// fuse stage reports a tile total, `Reused` while the align stage has no
+/// total (the alignment is served from the stage cache), `None` for any other
+/// name-only phase (`Writing`, a fuse stage with no total yet), outside a
+/// running state, or with no progress to derive a phase from.
+fn step(state: &RunState, progress: Option<&JobProgress>) -> Step {
     let (Some(phase), Some(p)) = (current_phase(state, progress), progress) else {
-        return String::new();
+        return Step::None;
     };
     match (phase, phase.frames(p)) {
-        (_, Some((done, total))) => format!("{done} of {total}"),
-        (Phase::Aligning, None) => "reused".to_string(),
+        (_, Some((done, total))) => Step::Count(done, total),
+        (Phase::Aligning, None) => Step::Reused,
         (Phase::Fusing, None) if p.unit_total > 0 => {
-            format!("{}%", p.units_done * 100 / p.unit_total)
+            Step::Percent(p.units_done * 100 / p.unit_total)
         }
-        _ => String::new(),
+        _ => Step::None,
     }
 }
 
-/// The run's phase line for a card or overlay meta text: the lower-cased
-/// phase name, plus `, <k> of <N>`, `, <p>%` or `, reused`
-/// when [`progress_text`] has a step text to show. `None` outside `Running`
-/// -- a name-only phase still returns `Some`, so it never falls back to some
-/// other line.
-pub fn phase_line(state: &RunState, progress: Option<&JobProgress>) -> Option<String> {
+/// The bottom bar's step-text slot: the frame count, the percent of tiles
+/// fused or the reuse word of a running job, empty when there is none.
+pub fn progress_text(state: &RunState, progress: Option<&JobProgress>) -> Text {
+    match step(state, progress) {
+        Step::Count(done, total) => Text::new(TextKey::StepOf)
+            .value(done.to_string())
+            .value(total.to_string()),
+        Step::Reused => Text::new(TextKey::StepReused),
+        Step::Percent(percent) => Text::new(TextKey::StepPercent).value(percent.to_string()),
+        Step::None => Text::plain(""),
+    }
+}
+
+/// The run's phase line for a card or overlay meta text: the phase, with its
+/// frame count, percent of tiles fused or reuse word when it has a step to
+/// show. `None` outside `Running` -- a name-only phase still returns `Some`, so
+/// it never falls back to some other line.
+pub fn phase_line(state: &RunState, progress: Option<&JobProgress>) -> Option<Text> {
+    use TextKey::*;
     if !matches!(state, RunState::Running) {
         return None;
     }
-    let name = progress_phase(progress).name().to_lowercase();
-    let text = progress_text(state, progress);
-    Some(if text.is_empty() {
-        name
-    } else {
-        format!("{name}, {text}")
+    let counted = |key, done: usize, total: usize| {
+        Text::new(key)
+            .value(done.to_string())
+            .value(total.to_string())
+    };
+    Some(match (progress_phase(progress), step(state, progress)) {
+        (Phase::Developing, Step::Count(done, total)) => counted(LineDevelopingStep, done, total),
+        (Phase::Developing, _) => Text::new(LineDeveloping),
+        (Phase::Preparing, Step::Count(done, total)) => counted(LinePreparingStep, done, total),
+        (Phase::Preparing, _) => Text::new(LinePreparing),
+        (Phase::Aligning, Step::Count(done, total)) => counted(LineAligningStep, done, total),
+        (Phase::Aligning, _) => Text::new(LineAligningReused),
+        (Phase::Fusing, Step::Percent(percent)) => {
+            Text::new(LineFusingPercent).value(percent.to_string())
+        }
+        (Phase::Fusing, _) => Text::new(LineFusing),
+        (Phase::Writing, _) => Text::new(LineFinishing),
     })
 }
 
@@ -1830,32 +1988,28 @@ fn write_checkpoint_planes(
 /// One `"missing: <path>"` / `"changed: <path> (found at <path>)"` detail
 /// line cut down to its state and the frame's file name, which a pane-wide
 /// line would otherwise elide.
-fn frame_line(line: &str) -> String {
+fn frame_line(line: &str) -> Text {
     let Some((state, rest)) = line.split_once(": ") else {
-        return line.to_string();
+        return Text::plain(line);
     };
     let path = rest.split(" (found at ").next().unwrap_or(rest);
-    let name = Path::new(path)
-        .file_name()
-        .map_or(path.into(), |name| name.to_string_lossy());
-    format!("{state}: {name}")
+    let name = crate::images::file_name(Path::new(path));
+    Text::plain(format!("{state}: {name}"))
 }
 
 /// The right pane's text for a checkpoint it cannot show, one entry per
 /// line: a heading, then each missing or changed frame. Never names the
 /// checkpoint.
-pub fn render_refusal_lines(err: &PlaneCacheError) -> Vec<String> {
+pub fn render_refusal_lines(err: &PlaneCacheError) -> Vec<Text> {
     match err {
         PlaneCacheError::Project(ProjectError::RenderSourcesUnavailable { detail, .. }) => {
-            std::iter::once(
-                "Cannot show this checkpoint — these frames are missing or changed:".to_string(),
-            )
-            .chain(detail.lines().map(frame_line))
-            .collect()
+            std::iter::once(Text::new(TextKey::PaneCheckpointSourcesUnavailable))
+                .chain(detail.lines().map(frame_line))
+                .collect()
         }
         _ => {
             eprintln!("failed to render a checkpoint: {err}");
-            vec!["Cannot show this checkpoint.".to_string()]
+            vec![Text::new(TextKey::PaneCheckpointUnavailable)]
         }
     }
 }
@@ -1865,12 +2019,12 @@ pub fn render_refusal_lines(err: &PlaneCacheError) -> Vec<String> {
 /// the generic line rather than leaving its row pending.
 pub fn render_outcome(
     result: std::thread::Result<Result<(PathBuf, Option<PathBuf>), PlaneCacheError>>,
-) -> Result<(PathBuf, Option<PathBuf>), Vec<String>> {
+) -> Result<(PathBuf, Option<PathBuf>), Vec<Text>> {
     match result {
         Ok(rendered) => rendered.map_err(|err| render_refusal_lines(&err)),
         Err(_) => {
             eprintln!("a checkpoint render panicked");
-            Err(vec!["Cannot show this checkpoint.".to_string()])
+            Err(vec![Text::new(TextKey::PaneCheckpointUnavailable)])
         }
     }
 }
@@ -1970,7 +2124,7 @@ pub fn export_outcome(
         Err(_) => {
             eprintln!("an export panicked");
             Err(ExportRefusal {
-                lines: vec!["Can't export this image.".to_string()],
+                lines: vec![Text::new(TextKey::ExportFailed)],
                 locate: false,
             })
         }
@@ -1981,7 +2135,7 @@ pub fn export_outcome(
 /// `Find frames…` can help (only a missing or changed source).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportRefusal {
-    pub lines: Vec<String>,
+    pub lines: Vec<Text>,
     pub locate: bool,
 }
 
@@ -2000,15 +2154,13 @@ fn thousands(n: u32) -> String {
 
 /// One `"<name> — missing"` / `"<name> — changed"` line -- [`frame_line`]'s
 /// counterpart for the export modal, which shows no `state: ` prefix.
-fn export_frame_line(line: &str) -> String {
+fn export_frame_line(line: &str) -> Text {
     let Some((state, rest)) = line.split_once(": ") else {
-        return line.to_string();
+        return Text::plain(line);
     };
     let path = rest.split(" (found at ").next().unwrap_or(rest);
-    let name = Path::new(path)
-        .file_name()
-        .map_or(path.into(), |name| name.to_string_lossy());
-    format!("{name} — {state}")
+    let name = crate::images::file_name(Path::new(path));
+    Text::plain(format!("{name} — {state}"))
 }
 
 /// The export modal's own refusal lines: one per source for a missing or
@@ -2016,17 +2168,18 @@ fn export_frame_line(line: &str) -> String {
 /// export's plain paths, which can only ever be `missing`), naming the
 /// underlying cause for anything else -- an unwritable destination above
 /// all.
-pub fn export_refusal_lines(err: &ExportError) -> Vec<String> {
+pub fn export_refusal_lines(err: &ExportError) -> Vec<Text> {
     match err {
         ExportError::Project(ProjectError::RenderSourcesUnavailable { detail, .. })
         | ExportError::Project(ProjectError::ExportSourcesUnavailable { detail, .. }) => {
             detail.lines().map(export_frame_line).collect()
         }
         ExportError::Project(ProjectError::ExportWriteFailed { path, source }) => {
-            let name = path
-                .file_name()
-                .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-            vec![format!("Can't save {name}: {source}")]
+            vec![
+                Text::new(TextKey::ExportNotSaved)
+                    .value(crate::images::file_name(path))
+                    .value(source.to_string()),
+            ]
         }
         ExportError::Project(ProjectError::ExportTooLarge {
             format,
@@ -2034,30 +2187,29 @@ pub fn export_refusal_lines(err: &ExportError) -> Vec<String> {
             height,
             limit,
             ..
-        }) => vec![format!(
-            "{} can't be bigger than {} pixels on a side. This image is {} × {}.",
-            format.to_uppercase(),
-            thousands(*limit),
-            thousands(*width),
-            thousands(*height)
-        )],
-        ExportError::Project(ProjectError::ExportUnsupportedSamples { .. }) => {
-            vec!["PNG and JPEG can't save this image's extra channels. Use TIFF.".to_string()]
-        }
-        ExportError::Project(ProjectError::ExportDngNeedsRaw { .. }) => vec![
-            "DNG needs a project stacked from camera RAW files; this one was stacked from TIFF or JPEG images."
-                .to_string(),
+        }) => vec![
+            Text::new(TextKey::ExportTooLarge)
+                .value(format.to_uppercase())
+                .value(thousands(*limit))
+                .value(thousands(*width))
+                .value(thousands(*height)),
         ],
+        ExportError::Project(ProjectError::ExportUnsupportedSamples { .. }) => {
+            vec![Text::new(TextKey::ExportExtraChannels)]
+        }
+        ExportError::Project(ProjectError::ExportDngNeedsRaw { .. }) => {
+            vec![Text::new(TextKey::ExportDngNeedsRaw)]
+        }
         ExportError::Project(ProjectError::ExportDngColour { source, .. }) => {
             eprintln!("failed to export a checkpoint: {source}");
-            vec!["DNG can't hold this image's colour.".to_string()]
+            vec![Text::new(TextKey::ExportDngColour)]
         }
         ExportError::Project(ProjectError::ExportOptions { source }) => {
-            vec![format!("Some export settings aren't valid: {source}.")]
+            vec![Text::new(TextKey::ExportSettingsInvalid).value(source.to_string())]
         }
         _ => {
             eprintln!("failed to export a checkpoint: {err}");
-            vec!["Can't export this image.".to_string()]
+            vec![Text::new(TextKey::ExportFailed)]
         }
     }
 }
@@ -2066,21 +2218,18 @@ pub fn export_refusal_lines(err: &ExportError) -> Vec<String> {
 /// [`render_refusal_lines`]' form: a heading, then `missing: <file name>`
 /// when no file is at `path`, `changed: <file name>` when the file there no
 /// longer reads as a frame.
-pub fn frame_refusal_lines(path: &Path) -> Vec<String> {
+pub fn frame_refusal_lines(path: &Path) -> Vec<Text> {
     let state = if path.is_file() { "changed" } else { "missing" };
     vec![
-        "Cannot show this frame:".to_string(),
+        Text::new(TextKey::PaneFrameUnavailable),
         frame_line(&format!("{state}: {}", path.display())),
     ]
 }
 
 /// The left pane's text for a checkpoint it cannot show, in
 /// [`frame_refusal_lines`]' form: a heading, then the checkpoint's `label`.
-pub fn checkpoint_refusal_lines(label: &str) -> Vec<String> {
-    vec![
-        "Cannot show this checkpoint:".to_string(),
-        label.to_string(),
-    ]
+pub fn checkpoint_refusal_lines(label: &str) -> Vec<Text> {
+    vec![Text::new(TextKey::PaneCheckpointNamed), Text::plain(label)]
 }
 
 /// What can go wrong opening a tab's editor state: its Z-Map, the composite
@@ -3872,6 +4021,36 @@ pub struct Settled {
     pub operation: Option<FailedOperation>,
     /// The run's frame whose path the failure's error text names.
     pub failed_file: Option<String>,
+    /// The run was refused because the volume holding the working folder
+    /// lacks the space it needs.
+    pub working_folder_short: bool,
+    /// An `io::ErrorKind::StorageFull` error sits in the failure's source
+    /// chain.
+    pub disk_full: bool,
+}
+
+impl Settled {
+    /// Whether the failure is about the working folder's disk, so its record
+    /// offers to change the folder.
+    pub fn disk_trouble(&self) -> bool {
+        self.working_folder_short || self.disk_full
+    }
+}
+
+/// Whether `error` or anything it wraps is an `io::Error` of kind
+/// `StorageFull`.
+fn storage_full_in(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
+        {
+            return true;
+        }
+        next = error.source();
+    }
+    false
 }
 
 /// What one completed run's alignment did: where its transforms came from,
@@ -3933,24 +4112,18 @@ impl AlignSummary {
 
 /// The divergence dialog's body, naming the frames alignment could not
 /// register inline; past five names the rest are counted, not named.
-pub(crate) fn divergence_body(names: &[String]) -> String {
+pub(crate) fn divergence_body(names: &[String]) -> Text {
     const NAMED: usize = 5;
-    let list = match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        _ if names.len() > NAMED => format!(
-            "{} and {} more",
-            names[..NAMED].join(", "),
-            names.len() - NAMED
-        ),
-        [head @ .., last] => format!("{} and {last}", head.join(", ")),
-    };
-    let (verb, rest) = if names.len() == 1 {
-        ("was", "it is")
-    } else {
-        ("were", "they are")
-    };
-    format!("{list} could not be aligned and {verb} fused as {rest}.")
+    match names {
+        [] => Text::plain(" could not be aligned and were fused as they are."),
+        [one] => Text::new(TextKey::DivergenceOne).value(one),
+        _ if names.len() > NAMED => Text::new(TextKey::DivergenceMany)
+            .value(names[..NAMED].join(", "))
+            .count(names.len() - NAMED),
+        [head @ .., last] => Text::new(TextKey::DivergenceSeveral)
+            .value(head.join(", "))
+            .value(last),
+    }
 }
 
 /// Interprets a joined worker thread's result -- a panic and a pipeline
@@ -3959,10 +4132,13 @@ pub(crate) fn divergence_body(names: &[String]) -> String {
 /// on disk, per its own "reported, never controlled" contract), and a
 /// completion hands back the held checkpoint. A pipeline error that names one
 /// of the run's `frames` (the longest matching path) carries that file's name.
+/// `scratch_root` is the run's working folder, which a refusal names in its
+/// shortfall's `dirs` when its volume is the short one.
 pub fn settle(
     result: std::thread::Result<Result<FuseOutcome, PipelineError>>,
     frames: &[PathBuf],
     observer: &GuiObserver,
+    scratch_root: &Path,
 ) -> Settled {
     match result {
         Ok(Ok(FuseOutcome::Completed(report))) => {
@@ -3987,6 +4163,8 @@ pub fn settle(
                 alignment: Some(alignment),
                 operation: None,
                 failed_file: None,
+                working_folder_short: false,
+                disk_full: false,
             }
         }
         Ok(Ok(FuseOutcome::Cancelled { .. })) => Settled {
@@ -3996,6 +4174,8 @@ pub fn settle(
             alignment: None,
             operation: None,
             failed_file: None,
+            working_folder_short: false,
+            disk_full: false,
         },
         Ok(Err(err)) => {
             let operation = FailedOperation::from(&err);
@@ -4005,6 +4185,12 @@ pub fn settle(
                 .filter(|frame| text.contains(&frame.display().to_string()))
                 .max_by_key(|frame| frame.as_os_str().len())
                 .map(|frame| crate::images::file_name(frame));
+            let working_folder_short = match (&err, std::path::absolute(scratch_root)) {
+                (PipelineError::DiskSpace(short), Ok(root)) => {
+                    short.iter().any(|volume| volume.dirs.contains(&root))
+                }
+                _ => false,
+            };
             Settled {
                 state: RunState::Failed(text),
                 held: None,
@@ -4012,6 +4198,8 @@ pub fn settle(
                 alignment: None,
                 operation: Some(operation),
                 failed_file,
+                working_folder_short,
+                disk_full: storage_full_in(&err),
             }
         }
         Err(_) => Settled {
@@ -4021,6 +4209,8 @@ pub fn settle(
             alignment: None,
             operation: Some(FailedOperation::Fusion),
             failed_file: None,
+            working_folder_short: false,
+            disk_full: false,
         },
     }
 }
@@ -4080,6 +4270,7 @@ pub fn attach_compressed(entries: &mut [InMemoryCheckpoint], handles: Vec<(PathB
 #[cfg(test)]
 mod export_refusal_tests {
     use super::*;
+    use crate::texts::english;
     use focusforge_core::io::RawError;
     use focusforge_core::params::ParamValue;
     use focusforge_core::project::export::{ExportFormat, ExportOptions};
@@ -4094,21 +4285,36 @@ mod export_refusal_tests {
         })
     }
 
+    // tier: synthetic; layer: GUI controller
     #[test]
     fn too_large_names_the_limit_and_the_size() {
-        assert_eq!(
-            export_refusal_lines(&too_large(70_000, 40_000)),
-            vec![
-                "JPEG can't be bigger than 65,535 pixels on a side. This image is 70,000 × 40,000."
-            ]
-        );
-        let one_over = export_refusal_lines(&too_large(65_536, 12));
-        assert_eq!(
-            one_over,
-            vec!["JPEG can't be bigger than 65,535 pixels on a side. This image is 65,536 × 12."]
-        );
+        for (width, height, shown_width, shown_height) in [
+            (70_000, 40_000, "70,000", "40,000"),
+            (65_536, 12, "65,536", "12"),
+            (100_000, 9_999, "100,000", "9,999"),
+        ] {
+            let lines = export_refusal_lines(&too_large(width, height));
+            assert_eq!(
+                lines,
+                vec![
+                    Text::new(TextKey::ExportTooLarge)
+                        .value("JPEG")
+                        .value("65,535")
+                        .value(shown_width)
+                        .value(shown_height)
+                ]
+            );
+            assert_eq!(
+                english(&lines[0]),
+                format!(
+                    "JPEG can't be bigger than 65,535 pixels on a side. This image is \
+                     {shown_width} \u{d7} {shown_height}."
+                )
+            );
+        }
     }
 
+    // tier: synthetic; layer: GUI controller
     #[test]
     fn unsupported_samples_name_the_cause() {
         let err = ExportError::Project(ProjectError::ExportUnsupportedSamples {
@@ -4116,22 +4322,26 @@ mod export_refusal_tests {
             format: "png".to_string(),
             samples_per_pixel: 4,
         });
+        let lines = export_refusal_lines(&err);
+        assert_eq!(lines, vec![Text::new(TextKey::ExportExtraChannels)]);
         assert_eq!(
-            export_refusal_lines(&err),
-            vec!["PNG and JPEG can't save this image's extra channels. Use TIFF."]
+            english(&lines[0]),
+            "PNG and JPEG can't save this image's extra channels. Use TIFF."
         );
     }
 
+    // tier: synthetic; layer: GUI controller
     #[test]
     fn dng_refusals_name_the_cause() {
         let needs_raw = ExportError::Project(ProjectError::ExportDngNeedsRaw {
             path: PathBuf::from("/tmp/out.dng"),
         });
+        let lines = export_refusal_lines(&needs_raw);
+        assert_eq!(lines, vec![Text::new(TextKey::ExportDngNeedsRaw)]);
         assert_eq!(
-            export_refusal_lines(&needs_raw),
-            vec![
-                "DNG needs a project stacked from camera RAW files; this one was stacked from TIFF or JPEG images."
-            ]
+            english(&lines[0]),
+            "DNG needs a project stacked from camera RAW files; this one was stacked from TIFF \
+             or JPEG images."
         );
         let colour = ExportError::Project(ProjectError::ExportDngColour {
             path: PathBuf::from("/tmp/out.dng"),
@@ -4142,12 +4352,12 @@ mod export_refusal_tests {
                 detail: "monochrome sensor".to_string(),
             }),
         });
-        assert_eq!(
-            export_refusal_lines(&colour),
-            vec!["DNG can't hold this image's colour."]
-        );
+        let lines = export_refusal_lines(&colour);
+        assert_eq!(lines, vec![Text::new(TextKey::ExportDngColour)]);
+        assert_eq!(english(&lines[0]), "DNG can't hold this image's colour.");
     }
 
+    // tier: synthetic; layer: GUI controller
     #[test]
     fn invalid_options_name_the_setting() {
         let mut values = ParamValues::new();
@@ -4155,20 +4365,184 @@ mod export_refusal_tests {
         let err = ExportOptions::from_values(ExportFormat::Jpeg, &values).unwrap_err();
         let lines = export_refusal_lines(&ExportError::Project(err));
         assert_eq!(lines.len(), 1);
-        assert!(
-            lines[0].starts_with("Some export settings aren't valid: ") && lines[0].ends_with('.'),
-            "{lines:?}"
+        assert_eq!(lines[0].key, TextKey::ExportSettingsInvalid);
+        let cause = &lines[0].values[0];
+        assert!(cause.contains("jpeg-quality"), "{lines:?}");
+        assert_eq!(
+            english(&lines[0]),
+            format!("Some export settings aren't valid: {cause}.")
         );
-        assert!(lines[0].contains("jpeg-quality"), "{lines:?}");
     }
 
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn a_write_failure_names_the_file_and_the_cause() {
+        let source = ProjectError::Io {
+            path: PathBuf::from("/nowhere/out.tif.partial"),
+            source: std::io::Error::other("disk full"),
+        };
+        let cause = source.to_string();
+        let lines = export_refusal_lines(&ExportError::Project(ProjectError::ExportWriteFailed {
+            path: PathBuf::from("/nowhere/out.tif"),
+            source: Box::new(source),
+        }));
+        assert_eq!(
+            lines,
+            vec![
+                Text::new(TextKey::ExportNotSaved)
+                    .value("out.tif")
+                    .value(&cause)
+            ]
+        );
+        assert_eq!(english(&lines[0]), format!("Can't save out.tif: {cause}"));
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn a_missing_or_changed_source_is_one_plain_line_each() {
+        let detail =
+            "missing: /a/a.tif\nchanged: /a/b.tif (found at /c/b.tif)\nunreadable".to_string();
+        let export = [
+            Text::plain("a.tif \u{2014} missing"),
+            Text::plain("b.tif \u{2014} changed"),
+            Text::plain("unreadable"),
+        ];
+        for err in [
+            ProjectError::RenderSourcesUnavailable {
+                path: PathBuf::from("p.ffp"),
+                checkpoint: "c1".to_string(),
+                detail: detail.clone(),
+            },
+            ProjectError::ExportSourcesUnavailable {
+                path: PathBuf::from("out.tif"),
+                detail: detail.clone(),
+            },
+        ] {
+            let refusal = export_outcome(Ok(Err(ExportError::Project(err)))).unwrap_err();
+            assert_eq!(refusal.lines, export);
+            assert!(refusal.locate);
+        }
+
+        let lines = render_refusal_lines(&PlaneCacheError::Project(
+            ProjectError::RenderSourcesUnavailable {
+                path: PathBuf::from("p.ffp"),
+                checkpoint: "c1".to_string(),
+                detail,
+            },
+        ));
+        assert_eq!(
+            lines,
+            [
+                Text::new(TextKey::PaneCheckpointSourcesUnavailable),
+                Text::plain("missing: a.tif"),
+                Text::plain("changed: b.tif"),
+                Text::plain("unreadable"),
+            ]
+        );
+        assert_eq!(
+            english(&lines[0]),
+            "Cannot show this checkpoint \u{2014} these frames are missing or changed:"
+        );
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn a_pane_refusal_is_a_heading_over_the_name() {
+        let generic = [Text::new(TextKey::PaneCheckpointUnavailable)];
+        let err = PlaneCacheError::Cache(std::io::Error::other("disk full"));
+        assert_eq!(render_refusal_lines(&err), generic);
+        assert_eq!(render_outcome(Err(Box::new("boom"))), Err(generic.to_vec()));
+        assert_eq!(english(&generic[0]), "Cannot show this checkpoint.");
+
+        let missing = frame_refusal_lines(Path::new("/nowhere/x.tif"));
+        assert_eq!(
+            missing,
+            [
+                Text::new(TextKey::PaneFrameUnavailable),
+                Text::plain("missing: x.tif"),
+            ]
+        );
+        assert_eq!(english(&missing[0]), "Cannot show this frame:");
+        let present = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert_eq!(
+            frame_refusal_lines(&present)[1],
+            Text::plain("changed: Cargo.toml")
+        );
+
+        let named = checkpoint_refusal_lines("Retouch 2");
+        assert_eq!(
+            named,
+            [
+                Text::new(TextKey::PaneCheckpointNamed),
+                Text::plain("Retouch 2"),
+            ]
+        );
+        assert_eq!(english(&named[0]), "Cannot show this checkpoint:");
+    }
+
+    // tier: synthetic; layer: GUI controller
     #[test]
     fn only_a_missing_source_offers_locate() {
         let refusal = export_outcome(Ok(Err(too_large(70_000, 1)))).unwrap_err();
         assert!(!refusal.locate);
         let panicked = export_outcome(Err(Box::new("boom"))).unwrap_err();
         assert!(!panicked.locate);
-        assert_eq!(panicked.lines, vec!["Can't export this image."]);
+        assert_eq!(panicked.lines, [Text::new(TextKey::ExportFailed)]);
+        assert_eq!(english(&panicked.lines[0]), "Can't export this image.");
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn the_divergence_body_names_up_to_five_frames_and_counts_the_rest() {
+        let names: Vec<String> = (1..=7).map(|n| format!("0{n}.tif")).collect();
+        let five = "01.tif, 02.tif, 03.tif, 04.tif, 05.tif";
+        let many = |further| {
+            Text::new(TextKey::DivergenceMany)
+                .value(five)
+                .count(further)
+        };
+        for (count, text, shown) in [
+            (
+                0,
+                Text::plain(" could not be aligned and were fused as they are."),
+                " could not be aligned and were fused as they are.".to_string(),
+            ),
+            (
+                1,
+                Text::new(TextKey::DivergenceOne).value("01.tif"),
+                "01.tif could not be aligned and was fused as it is.".to_string(),
+            ),
+            (
+                2,
+                Text::new(TextKey::DivergenceSeveral)
+                    .value("01.tif")
+                    .value("02.tif"),
+                "01.tif and 02.tif could not be aligned and were fused as they are.".to_string(),
+            ),
+            (
+                5,
+                Text::new(TextKey::DivergenceSeveral)
+                    .value("01.tif, 02.tif, 03.tif, 04.tif")
+                    .value("05.tif"),
+                "01.tif, 02.tif, 03.tif, 04.tif and 05.tif could not be aligned and were fused \
+                 as they are."
+                    .to_string(),
+            ),
+            (
+                6,
+                many(1),
+                format!("{five} and 1 more could not be aligned and were fused as they are."),
+            ),
+            (
+                7,
+                many(2),
+                format!("{five} and 2 more could not be aligned and were fused as they are."),
+            ),
+        ] {
+            let body = divergence_body(&names[..count]);
+            assert_eq!(body, text, "{count} names");
+            assert_eq!(english(&body), shown, "{count} names");
+        }
     }
 }
 

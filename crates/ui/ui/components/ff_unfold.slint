@@ -26,7 +26,7 @@ export component FFUnfold inherits Rectangle {
     fold := Rectangle {
         y: root.upward ? root.height - self.height : 0px;
         height: root.progress * root.height;
-        // Lifted once open, so a shadow outside the content's bounds shows.
+        // Lifted once open, so a contour outside the content's bounds shows.
         clip: root.progress < 1;
 
         // Holds still while the clip grows over it.

@@ -1,51 +1,100 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// A small uppercase label over the value it names.
+// A label with the value it names: the muted body label in a column, the
+// value beside it on the same bottom edge. A warning value wraps and its label
+// stays on the first line.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+
+component ReadoutValue inherits HorizontalLayout {
+    in property <string> value;
+    in property <bool> large;
+    in property <string> tone;
+    in property <color> ink;
+    property <bool> wraps: root.tone == "warning";
+    property <length> line-height: root.large ? Theme.text-display.size * Theme.text-display.line-height
+        : Theme.text-body.size * Theme.text-body.line-height;
+    // How far a value on one line exceeds its box. A wrapped value breaks a
+    // word wider than its line and grows downward, so it has none.
+    out property <length> excess: root.wraps ? 0px : max(0px, value-text.preferred-width - value-text.width);
+    // How far the middle of the value lies below the middle of its box; 0 when centred.
+    out property <length> centre-offset: value-text.vertical-alignment == TextVerticalAlignment.top ? (value-text.preferred-height - value-text.height) / 2
+        : value-text.vertical-alignment == TextVerticalAlignment.bottom ? (value-text.height - value-text.preferred-height) / 2 : 0px;
+
+    spacing: Theme.space-1;
+
+    if root.wraps: VerticalLayout {
+        alignment: start;
+        Rectangle {
+            width: Theme.icon-sm;
+            height: root.line-height;
+            Image {
+                y: (parent.height - self.height) / 2;
+                width: Theme.icon-sm;
+                height: Theme.icon-sm;
+                source: @image-url("../../../../assets/icons/triangle-alert.svg");
+                colorize: root.ink;
+            }
+        }
+    }
+    value-text := Text {
+        min-height: root.wraps ? max(root.line-height, measure.preferred-height) : root.line-height;
+        text: root.value;
+        color: root.ink;
+        font-size: root.large ? Theme.text-display.size : Theme.text-body.size;
+        font-weight: root.large ? Theme.text-display.weight : Theme.text-body.weight;
+        wrap: root.wraps ? TextWrap.word-wrap : TextWrap.no-wrap;
+        vertical-alignment: center;
+        overflow: elide;
+        // Sizes the wrapped lines at the value's width; draws nothing.
+        measure := Text {
+            visible: false;
+            width: value-text.width;
+            text: root.value;
+            wrap: value-text.wrap;
+            font-size: Theme.text-body.size;
+            font-weight: Theme.text-body.weight;
+        }
+    }
+}
 
 export component FFReadout inherits Rectangle {
     in property <string> label: "";
     in property <string> value: "";
-    // The value in display type instead of the strong value type.
+    // The value in display type instead of body type.
     in property <bool> large: false;
-    // "primary" | "disabled" | "warning" (body weight after the alert triangle).
+    // "primary" | "disabled" | "warning" (after the alert triangle).
     in property <string> tone: "primary";
 
     property <color> ink: root.tone == "disabled" ? Theme.text-disabled
         : root.tone == "warning" ? Theme.status-warning : Theme.text-primary;
 
-    VerticalLayout {
-        spacing: Theme.space-1;
+    // The label column's width.
+    in property <length> label-width: ShellGeometry.row-label-width;
 
-        Text {
-            text: root.label.to-uppercase();
-            color: Theme.text-muted;
-            font-size: Theme.text-section.size;
-            font-weight: Theme.text-section.weight;
-            letter-spacing: Theme.text-section.letter-spacing;
-        }
-        HorizontalLayout {
-            spacing: Theme.space-1;
+    height: row.preferred-height;
+    @testable out property <length> text-overflow: max(0px, max(label-text.preferred-width - label-text.width, shown.excess));
+    @testable out property <length> value-centre-offset: shown.centre-offset;
 
-            if root.tone == "warning": VerticalLayout {
-                alignment: center;
-                Image {
-                    width: Theme.icon-sm;
-                    height: Theme.icon-sm;
-                    source: @image-url("../../../../assets/icons/triangle-alert.svg");
-                    colorize: root.ink;
-                }
-            }
-            Text {
-                text: root.value;
-                color: root.ink;
-                font-size: root.large ? Theme.text-display.size : Theme.text-value-strong.size;
-                font-weight: root.tone == "warning" ? Theme.text-body.weight
-                    : root.large ? Theme.text-display.weight : Theme.text-value-strong.weight;
+    // The row's own space below it is part of its height: a large row keeps
+    // a wider gap than the rows after it.
+    row := HorizontalLayout {
+        padding-bottom: root.large ? ShellGeometry.readout-large-gap : Theme.space-1;
+
+        VerticalLayout {
+            width: root.label-width;
+            alignment: root.tone == "warning" ? start : end;
+
+            label-text := Text {
+                height: Theme.text-body.size * Theme.text-body.line-height;
+                text: root.label;
+                color: Theme.text-muted;
+                font-size: Theme.text-body.size;
+                font-weight: Theme.text-body.weight;
                 vertical-alignment: center;
-                overflow: elide;
             }
         }
+        shown := ReadoutValue { value: root.value; large: root.large; tone: root.tone; ink: root.ink; }
     }
 }

@@ -377,7 +377,14 @@ fn scoped<T>(
         let value =
             crate::transfer::contain_device_loss(device, crate::transfer::operation_lost, f)
                 .and_then(std::convert::identity);
-        match block_on(scope.pop()) {
+        let refused = block_on(scope.pop());
+        #[cfg(feature = "gpu-tests")]
+        if crate::harness::forced_out_of_memory() {
+            return Err(GpuError::DeviceOutOfMemory {
+                detail: "refused by FF_FORCE_OUT_OF_MEMORY".to_string(),
+            });
+        }
+        match refused {
             // A value built after an allocation refusal is discarded: it
             // would hold error buffers.
             Some(err) => Err(GpuError::DeviceOutOfMemory {

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // The bottom bar: the only band that spans the dock. Holds the status line, the
-// run's progress or the rail's message, the overlay controls and the zoom cluster.
+// run's progress or the rail's message, and one right-anchored row: the overlay
+// controls, then the zoom cluster.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
@@ -14,14 +15,17 @@ import { FFErrorRow } from "../components/ff_error_row.slint";
 import { FFFunctionChip } from "../components/ff_function_chip.slint";
 import { FFMenuList } from "../components/ff_menu_list.slint";
 import { FFUnfold } from "../components/ff_unfold.slint";
+import { FFWidestText } from "../components/ff_widest_text.slint";
 import { Shell } from "../shell_state.slint";
 
 export component FFBottomBar inherits Rectangle {
+    // Something drawn over the bar takes its slider out of the Tab order.
+    in property <bool> covered;
     callback overlay-other-key-pressed(KeyEvent) -> EventResult;
     callback overlay-other-key-released(KeyEvent) -> EventResult;
 
     height: ShellGeometry.bottom-bar-height;
-    background: Theme.surface-raised;
+    background: Theme.surface-base;
 
     // The zoom cluster works on the live preview too.
     property <bool> project-loaded: Shell.project-loaded
@@ -29,23 +33,23 @@ export component FFBottomBar inherits Rectangle {
     property <bool> status-active: root.project-loaded || Shell.live-stack-selected;
     property <bool> rail-shown: Shell.live-stack-selected && Shell.rail-message != "";
 
-    // The status line, centred on the bar: empty without a project or with
-    // nothing to report, otherwise the run's own stage word, bold, in the
-    // failure colour once the run has failed.
+    // The status line: empty without a project or with nothing to report,
+    // otherwise the run's own stage word, in the failure colour once the run
+    // has failed.
     status-text := Text {
-        x: Theme.space-4 + Theme.space-1;
+        x: Theme.space-4;
         y: 0px;
         height: parent.height;
         text: root.status-active ? Shell.stage-word : "";
         color: !root.status-active ? Theme.text-disabled
             : Shell.bar-tone == "failed" ? Theme.status-failure : Theme.text-primary;
-        font-size: Theme.text-body.size;
-        font-weight: root.status-active ? Theme.text-title.weight : Theme.text-body.weight;
+        font-size: Theme.text-value.size;
+        font-weight: Theme.text-value.weight;
         vertical-alignment: center;
     }
 
     step-text := Text {
-        x: status-text.x + status-text.width + Theme.space-4;
+        x: status-text.x + status-text.width + ShellGeometry.bottom-bar-gap;
         y: 0px;
         height: parent.height;
         visible: root.status-active && Shell.step-text != "";
@@ -63,13 +67,14 @@ export component FFBottomBar inherits Rectangle {
         text: "9999 of 9999";
     }
 
-    // Starts `Theme.space-4` after the step text, or after its room while the
-    // text is shorter, and stretches with the window so its right edge stays
-    // `Theme.space-4` before the overlay selector at every width.
+    // Starts `bottom-bar-gap` after the step text, or after its room while the
+    // text is shorter, and takes all the room up to a gap before the overlay
+    // selector.
     progress-bar := FFProgressBar {
-        x: step-text.x + max(step-text.width, step-text-room.width) + Theme.space-4;
+        x: step-text.x + max(step-text.width, step-text-room.width) + ShellGeometry.bottom-bar-gap;
         y: (parent.height - self.height) / 2;
-        width: max(0px, overlay-selector.x - Theme.space-4 - self.x);
+        width: max(0px, overlay-selector.x - ShellGeometry.bottom-bar-gap - self.x);
+        thickness: ShellGeometry.bottom-bar-progress-height;
         visible: root.status-active && !root.rail-shown;
         fraction: Shell.bar-fraction;
         tone: Shell.bar-tone;
@@ -77,10 +82,12 @@ export component FFBottomBar inherits Rectangle {
 
     if root.rail-shown: rail-row := FFErrorRow {
         x: (Shell.step-text == "" ? status-text.x + status-text.width
-            : step-text.x + step-text.width) + Theme.space-4;
+            : step-text.x + step-text.width) + ShellGeometry.bottom-bar-gap;
         y: (parent.height - self.height) / 2;
-        width: overlay-selector.x - Theme.space-4 - self.x;
+        width: overlay-selector.x - ShellGeometry.bottom-bar-gap - self.x;
         show-icon: true;
+        wrap-message: true;
+        height-limit: parent.height - 2 * Theme.space-1;
         tone: Shell.rail-tone;
         message: Shell.rail-message;
     }
@@ -94,29 +101,21 @@ export component FFBottomBar inherits Rectangle {
         background: Theme.border-default;
     }
 
-    overlay-selector := FFFunctionChip {
-        selector: true;
-        x: parent.width - ShellGeometry.overlay-cluster-inset;
+    // The right-anchored row, right to left: the zoom cluster, the overlay
+    // slider with its readout, the toggle, the depth selector.
+    zoom-cluster := FFZoomCluster {
+        x: parent.width - Theme.space-3 - self.width;
         y: (parent.height - self.height) / 2;
-        width: ShellGeometry.overlay-selector-width;
-        label: Shell.overlay-mode-label;
-        muted: !Shell.overlay-available;
-        open: Shell.overlay-mode-menu-open;
-        flyout-toggled => { Shell.overlay-mode-menu-toggled(); }
-    }
-    overlay-toggle := FFToggle {
-        name: "Overlay";
-        x: parent.width - ShellGeometry.overlay-cluster-inset + ShellGeometry.overlay-toggle-offset;
-        y: (parent.height - self.height) / 2;
-        on: Shell.overlay-on;
-        disabled: !Shell.overlay-available;
-        toggled => { Shell.overlay-toggled(!Shell.overlay-on); }
+        project-loaded: root.project-loaded;
     }
     overlay-slider := FFSlider {
-        x: parent.width - ShellGeometry.overlay-cluster-inset + ShellGeometry.overlay-track-offset;
+        visible: !root.covered;
+        x: zoom-cluster.x - ShellGeometry.bottom-bar-gap - self.width;
         y: (parent.height - self.height) / 2;
+        width: ShellGeometry.overlay-track-width + ShellGeometry.slider-readout-gap + ShellGeometry.slider-readout-width;
         compact: true;
         track-width: ShellGeometry.overlay-track-width;
+        tooltip: @tr("Bottom bar, slider tooltip" => "Overlay strength");
         disabled: !Shell.overlay-available || !Shell.overlay-on;
         fraction: Shell.overlay-fraction;
         value-text: Shell.overlay-text;
@@ -124,21 +123,29 @@ export component FFBottomBar inherits Rectangle {
         other-key-pressed(event) => { return root.overlay-other-key-pressed(event); }
         other-key-released(event) => { return root.overlay-other-key-released(event); }
     }
-    // A 1 x 20 divider separating the overlay cluster
-    // from the zoom cluster.
-    overlay-rule := Rectangle {
-        x: parent.width - ShellGeometry.overlay-cluster-inset + ShellGeometry.overlay-rule-offset;
+    overlay-toggle := FFToggle {
+        name: @tr("Bottom bar, toggle" => "Overlay");
+        tooltip: @tr("Bottom bar, toggle tooltip" => "Show the overlay on the image");
+        tooltip-detail: Shell.overlay-shortcut;
+        x: overlay-slider.x - ShellGeometry.bottom-bar-gap - self.width;
         y: (parent.height - self.height) / 2;
-        width: 1px;
-        height: 20px;
-        background: Theme.border-default;
+        on: Shell.overlay-on;
+        disabled: !Shell.overlay-available;
+        toggled => { Shell.overlay-toggled(!Shell.overlay-on); }
+    }
+    overlay-selector := FFFunctionChip {
+        selector: true;
+        tooltip: @tr("Bottom bar, selector tooltip" => "Choose what the overlay shows");
+        tooltip-detail: Shell.overlay-mode-shortcut;
+        x: overlay-toggle.x - ShellGeometry.bottom-bar-gap - self.width;
+        y: (parent.height - self.height) / 2;
+        label: Shell.overlay-mode-label;
+        muted: !Shell.overlay-available;
+        open: Shell.overlay-mode-menu-open;
+        flyout-toggled => { Shell.overlay-mode-menu-toggled(); }
     }
 
-    zoom-cluster := FFZoomCluster {
-        x: parent.width - Theme.space-3 - 216px;
-        y: (parent.height - self.height) / 2;
-        project-loaded: root.project-loaded;
-    }
+    mode-names := FFWidestText { texts: Shell.overlay-mode-choices; }
 
     // Hangs above the bar's top edge, outside the bar's own bounds.
     overlay-mode-list := FFUnfold {
@@ -146,13 +153,14 @@ export component FFBottomBar inherits Rectangle {
         shown: Shell.overlay-mode-menu-open;
         x: overlay-selector.x;
         y: -Theme.space-1 - self.height;
-        width: ShellGeometry.overlay-selector-width;
+        width: max(overlay-selector.width, ShellGeometry.overlay-selector-width,
+            mode-names.preferred-width + 2 * Theme.space-2);
 
         FFMenuList {
             show-choice-ids: false;
             choices: Shell.overlay-mode-choices;
-            choice-ids: Shell.overlay-mode-choices;
-            selected: Shell.overlay-mode-label;
+            choice-ids: Shell.overlay-mode-ids;
+            selected: Shell.overlay-mode-id;
             option-selected(mode) => { Shell.overlay-mode-chosen(mode); }
         }
     }

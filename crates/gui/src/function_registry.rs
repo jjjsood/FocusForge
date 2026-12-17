@@ -8,9 +8,10 @@ use std::str::FromStr;
 
 use crate::input_map::{Action, InputTable, Trigger};
 use crate::settings_panel::{EnumVariant, ParamDesc, ParamKind, ParamValue};
+use crate::texts::TextKey;
 
 /// Why a function is unavailable while no finished stack is open.
-const NEEDS_FINISHED_STACK: &str = "Fuse the stack first";
+const NEEDS_FINISHED_STACK: TextKey = TextKey::FunctionNeedsStack;
 
 /// A stable function identity; its spelling round-trips through `Display`
 /// and `FromStr`.
@@ -79,9 +80,9 @@ pub enum FunctionGroup {
 
 impl FunctionGroup {
     /// The heading the group is listed under.
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> TextKey {
         match self {
-            FunctionGroup::Retouch => "Retouch",
+            FunctionGroup::Retouch => TextKey::FunctionHeadingRetouch,
         }
     }
 }
@@ -99,7 +100,7 @@ pub enum ChipFace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EditorFunction {
     pub id: FunctionId,
-    pub label: &'static str,
+    pub label: TextKey,
     pub group: FunctionGroup,
     /// The action whose editor-column trigger is this function's key.
     pub key_action: Option<Action>,
@@ -107,14 +108,14 @@ pub struct EditorFunction {
     /// The setting whose current value the chip shows beside the label.
     pub value_setting: Option<&'static str>,
     /// One line of instruction for a function whose flyout has no settings.
-    pub how_to: Option<&'static str>,
+    pub how_to: Option<TextKey>,
 }
 
 /// Every editor function, in the order the bar lists them.
 pub const FUNCTIONS: [EditorFunction; 2] = [
     EditorFunction {
         id: FunctionId::Brush,
-        label: "Brush",
+        label: TextKey::FunctionBrush,
         group: FunctionGroup::Retouch,
         key_action: None,
         face: ChipFace::SizeDot { setting: "size" },
@@ -123,12 +124,12 @@ pub const FUNCTIONS: [EditorFunction; 2] = [
     },
     EditorFunction {
         id: FunctionId::Pipette,
-        label: "Pipette",
+        label: TextKey::FunctionPipette,
         group: FunctionGroup::Retouch,
         key_action: Some(Action::PickSourceUnderPointer),
         face: ChipFace::Icon("pipette"),
         value_setting: None,
-        how_to: Some("Use the shortcut above on the result to pick the frame that spot came from."),
+        how_to: Some(TextKey::FunctionPipetteHowTo),
     },
 ];
 
@@ -142,7 +143,7 @@ pub struct EditorState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Availability {
     Available,
-    Unavailable { reason: &'static str },
+    Unavailable { reason: TextKey },
 }
 
 impl EditorFunction {
@@ -249,6 +250,7 @@ fn setting(id: &str, label: &str, help: &str, kind: ParamKind, default: ParamVal
         advanced: false,
         auto: None,
         host_default: None,
+        enabled_by: None,
         stack_max: None,
     }
 }
@@ -295,7 +297,7 @@ mod tests {
         assert_eq!(ids, [FunctionId::Brush, FunctionId::Pipette]);
         assert_eq!(ids, FunctionId::ALL, "ALL follows the table order");
         let labels: Vec<_> = FUNCTIONS.iter().map(|f| f.label).collect();
-        assert_eq!(labels, ["Brush", "Pipette"]);
+        assert_eq!(labels, [TextKey::FunctionBrush, TextKey::FunctionPipette]);
         assert!(FUNCTIONS.iter().all(|f| f.group == FunctionGroup::Retouch));
         assert_eq!(FUNCTIONS[0].key_action, None);
         assert_eq!(
@@ -316,7 +318,7 @@ mod tests {
             assert_eq!(
                 f.availability(&EditorState { can_edit: false }),
                 Availability::Unavailable {
-                    reason: "Fuse the stack first"
+                    reason: TextKey::FunctionNeedsStack
                 },
                 "{}",
                 f.id
@@ -332,10 +334,7 @@ mod tests {
         assert_eq!(brush.value_setting, Some("mode"));
         assert_eq!(pipette.value_setting, None);
         assert_eq!(brush.how_to, None);
-        assert_eq!(
-            pipette.how_to,
-            Some("Use the shortcut above on the result to pick the frame that spot came from.")
-        );
+        assert_eq!(pipette.how_to, Some(TextKey::FunctionPipetteHowTo));
         let units: Vec<_> = ["size", "softness", "opacity", "mode", "preview"]
             .map(|id| brush.unit(id))
             .to_vec();

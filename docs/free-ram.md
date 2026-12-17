@@ -50,9 +50,9 @@ Close other programs and start the fuse again.
 ended the run without any message at all; from 4.7 GB it finished. If a fuse
 of 8-bit TIFF frames disappears without a word, free more RAM.
 
-## The Host memory limit
+## The Memory (RAM) limit {#the-host-memory-limit}
 
-The **Host memory** setting in [the settings
+The **Memory (RAM)** setting in [the settings
 window](guide/settings-window.md#limit-the-memory-a-fuse-may-use) (or
 `--max-host-memory` on the command line) lowers what a fuse may use. It slows
 a fuse down, and it is not a ceiling on what FocusForge takes: with TIFF
@@ -62,7 +62,7 @@ to keep memory free for another program.
 A limit too low for one frame is refused. The smallest limit that works for
 these stacks:
 
-| Frames | Smallest Host memory |
+| Frames | Smallest Memory (RAM) limit |
 |---|---|
 | JPEG, 15 megapixels | 542 MB |
 | Camera RAW, 26 megapixels | 820 MB |

@@ -253,6 +253,46 @@ impl TileSchedulerOptions {
             .unwrap_or(default)
     }
 
+    /// The tile size used when none is stated and a device runs the tiles: the
+    /// largest candidate of `TileSupport::grid_sizes` up to `cap` at which
+    /// `device_tiles(s)` (the tiles the device holds at once) is at least 2, the
+    /// plan has at least 4 tiles and two host tiles of `tile_bytes(s)` fit the
+    /// host budget; else the method's default. With `workers` of `Some(threads)`
+    /// the candidate also keeps the default size's tile concurrency,
+    /// `min(device_tiles, planned tiles, threads)`, for a run whose tiles are
+    /// bound by host-side work per tile. With `None` the host's thread count
+    /// does not enter.
+    pub fn device_derived_tile_size(
+        &self,
+        frame: (u32, u32),
+        cap: u32,
+        workers: Option<usize>,
+        tile_bytes: impl Fn(u32) -> u64,
+        device_tiles: impl Fn(u32) -> usize,
+    ) -> u32 {
+        let support = self.support();
+        let default = support.default_tile_size();
+        let budget = self.budget.bytes();
+        let concurrency = |size: u32, threads: usize| {
+            TilePlan::new(frame.0, frame.1, size, support)
+                .map_or(0, |plan| plan.len().min(device_tiles(size)).min(threads))
+        };
+        support
+            .grid_sizes(frame.0.max(frame.1), cap)
+            .skip(1)
+            .filter(|&size| {
+                device_tiles(size) >= 2
+                    && tile_bytes(size).saturating_mul(2) <= budget
+                    && TilePlan::new(frame.0, frame.1, size, support)
+                        .is_ok_and(|plan| plan.len() >= 4)
+                    && workers.is_none_or(|threads| {
+                        concurrency(size, threads) >= concurrency(default, threads)
+                    })
+            })
+            .last()
+            .unwrap_or(default)
+    }
+
     pub(crate) fn support(&self) -> TileSupport {
         TileSupport {
             reach_px: self.reach_px,
@@ -430,6 +470,21 @@ fn bytes_per_tile(
 ) -> u64 {
     let pixels = width as u64 * height as u64;
     pixels * (samples_per_pixel as u64 * sample_bytes + 1 + working_bytes_per_pixel)
+}
+
+/// Where a run's tile size came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileSizeSource {
+    /// The caller stated it, and the device accepts the tile it plans.
+    Stated,
+    /// The caller stated a size whose tile the device cannot take; the
+    /// device's largest is used.
+    DeviceCap,
+    /// Derived from the host's memory budget and thread count.
+    ThreadBudget,
+    /// Derived from the device's budget.
+    DeviceBudget,
 }
 
 /// The term that set the initial in-flight limit.
@@ -758,7 +813,8 @@ impl<'a> TileScheduler<'a> {
                                 });
                         }
 
-                        let ctx = TileCtx::on_demand(read_rect, frame_count, spp, reader);
+                        let ctx = TileCtx::on_demand(read_rect, frame_count, spp, reader)
+                            .warp_within(planned.cone());
                         let job = TileJob::new(planned, ctx, &scratch_path);
                         let _consume = measurement_scope("fusion_consume");
                         let consumed = consumer.consume(&job);
@@ -978,6 +1034,94 @@ mod tests {
         assert_eq!(derive(32, 20 * GIB, large, u32::MAX), 1152, "not 1536");
         assert_eq!(derive(32, 1, large, u32::MAX), 704, "below one tile");
         assert_eq!(derive(32, 20 * GIB, (512, 512), u32::MAX), 704, "one tile");
+    }
+
+    #[test]
+    fn device_derived_tile_size_is_the_largest_size_the_device_and_host_hold() {
+        const WORKING: u64 = 70;
+        const GIB: u64 = 1 << 30;
+        let support = TileSupport {
+            reach_px: 160,
+            decimation_levels: 5,
+        };
+        let (default, step) = (support.default_tile_size(), 64);
+        let mut options = TileSchedulerOptions::explicit_budget(".scratch", 0);
+        options.apply_support(support);
+        options.working_bytes_per_pixel = WORKING;
+        let tile_bytes = |frame: (u32, u32)| {
+            move |size: u32| bytes_per_tile(size.min(frame.0), size.min(frame.1), 3, 2, WORKING)
+        };
+        // The device holds `budget / tile_bytes` tiles, whatever the thread count.
+        let device_tiles = |frame: (u32, u32), budget: u64| {
+            let bytes = tile_bytes(frame);
+            move |size: u32| (budget / bytes(size)) as usize
+        };
+
+        let mut lowered = false;
+        for frame in [(8192, 5464), (3000, 2000)] {
+            for device in [GIB, 12 * GIB] {
+                for host in [3 * GIB, 64 * GIB] {
+                    options.budget = HostBudget::explicit(host);
+                    let bytes = tile_bytes(frame);
+                    let held = device_tiles(frame, device);
+                    // The tiles running at once at `size` on `workers` threads.
+                    let concurrency = |size: u32, workers: usize| {
+                        TilePlan::new(frame.0, frame.1, size, support)
+                            .map_or(0, |plan| plan.len().min(held(size)).min(workers))
+                    };
+                    let mut previous = 0;
+                    // Each arm asks less of the plan than the one before.
+                    for workers in [Some(32), Some(8), None] {
+                        let derived =
+                            options.device_derived_tile_size(frame, 3344, workers, bytes, held);
+                        let case = format!(
+                            "{frame:?}, device {device} B, host {host} B, {workers:?}: {derived}"
+                        );
+                        let qualifies = |size: u32| {
+                            TilePlan::new(frame.0, frame.1, size, support)
+                                .is_ok_and(|plan| plan.len() >= 4)
+                                && held(size) >= 2
+                                && 2 * bytes(size) <= host
+                                && workers
+                                    .is_none_or(|t| concurrency(size, t) >= concurrency(default, t))
+                        };
+                        assert!(derived >= default && derived <= 3344, "{case}");
+                        assert_eq!((derived - default) % step, 0, "{case}");
+                        assert!(derived == default || qualifies(derived), "{case}");
+                        let upper = 3344.min(frame.0.max(frame.1).next_multiple_of(step));
+                        for larger in (derived + step..=upper).step_by(step as usize) {
+                            assert!(!qualifies(larger), "{larger} qualifies: {case}");
+                        }
+                        assert!(derived >= previous, "fewer workers plan no smaller: {case}");
+                        previous = derived;
+                    }
+                    lowered |= options.device_derived_tile_size(frame, 3344, Some(32), bytes, held)
+                        < options.device_derived_tile_size(frame, 3344, None, bytes, held);
+                }
+            }
+        }
+        assert!(lowered, "32 workers lower the size in at least one case");
+
+        let large = (8192, 5464);
+        options.budget = HostBudget::explicit(64 * GIB);
+        let at = |options: &TileSchedulerOptions, device_tiles: &dyn Fn(u32) -> usize, cap| {
+            options.device_derived_tile_size(large, cap, None, tile_bytes(large), device_tiles)
+        };
+        let gib = device_tiles(large, GIB);
+        assert_eq!(at(&options, &gib, u32::MAX), 2624);
+        assert_eq!(at(&options, &gib, 1536), 1536, "the cap binds");
+        assert!(at(&options, &device_tiles(large, 12 * GIB), u32::MAX) > 2624);
+        assert_eq!(
+            at(&options, &|_| 1, u32::MAX),
+            default,
+            "a device that holds one tile keeps the default"
+        );
+        options.budget = HostBudget::explicit(1);
+        assert_eq!(
+            at(&options, &gib, u32::MAX),
+            default,
+            "two host tiles never fit"
+        );
     }
 
     #[test]

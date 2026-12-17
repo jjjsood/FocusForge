@@ -52,6 +52,7 @@ for the release number, for example `0.1.0`.
 | Any other 64-bit Intel/AMD Linux | `FocusForge-<version>-x86_64.AppImage` | One file that runs without installing |
 | Mac with Apple silicon (M1 and later) | `FocusForge-<version>-aarch64.dmg` | A disk image holding `FocusForge.app` |
 | Windows, 64-bit | `FocusForge-<version>-x86_64.msi` | An installer |
+| Windows, 64-bit, without installing | `FocusForge-<version>-x86_64-portable.zip` | A folder that runs from where you unpack it |
 
 > **Note:** A release lists only the files it was built with. Nothing in this
 > manual depends on how you installed.
@@ -124,6 +125,52 @@ path.
 > **Note:** If Windows SmartScreen stops the installer, choose
 > **More info**, then **Run anyway**.
 
+### Without installing
+
+`FocusForge-<version>-x86_64-portable.zip` needs no installation and no
+administrator rights. Unpack it anywhere you may write to; it holds one folder
+with `focusforge-gui.exe`, `focusforge-cli.exe`, `LICENSE` and `NOTICE`. Start
+`focusforge-gui.exe` from that folder, or call `focusforge-cli.exe` there.
+Settings, logs and working files are kept in your user profile unless you
+switch on portable mode. The ZIP adds no Start menu entry.
+
+> **Note:** If Windows SmartScreen stops a program on its first start, choose
+> **More info**, then **Run anyway**. A computer whose policy blocks programs
+> in user folders blocks these too.
+
+`winget` can fetch and unpack the ZIP for you once the community repository
+lists FocusForge. `winget install --id FocusForge.FocusForge -e` then installs
+the latest stable release for the current user without administrator rights and
+puts `focusforge-gui` and `focusforge-cli` on the path. Open a new terminal
+afterwards.
+
+#### Portable mode
+
+To keep everything in the unpacked folder, quit FocusForge and create an empty
+folder named `focusforge-data` next to `focusforge-gui.exe` and
+`focusforge-cli.exe`. From the next start both programs use it:
+
+| Folder | Holds |
+| --- | --- |
+| `focusforge-data\config` | `settings.toml`, capture profiles and the list of confirmed drivers |
+| `focusforge-data\data` | logs, crash reports and the window's working files |
+
+Your user profile is then neither read nor changed, so FocusForge starts with
+default settings. The **Storage** section of the settings window shows where
+each folder is. `--config-dir`, `FOCUSFORGE_CONFIG_DIR` and `FOCUSFORGE_DATA_DIR`
+still redirect what they redirect without portable mode. If the folder cannot be written,
+FocusForge starts anyway but cannot save settings, writes no log file and puts
+its working files in the Windows temporary folder.
+
+A newer version unpacks into a folder of its own. Copy `focusforge-data` into it
+to keep your settings. To bring over the settings from your user profile
+instead, copy the folder `%APPDATA%\focusforge\config` to
+`focusforge-data\config`.
+
+A copy installed with `winget` keeps using your user profile. In either mode
+`focusforge-cli` still puts its working files in a `.scratch` folder inside the
+folder you run it from, so run it from a folder you may write to.
+
 ## Machines without a GPU
 
 `focusforge-gui` tries GPU-backed graphics adapters first and falls back to a
@@ -152,6 +199,10 @@ run `focusforge-gui` in a terminal). The window opens with no project:
 
 *The window on its first start, ready for a stack.*
 
+The window appears in your system's language if that is English, German,
+French, Spanish or Italian, and in English otherwise. To change it, see
+[Appearance](guide/settings-window.md#appearance).
+
 From here, [Your first stack](guide/first-stack.md) walks you through opening
 your frames, fusing them and keeping the result.
 
@@ -160,11 +211,6 @@ whether a newer release exists, and tells you with a notification if there
 is one. Nothing is downloaded or installed. You can switch the check off, or
 run it yourself, in [Updates](guide/settings-window.md#updates); the command
 line has `focusforge-cli check-update`.
-
-> **Tip:** On Linux, when you start FocusForge from a launcher that shows a
-> busy cursor, the window tells the desktop as soon as it has appeared, so the
-> busy cursor ends right away. (It uses the startup token the launcher passes
-> in `DESKTOP_STARTUP_ID` or `XDG_ACTIVATION_TOKEN`.)
 
 ## For the command line
 

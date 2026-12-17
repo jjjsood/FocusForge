@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Clickable accent text: underlined under the pointer, reachable with Tab and
-// drawn with a 1 px accent ring while focused; Return or a click emits
-// `activated`.
+// drawn with the focus outline while focused; Return or a click emits
+// `activated`. `tooltip` shows after the pointer rests on it.
 
 import { Theme } from "../theme.slint";
+import { FFFocusOutline } from "ff_focus_outline.slint";
 import { FFRowText } from "ff_row_text.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFLinkText inherits Rectangle {
     in property <string> text: "";
+    // Empty shows nothing.
+    in property <string> tooltip: "";
     // Drawn without the pointer or the keyboard being there, as `FFToast`'s
     // own `hovered` and `focused` are.
     in property <bool> hovered: false;
@@ -50,12 +54,9 @@ export component FFLinkText inherits Rectangle {
         clicked => { root.activated(); }
     }
 
-    if root.ringed: Rectangle {
-        x: -2px;
-        y: -2px;
-        width: parent.width + 4px;
-        height: parent.height + 4px;
-        border-width: 1px;
-        border-color: Theme.accent-default;
+    if root.ringed: FFFocusOutline { }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

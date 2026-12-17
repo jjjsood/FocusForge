@@ -5,13 +5,18 @@ import { ShellGeometry } from "../geometry.slint";
 import { FFPressRipple } from "ff_press_ripple.slint";
 import { FFTooltip } from "ff_tooltip.slint";
 
+// A round button over a pane's corner that opens the pane in its own window.
 export component FFUndockControl inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> hovered: false;
     in property <bool> dock-back: false;
     callback triggered();
 
-    property <string> label: root.dock-back ? "Back to main window" : "Open in own window";
+    property <string> label: root.dock-back
+        ? @tr("Pane header, window button" => "Back to main window")
+        : @tr("Pane header, window button" => "Open in own window");
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: root.label;
 
     // 0 enabled, 1 disabled: the colours that differ fade along it.
     property <float> disabled-mix: !root.enabled ? 1.0 : 0.0;
@@ -20,9 +25,9 @@ export component FFUndockControl inherits Rectangle {
     width: ShellGeometry.undock-control-width;
     height: ShellGeometry.undock-control-height;
     property <color> enabled-fill: root.enabled && (root.hovered || area.has-hover)
-        ? Theme.surface-hover : Theme.surface-overlay;
+        ? Theme.surface-hover : Theme.pane-label-fill;
     background: root.enabled-fill.transparentize(0.5 * root.disabled-mix);
-    border-radius: Theme.radius-sm;
+    border-radius: Theme.radius-pill;
     accessible-role: button;
     accessible-label: root.label;
     accessible-enabled: root.enabled;
@@ -39,7 +44,7 @@ export component FFUndockControl inherits Rectangle {
         pressed-x: area.pressed-x;
         pressed-y: area.pressed-y;
         enabled: root.enabled;
-        radius: Theme.radius-sm;
+        radius: Theme.radius-pill;
     }
     Image {
         source: root.dock-back
@@ -49,7 +54,7 @@ export component FFUndockControl inherits Rectangle {
         width: Theme.icon-sm;
         height: Theme.icon-sm;
     }
-    Tooltip {
-        FFTooltip { text: root.label; }
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

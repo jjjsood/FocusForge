@@ -9,7 +9,7 @@ import { FFRowLabel } from "../../components/ff_row_label.slint";
 import { FFRowText } from "../../components/ff_row_text.slint";
 import { FFField } from "../../components/ff_field.slint";
 import { FFDivider } from "../../components/ff_divider.slint";
-import { FFIconButton } from "../../components/ff_icon_button.slint";
+import { FFFolderField } from "../../components/ff_folder_field.slint";
 import { FFStatusText } from "../../components/ff_status_text.slint";
 import { FFStepper } from "../../components/ff_stepper.slint";
 import { FFButton } from "../../components/ff_button.slint";
@@ -70,6 +70,10 @@ export component FFLiveSettingsPanel inherits Rectangle {
     min-height: 0px;
     // The position outlives the panel in the window; a new panel opens at the top.
     init => { Shell.live-settings-viewport-y = 0px; }
+    // A Flickable keeps its offset when it grows, even past its end.
+    function scroller-resized(height: length) {
+        scroller.content-y = max(scroller.content-y, min(0px, height - scroller.content-height));
+    }
 
     scroller := Flickable {
         width: 100%;
@@ -77,6 +81,7 @@ export component FFLiveSettingsPanel inherits Rectangle {
         content-y <=> Shell.live-settings-viewport-y;
         // Wrapped lines never widen the content.
         content-width: self.width;
+        changed height => { root.scroller-resized(self.height); }
 
         sections := VerticalLayout {
             padding-left: Theme.space-1;
@@ -87,7 +92,7 @@ export component FFLiveSettingsPanel inherits Rectangle {
             FFSectionHeading {
                 flat: true;
                 height: root.heading-height;
-                label: "RANGE";
+                label: @tr("Live settings, section heading" => "Range");
             }
             VerticalLayout {
                 spacing: Theme.space-2;
@@ -97,14 +102,14 @@ export component FFLiveSettingsPanel inherits Rectangle {
 
                     LabeledField {
                         width: root.column-width;
-                        label-text: "Start (mm)";
+                        label-text: @tr("Live settings, field label" => "Start (mm)");
                         text: Shell.live-settings.start.text;
                         invalid: Shell.live-settings.start.invalid;
                         edited(text) => { Shell.live-range-edited("start", text); }
                     }
                     LabeledField {
                         width: root.column-width;
-                        label-text: "End (mm)";
+                        label-text: @tr("Live settings, field label" => "End (mm)");
                         text: Shell.live-settings.end.text;
                         invalid: Shell.live-settings.end.invalid;
                         edited(text) => { Shell.live-range-edited("end", text); }
@@ -116,7 +121,7 @@ export component FFLiveSettingsPanel inherits Rectangle {
                     VerticalLayout {
                         width: root.column-width;
                         spacing: Theme.space-1;
-                        FFRowLabel { label-text: "Step (µm)"; }
+                        FFRowLabel { label-text: @tr("Live settings, field label" => "Step (µm)"); }
                         VerticalLayout {
                             spacing: ShellGeometry.violation-line-gap;
 
@@ -138,12 +143,13 @@ export component FFLiveSettingsPanel inherits Rectangle {
 
                     FFInsetCard {
                         open: root.search.open;
-                        opener-text: "Find range";
+                        opener-text: @tr("Find range card, opener button" => "Find range");
                         opener-icon: @image-url("../../../../../assets/icons/search.svg");
                         opener-enabled: root.search.available;
                         opener-width: root.column-width;
-                        title: "FIND RANGE";
-                        close-name: "Close Find range";
+                        opener-tooltip: @tr("Find range card, opener button tooltip" => "Sweep the rail and suggest Start and End from image sharpness");
+                        title: @tr("Find range card, title" => "Find range");
+                        close-name: @tr("Find range card, close button name" => "Close Find range");
                         opened => { Shell.live-find-range-opened(); }
                         closed => { Shell.live-find-range-closed(); }
 
@@ -152,7 +158,7 @@ export component FFLiveSettingsPanel inherits Rectangle {
 
                             LabeledField {
                                 width: (parent.width - parent.spacing) / 2;
-                                label-text: "From (mm)";
+                                label-text: @tr("Find range card, field label" => "From (mm)");
                                 surface: "raised";
                                 text: root.search.from.text;
                                 invalid: root.search.from.invalid;
@@ -160,7 +166,7 @@ export component FFLiveSettingsPanel inherits Rectangle {
                             }
                             LabeledField {
                                 width: (parent.width - parent.spacing) / 2;
-                                label-text: "To (mm)";
+                                label-text: @tr("Find range card, field label" => "To (mm)");
                                 surface: "raised";
                                 text: root.search.to.text;
                                 invalid: root.search.to.invalid;
@@ -172,7 +178,7 @@ export component FFLiveSettingsPanel inherits Rectangle {
 
                             LabeledField {
                                 width: (parent.width - parent.spacing) / 2;
-                                label-text: "Step (µm)";
+                                label-text: @tr("Find range card, field label" => "Step (µm)");
                                 surface: "raised";
                                 text: root.search.step.text;
                                 invalid: root.search.step.invalid;
@@ -187,11 +193,14 @@ export component FFLiveSettingsPanel inherits Rectangle {
                                     height: ShellGeometry.field-height;
                                     bordered: true;
                                     enabled: self.running || root.search.search-enabled;
-                                    text: self.running ? "Stop" : "Search";
+                                    text: self.running ? @tr("Find range card, button" => "Stop") : @tr("Find range card, button" => "Search");
                                     has-icon: true;
                                     icon-source: self.running
                                         ? @image-url("../../../../../assets/icons/square.svg")
                                         : @image-url("../../../../../assets/icons/search.svg");
+                                    tooltip: self.running
+                                        ? @tr("Find range card, search tooltip" => "End the sweep now")
+                                        : @tr("Find range card, search tooltip" => "Sweep the rail and look for sharp images");
                                     clicked => { Shell.live-search-pressed(self.running); }
                                 }
                             }
@@ -199,11 +208,16 @@ export component FFLiveSettingsPanel inherits Rectangle {
                         if root.search.swept != "": VerticalLayout {
                             spacing: Theme.space-1;
 
-                            HorizontalLayout {
-                                FFRowLabel { label-text: root.search.swept; }
+                            // The subject count sits beside the progress text, and under it
+                            // when the two do not fit side by side.
+                            progress := GridLayout {
+                                swept := FFRowLabel { row: 0; col: 0; label-text: root.search.swept; }
                                 if root.search.subject != "": FFStatusText {
+                                    property <bool> under: swept.preferred-width + self.preferred-width > progress.width;
+                                    row: self.under ? 1 : 0;
+                                    col: self.under ? 0 : 1;
                                     text: root.search.subject;
-                                    horizontal-alignment: right;
+                                    horizontal-alignment: self.under ? left : right;
                                 }
                             }
                             FFProgressBar {
@@ -212,20 +226,33 @@ export component FFLiveSettingsPanel inherits Rectangle {
                                 fraction: root.search.fraction;
                             }
                         }
-                        if root.search.proposal != "": HorizontalLayout {
-                            spacing: Theme.space-2;
+                        // "Use range" sits beside the proposal, and under it when the two
+                        // do not fit side by side.
+                        if root.search.proposal != "": proposed := GridLayout {
+                            property <bool> under: proposal.preferred-width + self.spacing-horizontal + use.preferred-width > self.width;
+                            spacing-horizontal: Theme.space-2;
+                            spacing-vertical: Theme.space-1;
 
-                            VerticalLayout {
+                            proposal := VerticalLayout {
+                                row: 0;
+                                col: 0;
                                 spacing: Theme.space-1;
-                                FFRowLabel { label-text: "Proposed range"; }
+                                FFRowLabel {
+                                    label-text: @tr("Find range card, label" => "Proposed range");
+                                    wrap-width: proposed.width;
+                                }
                                 FFRowText { text: root.search.proposal; }
                             }
                             VerticalLayout {
+                                row: proposed.under ? 1 : 0;
+                                col: proposed.under ? 0 : 1;
                                 alignment: center;
-                                FFButton {
+                                use := FFButton {
+                                    max-width: proposed.under ? self.preferred-width : 1000000px;
                                     height: ShellGeometry.field-height;
                                     bordered: true;
-                                    text: "Use range";
+                                    text: @tr("Find range card, button" => "Use range");
+                                    tooltip: @tr("Find range card, use tooltip" => "Set Start and End to the proposed values");
                                     clicked => { Shell.live-use-range-pressed(); }
                                 }
                             }
@@ -245,7 +272,7 @@ export component FFLiveSettingsPanel inherits Rectangle {
             }
 
             if root.turntable.shown: VerticalLayout {
-                SectionBreak { label: "TURNTABLE"; heading-height: root.heading-height; }
+                SectionBreak { label: @tr("Live settings, section heading" => "Turntable"); heading-height: root.heading-height; }
                 VerticalLayout {
                     spacing: Theme.space-2;
 
@@ -286,7 +313,7 @@ export component FFLiveSettingsPanel inherits Rectangle {
                         FFRowLabel {
                             width: root.column-width;
                             spacing: Theme.space-1;
-                            label-text: "Stacks at";
+                            label-text: @tr("Live settings, field label" => "Stacks at");
                             FFRowText {
                                 height: ShellGeometry.field-height;
                                 overflow: elide;
@@ -302,7 +329,7 @@ export component FFLiveSettingsPanel inherits Rectangle {
                 }
             }
 
-            SectionBreak { label: "TIMING"; heading-height: root.heading-height; }
+            SectionBreak { label: @tr("Live settings, section heading" => "Timing"); heading-height: root.heading-height; }
             VerticalLayout {
                 spacing: Theme.space-2;
 
@@ -330,49 +357,33 @@ export component FFLiveSettingsPanel inherits Rectangle {
                 }
             }
 
-            SectionBreak { label: "OUTPUT"; heading-height: root.heading-height; }
+            SectionBreak { label: @tr("Live settings, section heading" => "Output"); heading-height: root.heading-height; }
             VerticalLayout {
                 spacing: Theme.space-2;
 
                 VerticalLayout {
                     spacing: Theme.space-1;
 
-                    FFRowLabel { label-text: "Output folder"; }
-                    VerticalLayout {
-                        spacing: ShellGeometry.violation-line-gap;
-
-                        HorizontalLayout {
-                            spacing: Theme.space-2;
-
-                            FFField {
-                                editable: true;
-                                text: Shell.live-settings.output-folder;
-                                invalid: Shell.live-settings.output-folder-invalid;
-                                edited(text) => { Shell.live-output-folder-edited(text); }
-                            }
-                            FFIconButton {
-                                pad: (ShellGeometry.field-height - Theme.icon-md) / 2;
-                                icon: @image-url("../../../../../assets/icons/folder.svg");
-                                filled: true;
-                                name: "Choose output folder";
-                                triggered => { Shell.live-output-folder-requested(); }
-                            }
-                        }
-                        FFStatusText {
-                            height: ShellGeometry.violation-line-height;
-                            text: Shell.live-settings.output-folder-note;
-                        }
+                    FFRowLabel { label-text: @tr("Live settings, field label" => "Output folder"); }
+                    FFFolderField {
+                        text: Shell.live-settings.output-folder;
+                        tone: Shell.live-settings.output-folder-invalid ? "failure" : "neutral";
+                        status: Shell.live-settings.output-folder-note;
+                        choose-name: @tr("Live settings, button name" => "Choose output folder");
+                        edited(text) => { Shell.live-output-folder-edited(text); }
+                        choose-requested => { Shell.live-output-folder-requested(); }
                     }
                 }
                 VerticalLayout {
                     spacing: ShellGeometry.violation-line-gap;
 
-                    HorizontalLayout {
+                    reshoot-row := HorizontalLayout {
                         FFRowLabel {
                             alignment: center;
+                            wrap-width: max(0px, reshoot-row.width - reshoot-stepper.width - reshoot-row.spacing);
                             label-text: Shell.live-settings.reshoot-label;
                         }
-                        FFStepper {
+                        reshoot-stepper := FFStepper {
                             name: Shell.live-settings.reshoot-label;
                             text: Shell.live-settings.reshoot-text;
                             can-decrement: Shell.live-settings.reshoot-can-decrement;
@@ -384,19 +395,19 @@ export component FFLiveSettingsPanel inherits Rectangle {
                 }
             }
 
-            SectionBreak { label: "PREVIEW"; heading-height: root.heading-height; }
+            SectionBreak { label: @tr("Live settings, section heading" => "Preview"); heading-height: root.heading-height; }
             HorizontalLayout {
                 height: ShellGeometry.field-height;
 
                 FFRowLabel {
                     alignment: center;
-                    label-text: "Align frames";
+                    label-text: @tr("Live settings, field label" => "Align frames");
                 }
                 VerticalLayout {
                     alignment: center;
 
                     FFToggle {
-                        name: "Align frames";
+                        name: @tr("Live settings, switch name" => "Align frames");
                         on: Shell.live-settings.align-frames;
                         toggled => { Shell.live-align-frames-toggled(); }
                     }

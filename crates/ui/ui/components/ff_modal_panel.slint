@@ -10,7 +10,7 @@ import { FFIconButton } from "ff_icon_button.slint";
 
 // A dimmed area that takes the pointer from whatever it covers.
 component ModalScrim inherits Rectangle {
-    background: Theme.surface-canvas.with-alpha(0.6);
+    background: Theme.scrim-palette;
 
     TouchArea {
         scroll-event(e) => { accept }
@@ -21,6 +21,11 @@ export component FFModalPanel inherits FFAppear {
     in property <bool> modal-open: false;
     in property <length> panel-width: 480px;
     in property <length> panel-height: 300px;
+    // What the content needs; the panel is never smaller, whatever `panel-width`
+    // and `panel-height` say, and never larger than the window. It keeps its
+    // centre as it grows.
+    in property <length> min-panel-width: 0px;
+    in property <length> min-panel-height: 0px;
     // "none" | "warning" (a red top rule) | "caution" (an amber top rule).
     in property <string> tone-rule: "none";
     in property <bool> clip-panel: false;
@@ -31,6 +36,13 @@ export component FFModalPanel inherits FFAppear {
     // The width a title row keeps free so its text wraps before the control.
     out property <length> close-reserve: root.show-close ? Theme.icon-md + 2 * Theme.space-2 : 0px;
     callback close-requested();
+    // A key nothing inside the panel took.
+    callback panel-key-pressed(KeyEvent) -> EventResult;
+
+    // Parks the focus on the stop at the panel's end.
+    public function focus-end-stop() { wrap-on.focus(); }
+
+    private property <bool> wrapping: false;
 
     shown: root.modal-open;
     fade-out: true;
@@ -55,43 +67,95 @@ export component FFModalPanel inherits FFAppear {
     panel := Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: root.panel-width;
-        height: root.panel-height;
+        width: min(max(root.panel-width, root.min-panel-width), parent.width);
+        height: min(max(root.panel-height, root.min-panel-height), parent.height);
         background: Theme.surface-raised;
-        border-radius: Theme.radius-lg;
+        border-radius: Theme.radius-dialog;
         clip: root.clip-panel;
-        // Lifts the panel off the scrim -- the same recipe `FFLoadingPanel`
-        // and `FFImageRow`'s floating state use.
-        drop-shadow-color: Theme.surface-canvas.with-alpha(0.5);
-        drop-shadow-offset-y: Theme.space-1;
-        drop-shadow-blur: Theme.space-2;
+        border-width: 1px;
+        border-color: Theme.border-default;
 
-        if root.tone-rule == "warning": Rectangle {
-            x: 0;
+        // On the straight top edge only, clear of the rounded corners.
+        if root.tone-rule != "none": Rectangle {
+            x: Theme.radius-dialog;
             y: 0;
-            width: 100%;
+            width: parent.width - 2 * Theme.radius-dialog;
             height: 2px;
-            background: Theme.status-failure;
-        }
-        if root.tone-rule == "caution": Rectangle {
-            x: 0;
-            y: 0;
-            width: 100%;
-            height: 2px;
-            background: Theme.status-warning;
+            background: root.tone-rule == "warning" ? Theme.status-failure : Theme.status-warning;
         }
 
-        @children
+        // While the modal is open, Tab and Shift+Tab stay between the two
+        // end stops and wrap there.
+        keys := FocusScope {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            key-pressed(event) => { return root.panel-key-pressed(event); }
 
-        if root.show-close: FFIconButton {
-            // The glyph's right edge lines up with the content inset; the
-            // button is centred on a `Theme.icon-lg` row at that inset.
-            x: parent.width - Theme.space-4 - Theme.icon-md - self.pad;
-            y: Theme.space-4 + (Theme.icon-lg - self.height) / 2;
-            icon: @image-url("../../../../assets/icons/x.svg");
-            name: "Close dialog";
-            opacity: root.close-dimmed ? 0.5 : 1.0;
-            triggered => { root.close-requested(); }
+            // Shift+Tab past the first control parks on the end stop, so
+            // the next one reaches the last control.
+            FocusScope {
+                x: 0px;
+                y: 0px;
+                width: 0px;
+                height: 0px;
+                enabled: root.modal-open;
+                focus-gained(reason) => {
+                    if reason == FocusReason.tab-navigation {
+                        wrap-on.focus();
+                    }
+                }
+            }
+            // Never takes the focus: focusing it walks on to the first
+            // control after it.
+            head := FocusScope {
+                x: 0px;
+                y: 0px;
+                width: 0px;
+                height: 0px;
+                enabled: false;
+            }
+
+            @children
+
+            if root.show-close: FFIconButton {
+                // The glyph's right edge lines up with the content inset; the
+                // button is centred on a `Theme.icon-lg` row at that inset.
+                x: parent.width - Theme.space-4 - Theme.icon-md - self.pad;
+                y: Theme.space-4 + (Theme.icon-lg - self.height) / 2;
+                icon: @image-url("../../../../assets/icons/x.svg");
+                name: @tr("Dialog, close button" => "Close dialog");
+                tooltip: self.name;
+                opacity: root.close-dimmed ? 0.5 : 1.0;
+                triggered => { root.close-requested(); }
+            }
+
+            wrap-on := FocusScope {
+                x: 0px;
+                y: 0px;
+                width: 0px;
+                height: 0px;
+                enabled: root.modal-open;
+                focus-gained(reason) => {
+                    // With nothing to wrap to, the walk ends here again.
+                    if reason == FocusReason.tab-navigation && !root.wrapping {
+                        root.wrapping = true;
+                        head.focus();
+                        root.wrapping = false;
+                    }
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Tab && !event.modifiers.shift && !event.modifiers.control
+                        && !event.modifiers.alt && !event.modifiers.meta {
+                        head.focus();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
         }
     }
 }

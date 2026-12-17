@@ -3,8 +3,8 @@
 # Builds the installers and the command-line archives, assembles exactly the files a
 # release publishes, and on a version tag creates the GitHub Release.
 #
-# A pull request runs everything except the check-run gate and the publish job, so the
-# assemble step that decides the release contents is rehearsed before any tag exists.
+# A pull request runs everything except the check-run gate, the publish job and the winget
+# submission, so the release contents are rehearsed before any tag exists.
 name: Release
 
 on:
@@ -181,6 +181,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: tools/package-windows.ps1 -OutputDirectory target/distrib/native/windows
+      - name: Pack the portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python tools/release-assets.py portable-archive --gui target/x86_64-pc-windows-msvc/release/focusforge-gui.exe --cli target/x86_64-pc-windows-msvc/release/focusforge-cli.exe --version "$env:VERSION" --out dist
       - name: Upload package build diagnostics
         if: always() && runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -195,7 +199,7 @@ jobs:
       - name: Check native package
         if: runner.os == 'Windows'
         shell: pwsh
-        run: tools/check-package-windows.ps1 -Msi "target/distrib/native/windows/FocusForge-$env:VERSION-x86_64.msi"
+        run: tools/check-package-windows.ps1 -Msi "target/distrib/native/windows/FocusForge-$env:VERSION-x86_64.msi" -Portable "dist/FocusForge-$env:VERSION-x86_64-portable.zip"
       - name: Archive the command-line tool
         if: runner.os == 'macOS'
         run: |
@@ -228,6 +232,14 @@ jobs:
             .scratch/check-package-windows/*/smoke/logs/*.stderr
             .scratch/check-package-windows/*/smoke/logs/*.exit
             .scratch/check-package-windows/*/launch.png
+            .scratch/check-package-windows/*/portable/smoke/commands.log
+            .scratch/check-package-windows/*/portable/smoke/exit-status
+            .scratch/check-package-windows/*/portable/smoke/installed-cli.sha256
+            .scratch/check-package-windows/*/portable/smoke/source-os
+            .scratch/check-package-windows/*/portable/smoke/logs/*.stdout
+            .scratch/check-package-windows/*/portable/smoke/logs/*.stderr
+            .scratch/check-package-windows/*/portable/smoke/logs/*.exit
+            .scratch/check-package-windows/*/portable/launch.png
           include-hidden-files: true
           if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -244,7 +256,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # Decides the release contents. A pull request ends here.
+  # Decides the release contents.
   assemble:
     needs: [meta, package-linux, package-native]
     runs-on: ubuntu-24.04
@@ -276,6 +288,16 @@ jobs:
           cp .scratch/native-artifacts/FocusForge-"$VERSION"-aarch64.dmg .scratch/native-artifacts/FocusForge-"$VERSION"-x86_64.msi release-in/
       - name: Assemble the release
         run: python3 tools/release-assets.py assemble release-in --out release-assets --version "$VERSION" --repo "$GITHUB_REPOSITORY"
+      # Hashes the ZIP that is published. The manifest goes to winget, not into the release.
+      - name: Write the winget manifest
+        run: python3 tools/release-assets.py winget-manifest --zip "release-assets/files/FocusForge-$VERSION-x86_64-portable.zip" --version "$VERSION" --repo "$GITHUB_REPOSITORY" --out winget-manifest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: winget-manifest
+          path: winget-manifest/
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-assets
@@ -290,6 +312,64 @@ jobs:
           retention-days: 90
           overwrite: true
           if-no-files-found: error
+
+  # windows-2025 for winget. An unpublished version has no download yet, so the install
+  # uses a second manifest of the same ZIP served from this machine.
+  winget:
+    needs: [meta, assemble]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.10'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-assets
+          path: release-assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: winget-manifest
+          path: winget-manifest
+      - name: Validate the winget manifest
+        run: |
+          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { throw 'winget is not installed on this runner' }
+          winget --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          winget validate --manifest winget-manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install with winget and start both programs
+        run: |
+          winget settings --enable LocalManifestFiles
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/release-assets.py winget-manifest --zip "release-assets/files/FocusForge-$env:VERSION-x86_64-portable.zip" --version "$env:VERSION" --repo "$env:GITHUB_REPOSITORY" --out winget-local --base-url http://127.0.0.1:8765
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', 'release-assets/files' -PassThru
+          try {
+            winget install --manifest winget-local --accept-package-agreements --disable-interactivity
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Stop-Process -Id $server.Id
+          }
+          # winget changes the registry's Path, which this process does not see.
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          # The version line is followed by the licence notice.
+          $cli = @(focusforge-cli --version)
+          if ($LASTEXITCODE -ne 0 -or $cli[0] -notmatch "^focusforge-cli $([regex]::Escape($env:VERSION))( |$)") { throw "focusforge-cli --version: exit $LASTEXITCODE, printed '$cli'" }
+          # The pipe makes the shell wait for the window program. Start-Process would stop at
+          # the security prompt for a downloaded file.
+          focusforge-gui --version | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "focusforge-gui --version: exit $LASTEXITCODE" }
 
   publish:
     if: github.ref_type == 'tag'
@@ -313,3 +393,31 @@ jobs:
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)
           gh release create "$GITHUB_REF_NAME" release-assets/files/* --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "FocusForge $VERSION" --notes-file release-assets/notes.md "${flags[@]}"
+
+  # A stable release only: winget's community repository takes no release candidates.
+  winget-submit:
+    if: github.ref_type == 'tag' && needs.meta.outputs.prerelease == 'false'
+    needs: [meta, publish, winget]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    environment: winget
+    permissions: {}
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: winget-manifest
+          path: winget-manifest
+      - name: Submit to microsoft/winget-pkgs
+        shell: pwsh
+        env:
+          # wingetcreate reads the token from here; `--token` could put it in the log.
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
+        run: |
+          if (-not $env:WINGET_CREATE_GITHUB_TOKEN) { throw 'secret WINGET_CREATE_GITHUB_TOKEN is not set' }
+          Invoke-WebRequest -Uri https://github.com/microsoft/winget-create/releases/download/v1.28.1.0/wingetcreate.exe -OutFile wingetcreate.exe
+          $hash = (Get-FileHash wingetcreate.exe -Algorithm SHA256).Hash
+          if ($hash -ne '63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f27310413') { throw "wingetcreate.exe has the unexpected SHA-256 $hash" }
+          ./wingetcreate.exe submit --prtitle "New version: FocusForge.FocusForge $env:VERSION" --no-open winget-manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

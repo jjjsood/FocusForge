@@ -11,11 +11,15 @@ workspace = true
 [features]
 test-algorithms = []
 
+[[bench]]
+name = "warp"
+harness = false
+
 # A dev-dependency on this very crate, the documented way to switch a
 # feature on for a package's own test targets: `crates/core/tests/it/grouping.rs`
 # builds its capture-time trees with `io::test_frames`, which lives behind
 # `test-algorithms` (see that module for why it cannot be `#[cfg(test)]`).
-# Without this line every `cargo test -p focusforge-core --test grouping`
+# Without this line every `cargo test -p focusforge-core --test it`
 # would have to carry `--features test-algorithms` by hand.
 [dev-dependencies]
 focusforge-core = { path = ".", features = ["test-algorithms"] }
@@ -24,6 +28,8 @@ focusforge-core = { path = ".", features = ["test-algorithms"] }
 # subscriber.
 tracing-subscriber = "0.3.23"
 tempfile = "3"
+# Reads the expected splits beside the `fixtures/stack-detection` folders.
+toml = "1"
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 sha2 = "0.10"
 

@@ -6,6 +6,7 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFFloatingSurface } from "ff_floating_surface.slint";
 import { FFKeyCap } from "ff_key_cap.slint";
 
 export component FFSearchPalette inherits Rectangle {
@@ -22,6 +23,11 @@ export component FFSearchPalette inherits Rectangle {
     callback accepted();
     // A key the query row and the arrows leave unhandled.
     callback other-key-pressed(KeyEvent) -> EventResult;
+    // How far the placeholder, the empty line or the footer reaches past its room; 0 when each fits.
+    @testable out property <length> text-overflow: max(0px,
+        placeholder.x + placeholder.preferred-width - (esc.x - Theme.space-2),
+        ShellGeometry.search-palette-inset + empty-line.preferred-width - (panel.width - ShellGeometry.search-palette-inset),
+        ShellGeometry.search-palette-inset + footer-line.preferred-width - (panel.width - ShellGeometry.search-palette-inset));
 
     public function focus-query() { input.focus(); }
 
@@ -43,17 +49,11 @@ export component FFSearchPalette inherits Rectangle {
         }
         key-pressed(event) => { return root.other-key-pressed(event); }
 
-        panel := Rectangle {
+        panel := FFFloatingSurface {
             x: (parent.width - self.width) / 2;
             y: ShellGeometry.search-palette-top;
             width: ShellGeometry.search-palette-width;
             height: content.preferred-height;
-            background: Theme.surface-overlay;
-            border-width: 1px;
-            border-color: Theme.border-strong;
-            drop-shadow-color: Theme.shadow-floating-color;
-            drop-shadow-offset-y: Theme.shadow-floating-offset-y;
-            drop-shadow-blur: Theme.shadow-floating-blur;
 
             // A click on the panel stays on the panel.
             TouchArea { }
@@ -72,10 +72,11 @@ export component FFSearchPalette inherits Rectangle {
                         source: @image-url("../../../../assets/icons/search.svg");
                         colorize: Theme.text-muted;
                     }
-                    if input.text == "": Text {
+                    placeholder := Text {
                         x: ShellGeometry.search-palette-label-x;
                         height: parent.height;
-                        text: "Search tools";
+                        text: input.text == "" ? @tr("Search palette, input" => "Search tools") : "";
+                        visible: self.text != "";
                         color: Theme.text-muted;
                         font-size: Theme.text-emphasis.size;
                         font-weight: Theme.text-emphasis.weight;
@@ -90,7 +91,7 @@ export component FFSearchPalette inherits Rectangle {
                         font-weight: Theme.text-emphasis.weight;
                         vertical-alignment: center;
                         single-line: true;
-                        accessible-label: "Search tools";
+                        accessible-label: @tr("Search palette, input" => "Search tools");
 
                         edited => { root.edited(self.text); }
                         accepted => { root.accepted(); }
@@ -98,7 +99,7 @@ export component FFSearchPalette inherits Rectangle {
                     esc := FFKeyCap {
                         x: parent.width - self.width - ShellGeometry.search-palette-inset;
                         y: (parent.height - self.height) / 2;
-                        text: "Esc";
+                        text: @tr("keyboard key" => "Esc");
                     }
                     Rectangle {
                         y: parent.height - 1px;
@@ -106,8 +107,9 @@ export component FFSearchPalette inherits Rectangle {
                         background: Theme.border-strong;
                     }
                 }
-                if root.empty-text != "": Rectangle {
-                    height: ShellGeometry.search-empty-body;
+                Rectangle {
+                    height: root.empty-text != "" ? ShellGeometry.search-empty-body : 0px;
+                    visible: root.empty-text != "";
 
                     empty-line := Text {
                         x: ShellGeometry.search-palette-inset;
@@ -120,8 +122,9 @@ export component FFSearchPalette inherits Rectangle {
                     }
                 }
                 @children
-                if root.footer-text != "": Rectangle {
-                    height: ShellGeometry.search-footer;
+                Rectangle {
+                    height: root.footer-text != "" ? ShellGeometry.search-footer : 0px;
+                    visible: root.footer-text != "";
 
                     Rectangle {
                         y: 0px;

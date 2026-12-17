@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// A folder input: a text field, the choose-folder icon and an optional status
+// line that `show-undo` ends with an `Undo` link. It forwards, holding no logic.
+
+import { Theme } from "../theme.slint";
+import { FFTextField } from "ff_text_field.slint";
+import { FFIconButton } from "ff_icon_button.slint";
+import { FFStatusText } from "ff_status_text.slint";
+import { FFLinkText } from "ff_link_text.slint";
+
+export component FFFolderField inherits VerticalLayout {
+    in property <string> text: "";
+    in property <bool> enabled: true;
+    // The field's border: "neutral" | "warning" | "failure".
+    in property <string> tone: "neutral";
+    // Drawn with the focus outline without the input holding focus.
+    in property <bool> focused: false;
+    // The icon's accessible name and tooltip.
+    in property <string> choose-name: "";
+    // Empty hides the line.
+    in property <string> status: "";
+    // FFStatusText's tones.
+    in property <string> status-tone: "none";
+    in property <bool> show-undo: false;
+    in property <string> undo-tooltip: @tr("Folder field, undo tooltip" => "Keep using the current folder");
+    callback edited(string);
+    // Enter, or the field losing focus.
+    callback committed();
+    callback choose-requested();
+    callback undo();
+
+    // Shows `text` as the caller pushed it, over whatever was typed.
+    public function take-pushed-text() {
+        field.take-pushed-text();
+    }
+
+    spacing: Theme.space-1;
+    horizontal-stretch: 1;
+
+    HorizontalLayout {
+        spacing: Theme.space-1;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            field := FFTextField {
+                y: (parent.height - self.height) / 2;
+                field-width: parent.width;
+                text: root.text;
+                enabled: root.enabled;
+                tone: root.tone;
+                focused: root.focused;
+                edited(text) => { root.edited(text); }
+                committed => { root.committed(); }
+            }
+        }
+        FFIconButton {
+            icon: @image-url("../../../../assets/icons/folder-open.svg");
+            glyph-size: Theme.icon-sm;
+            enabled: root.enabled;
+            name: root.choose-name;
+            tooltip: self.name;
+            triggered => { root.choose-requested(); }
+        }
+    }
+
+    if root.status != "": HorizontalLayout {
+        alignment: start;
+        spacing: Theme.space-1;
+
+        FFStatusText {
+            text: root.status;
+            tone: root.status-tone;
+            wrap: word-wrap;
+            min-height: 18px;
+        }
+        if root.show-undo: VerticalLayout {
+            alignment: end;
+            FFLinkText {
+                text: @tr("Folder field, link" => "Undo");
+                tooltip: root.undo-tooltip;
+                min-height: 18px;
+                activated => { root.undo(); }
+            }
+        }
+    }
+
+    changed text => { field.take-pushed-text(); }
+}

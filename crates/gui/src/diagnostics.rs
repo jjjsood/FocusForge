@@ -9,6 +9,8 @@
 
 use std::cell::RefCell;
 
+use crate::texts::Text;
+
 /// The one re-export of `focusforge_core::timing` outside this module --
 /// every other GUI file reaches it through `crate::diagnostics`, never
 /// `focusforge_core` directly (`crates/gui/tests/it/shell.rs`'s
@@ -24,12 +26,12 @@ thread_local! {
     static INPUT_TRACE: RefCell<InputTrace> = RefCell::new(InputTrace::default());
 }
 
-/// One row of the file list: a name, its value column already rendered as
-/// text, and whether it carries unredacted binary content.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// One row of the file list: a name, its value column, and whether it carries
+/// unredacted binary content.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticsEntryView {
     pub name: String,
-    pub value: String,
+    pub value: Text,
     pub not_redacted: bool,
 }
 
@@ -68,17 +70,17 @@ pub enum DiagnosticsStatus {
 
 /// Everything the diagnostics panel shows, built fresh on every change so
 /// the panel never carries state of its own.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiagnosticsView {
     pub entries: Vec<DiagnosticsEntryView>,
     /// Present exactly when the manifest found neither a log nor crash
     /// evidence to collect.
-    pub note: Option<String>,
+    pub note: Option<Text>,
     pub include_minidumps: bool,
     pub destination: String,
     pub status: DiagnosticsStatus,
-    pub message: String,
-    pub primary_label: String,
+    pub message: Text,
+    pub primary_label: Text,
     /// Set while a write is in flight, disabling every control.
     pub busy: bool,
     /// Set while no scan has completed yet, or a rescan is in flight,

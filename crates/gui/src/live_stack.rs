@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use focusforge_capture::AxisCapabilities;
 use focusforge_capture::coverage::FocusGap;
-use focusforge_capture::reshoot::{self, RESHOOT_PARAMS};
+use focusforge_capture::reshoot::{self, PassReport, RESHOOT_PARAMS};
 use focusforge_capture::run_folder::{RunScan, UnfinishedRun};
 use focusforge_capture::search::NoRange;
 use focusforge_capture::second_axis::{
@@ -42,17 +42,11 @@ use crate::rig::{
     SweepState,
 };
 use crate::settings_panel::violation_text;
+use crate::texts::{Text, TextKey};
 use crate::viewport::{PaneDraw, PaneRect, Viewport};
 
 /// The tab strip title of the Live stack tab.
-pub(crate) const TAB_TITLE: &str = "Live stack";
-
-/// The bottom bar's stage word, with no run to report, while a capture can
-/// start.
-const READY: &str = "Ready";
-
-/// The same while none can start.
-const NOT_READY: &str = "Not ready";
+pub(crate) const TAB_TITLE: TextKey = TextKey::LiveStackTitle;
 
 /// The TIMING fields, in display order.
 const TIMING_IDS: [&str; 3] = ["settle_s", "post_shot_s", "frame_timeout_s"];
@@ -78,9 +72,9 @@ pub struct RangeFieldView {
 /// The Find range row and its search card.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FindRangeView {
-    /// Why the row is greyed: the connected rig has no frame source; empty
+    /// Why the row is greyed: the connected rig has no frame source; `None`
     /// otherwise.
-    pub refusal: String,
+    pub refusal: Option<Text>,
     /// The connected rig has a frame source: the row takes input.
     pub available: bool,
     /// The card stands in the row's place: it was opened, and the rig can
@@ -93,17 +87,17 @@ pub struct FindRangeView {
     pub step: RangeFieldView,
     /// All three fields parse and the connected rig is free to sweep.
     pub search_enabled: bool,
-    /// `Searching <k> of <n>`; empty while idle, and for a sweep refused before it
-    /// had positions.
-    pub swept: String,
+    /// `Searching <k> of <n>`; `None` while idle, and for a sweep refused before
+    /// it had positions.
+    pub swept: Option<Text>,
     /// `k / n`.
     pub fraction: f32,
-    /// `subject in <m> positions`; empty unless a range is proposed.
-    pub subject: String,
+    /// `subject in <m> positions`; `None` unless a range is proposed.
+    pub subject: Option<Text>,
     /// `<a> → <b> mm`, in sweep direction; empty unless a range is proposed.
     pub proposal: String,
     /// Why the sweep was refused, failed or proposes no range.
-    pub error: String,
+    pub error: Option<Text>,
 }
 
 /// One TURNTABLE field.
@@ -119,8 +113,8 @@ pub struct TurntableFieldView {
 /// The TURNTABLE section.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurntableView {
-    /// `Unit <unit> · travel <lo> to <hi>`.
-    pub caption: String,
+    /// `Travel <lo> to <hi> <unit>`, or that the travel is unknown.
+    pub caption: Text,
     /// The unit name the second axis reports.
     pub unit: String,
     /// Start, step and positions.
@@ -128,20 +122,21 @@ pub struct TurntableView {
     /// Up to four second-axis values, otherwise `<first> … <last> <unit>`;
     /// empty for a count of 0.
     pub stacks_at: String,
-    /// Why an entry or the plan is refused; empty otherwise.
-    pub error: String,
+    /// Why an entry or the plan is refused; `None` otherwise.
+    pub error: Option<Text>,
     /// How many stacks the plan shoots; `None` for a count of 0 or a refusal.
     pub stacks: Option<u32>,
 }
 
-/// The info panel under the rig header.
+/// The rig status block at the bottom of the dock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InfoView {
     /// `0.000 mm`; `— mm` while no rig is connected or the read failed. While
     /// the rail moves it is the position read before the move.
     pub position: String,
-    /// `estimated` for a rail that counts its steps; empty otherwise.
-    pub chip: &'static str,
+    /// `Counted` for a rail that counts its steps, empty words for one that
+    /// reports its position; `None` without a rig.
+    pub chip: Option<Text>,
     pub connected: bool,
     /// `<n>`, or `<m> × <n>` with a second-axis plan of `m` stacks.
     pub frames: String,
@@ -150,19 +145,19 @@ pub struct InfoView {
     /// `|End − Start|` as `0.000 mm`; `— mm` until both parse.
     pub depth_range: String,
     /// Why the plan has no frames: an empty or invalid entry, or an end
-    /// outside the rig's reported travel; empty while it has frames.
-    pub plan_error: String,
+    /// outside the rig's reported travel; `None` while it has frames.
+    pub plan_error: Option<Text>,
 }
 
-/// Everything the Settings tab, the toolbar and the NEXT RUN card show.
+/// Everything the Settings tab, the toolbar and the Next run card show.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveSettingsView {
     pub start: RangeFieldView,
     pub end: RangeFieldView,
     pub step: RangeFieldView,
-    /// The muted line under Step; empty unless the connected rig reports no
+    /// The muted line under Step; `None` unless the connected rig reports no
     /// travel.
-    pub step_caption: String,
+    pub step_caption: Option<Text>,
     pub info: InfoView,
     pub find_range: FindRangeView,
     /// `None` unless the connected rig reports a second axis.
@@ -178,12 +173,12 @@ pub struct LiveSettingsView {
     /// The output folder's path as chosen or typed.
     pub output_folder: String,
     /// Why no capture can save into it; `None` when one can.
-    pub output_folder_refusal: Option<&'static str>,
+    pub output_folder_refusal: Option<Text>,
     /// A capture can save into it and it does not exist yet.
     pub output_folder_missing: bool,
-    /// NEXT RUN as (label, value); empty while no rig is connected and the
+    /// Next run as (label, value); empty while no rig is connected and the
     /// range is not valid.
-    pub summary: Vec<(String, String)>,
+    pub summary: Vec<(Text, Text)>,
 }
 
 /// The Live stack tab's per-shoot state.
@@ -221,7 +216,7 @@ pub struct LiveStack {
     goto_refused: Vec<(RangeField, (i64, i64))>,
     /// The latest refusal on the bar's row, with its travel; a later move
     /// replaces it.
-    goto_refusal: Option<(String, (i64, i64))>,
+    goto_refusal: Option<(Text, (i64, i64))>,
     /// The last move the bar sent.
     jog_motion: Option<JogMotion>,
     /// Stop was pressed during the last move.
@@ -291,8 +286,8 @@ impl LiveStack {
             let mut notice = Notification::new(
                 Kind::Warning,
                 Source::Run,
-                "A frame could not be aligned",
-                "The preview shows it unaligned. The final stack aligns it again.",
+                Text::new(TextKey::PreviewFrameNotAligned),
+                Text::new(TextKey::PreviewShowsUnaligned),
             );
             notice.frame = Some(frame.into_owned());
             notices.push(notice);
@@ -302,12 +297,12 @@ impl LiveStack {
             notices.push(Notification::new(
                 Kind::Warning,
                 Source::Run,
-                "Preview is slower now",
-                "The graphics card stopped responding. The capture goes on.",
+                Text::new(TextKey::PreviewSlower),
+                Text::new(TextKey::GraphicsCardStopped),
             ));
         }
         for notice in &mut notices {
-            notice.project_title = Some(TAB_TITLE.to_string());
+            notice.project_title = Some(Text::new(TAB_TITLE));
         }
         notices
     }
@@ -365,7 +360,7 @@ impl LiveStack {
                     anchor,
                     top: 0.0,
                     number: index + 1,
-                    words: gap_words(gap, "to"),
+                    words: gap_words(gap, true),
                 });
             }
         }
@@ -512,17 +507,17 @@ pub struct GapLabel {
     pub top: f32,
     /// The gap's place in the report, from 1.
     pub number: usize,
-    pub words: String,
+    pub words: Text,
 }
 
 /// What the capture run has shot of its current stack.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FrameList {
-    /// `n of N frames` of a run still short of its end, `n frames` of a
-    /// finished one.
-    pub header: String,
-    /// The pass under way, or the last frame's.
-    pub note: String,
+    /// `n of N` of a run still short of its end, `n` of a finished one.
+    pub count: Text,
+    /// `Pass p`: the pass under way, or the last frame's; none before the
+    /// first shot.
+    pub note: Option<Text>,
     /// In shot order.
     pub rows: Vec<FrameRow>,
 }
@@ -530,13 +525,16 @@ pub struct FrameList {
 /// One shot of the list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameRow {
-    pub name: String,
+    pub name: Text,
     /// The rail position the shot reported.
     pub rail: String,
+    /// The shot's palette colour along the planned frames.
+    pub color: [u8; 3],
     /// One per gap of the latest check that this position ends.
     pub flags: Vec<GapFlag>,
-    /// Why the preview shows the frame unaligned; empty for any other frame.
-    pub warning: String,
+    /// Why no frame arrived, or that the preview shows it unaligned; none for
+    /// any other frame.
+    pub warning: Option<Text>,
 }
 
 /// The number and colour of one gap.
@@ -551,41 +549,37 @@ pub struct GapFlag {
 /// the run ended with.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RunCard {
-    pub heading: &'static str,
+    pub heading: Option<Text>,
     /// `""`, `"check"` or `"flag"`.
     pub icon: &'static str,
-    pub title: String,
+    pub title: Option<Text>,
     /// The title reports progress.
     pub progress: bool,
     /// A finished plan's line per position, over `lines`, in a scroll area of
     /// their own.
-    pub positions: Vec<String>,
+    pub positions: Vec<Text>,
     /// Paragraphs over the rows.
-    pub lines: Vec<String>,
+    pub lines: Vec<Text>,
     pub rows: Vec<CardRow>,
     /// How many of `rows` show without scrolling.
     pub rows_shown: usize,
     /// Paragraphs under the rows.
-    pub closing: Vec<String>,
+    pub closing: Vec<Text>,
 }
 
 /// A one-line row of a run card.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CardRow {
     /// Names the plan position whose open gaps follow.
-    Heading(String),
+    Heading(Text),
     /// Why one of the gaps above cannot be shot.
-    Note(String),
+    Note(Text),
     /// An open gap: its number and colour, and its rail interval.
-    Gap { flag: GapFlag, range: String },
+    Gap { flag: GapFlag, range: Text },
 }
 
 /// Gap rows a card shows before it scrolls.
 const CARD_GAPS: usize = 4;
-
-const RESUME_NOTE: &str = "Resume shoots only what is missing.";
-
-const NOTHING_RESHOT: &str = "Re-shoot was off.";
 
 /// `run`'s card; `None` before a run, in a single stack's main pass and once a
 /// setting changed after the run. A stopped or failed run's card names Resume
@@ -602,21 +596,90 @@ pub(crate) fn run_card(run: &CaptureRun, resumable: bool) -> Option<RunCard> {
     }
 }
 
+/// The rail positions in millimetres, comma-separated.
+fn positions_mm(positions_nm: &[i64]) -> String {
+    let at: Vec<_> = positions_nm
+        .iter()
+        .map(|&nm| reshoot::exact_mm(nm))
+        .collect();
+    at.join(", ")
+}
+
+/// A re-shoot pass in words: what its check found, then what the pass shot.
+/// A check that only missed frames says nothing about gaps.
+fn pass_text(report: &PassReport) -> Text {
+    let found = report.gaps.len();
+    let missed = report.missing_nm.len();
+    let gaps = (found > 0 || missed == 0).then(|| Text::new(TextKey::LivePassGaps).count(found));
+    let found = match (gaps, missed) {
+        (Some(gaps), 0) => gaps,
+        (Some(gaps), n) => Text::new(TextKey::LivePassGapsMissing).text(gaps).count(n),
+        (None, n) => Text::new(TextKey::LivePassMissing).count(n),
+    };
+    let pass = |key| Text::new(key).value(report.pass.to_string()).text(found);
+    if report.targets_nm.is_empty() {
+        pass(TextKey::LivePassNothingToShoot)
+    } else {
+        pass(TextKey::LivePassReshot).value(positions_mm(&report.targets_nm))
+    }
+}
+
+/// How the coverage check ended, in words.
+fn verdict_text(coverage: &reshoot::Coverage) -> Text {
+    if coverage.complete() {
+        return Text::new(if coverage.passes.is_empty() {
+            TextKey::LiveNoGaps
+        } else if coverage.passes.iter().all(|pass| pass.gaps.is_empty()) {
+            TextKey::LiveAllFrames
+        } else {
+            TextKey::LiveGapsClosed
+        });
+    }
+    let shot = coverage
+        .passes
+        .iter()
+        .filter(|pass| !pass.targets_nm.is_empty())
+        .count();
+    match coverage.missing_nm.len() {
+        0 => Text::new(TextKey::LiveGapsRemainAfter).count(shot),
+        n => {
+            let after = Text::new(TextKey::LiveAfterPasses).count(shot);
+            let key = if coverage.remaining.is_empty() {
+                TextKey::LivePositionsMissing
+            } else {
+                TextKey::LiveGapsRemainMissing
+            };
+            Text::new(key).text(after).count(n)
+        }
+    }
+}
+
+/// The positions still without a frame; `None` when there is none.
+fn missing_text(coverage: &reshoot::Coverage) -> Option<Text> {
+    (!coverage.missing_nm.is_empty())
+        .then(|| Text::new(TextKey::LiveStillMissing).value(positions_mm(&coverage.missing_nm)))
+}
+
 fn progress_card(run: &CaptureRun) -> Option<RunCard> {
     if let (Some(_), Some(report)) = (run.reshoot_pass(), &run.report) {
         return Some(RunCard {
-            heading: "RE-SHOOT",
+            heading: Some(Text::new(TextKey::Reshoot)),
             icon: "flag",
-            title: report.lines().swap_remove(0),
+            title: Some(pass_text(report)),
             progress: true,
             ..RunCard::default()
         });
     }
     let (index, count) = run.position?;
     let (value, unit) = &run.axis_value;
+    let title = Text::new(TextKey::LiveStackAt)
+        .value((index + 1).to_string())
+        .value(count.to_string())
+        .value(value.to_string())
+        .value(unit);
     Some(RunCard {
-        heading: "TURNTABLE",
-        title: format!("Stack {} of {count}: {value} {unit}", index + 1),
+        heading: Some(Text::new(TextKey::Turntable)),
+        title: Some(title),
         ..RunCard::default()
     })
 }
@@ -625,20 +688,28 @@ fn progress_card(run: &CaptureRun) -> Option<RunCard> {
 fn kept_card(run: &CaptureRun, resumable: bool) -> RunCard {
     let (kept, planned) =
         plan_frames(run).unwrap_or_else(|| (run.shots.len(), planned_frames(run)));
+    let title = Text::new(TextKey::LiveFramesKept)
+        .value(kept.to_string())
+        .count(planned);
     RunCard {
-        heading: "LAST RUN",
-        title: format!("{kept} of {planned} frames kept"),
+        heading: Some(Text::new(TextKey::LiveLastRun)),
+        title: Some(title),
         lines: resumable
-            .then(|| RESUME_NOTE.to_string())
+            .then(|| Text::new(TextKey::LiveResumeNote))
             .into_iter()
             .collect(),
         ..RunCard::default()
     }
 }
 
+/// That gap `number` is too narrow for the rail to shoot into.
+fn too_narrow_note(number: usize) -> Text {
+    Text::new(TextKey::LiveGapTooNarrow).value(number.to_string())
+}
+
 fn finished_card(run: &CaptureRun) -> RunCard {
     let mut card = RunCard {
-        heading: "LAST RUN",
+        heading: Some(Text::new(TextKey::LiveLastRun)),
         ..RunCard::default()
     };
     // Whether a check left gaps open that no pass was allowed to shoot.
@@ -658,51 +729,52 @@ fn finished_card(run: &CaptureRun) -> RunCard {
                     (report.pass > 1, *flagged, &report.gaps[..], missing)
                 }),
             };
-            let (word, gaps, missing) = match check {
-                None => ("completed".to_string(), &[][..], 0),
+            let (outcome, gaps, missing) = match check {
+                None => (TextKey::LiveStackCompleted, &[][..], 0),
                 Some((reshot, flagged, gaps, missing)) => {
-                    let word =
-                        position_words(run.passes, reshot, flagged, !gaps.is_empty(), missing);
-                    (word, gaps, missing)
+                    let open = !gaps.is_empty();
+                    let outcome = position_outcome(run.passes, reshot, flagged, open, missing);
+                    (outcome, gaps, missing)
                 }
             };
             unshot |= run.passes == 0 && (!gaps.is_empty() || missing > 0);
-            card.positions
-                .push(format!("Stack {} of {count}: {word}", index + 1));
+            let number = (index + 1).to_string();
+            let line = Text::new(outcome)
+                .value(number.as_str())
+                .value(count.to_string())
+                .count(missing);
+            card.positions.push(line);
             if !gaps.is_empty() {
-                let heading = format!("Stack {}", index + 1);
+                let heading = Text::new(TextKey::LiveStackHeading).value(number);
                 card.rows.push(CardRow::Heading(heading));
                 card.rows.extend(gap_rows(gaps));
-                let notes = too_narrow(gaps, run.min_step_nm)
-                    .map(|n| CardRow::Note(format!("Gap {n} is too narrow to re-shoot")));
+                let notes =
+                    too_narrow(gaps, run.min_step_nm).map(|n| CardRow::Note(too_narrow_note(n)));
                 card.rows.extend(notes);
             }
         }
     } else if let Some((_, _, outcome)) = run.stacks.first() {
-        card.closing
-            .push(format!("{} shots done", outcome.summary.total));
+        let done = Text::new(TextKey::LiveShotsDone).count(outcome.summary.total);
+        card.closing.push(done);
         if let Some(coverage) = &outcome.coverage {
             let open = !coverage.remaining.is_empty();
-            let missing = coverage.missing_line();
+            let missing = missing_text(coverage);
             unshot = run.passes == 0 && !coverage.complete();
             card.icon = if coverage.complete() { "check" } else { "flag" };
             let none_shot = coverage
                 .passes
                 .iter()
                 .all(|pass| pass.targets_nm.is_empty());
-            card.title = if missing.is_some() {
-                coverage.verdict()
-            } else if unshot {
-                "Focus gaps found".to_string()
-            } else if open && none_shot {
-                "focus gaps remain".to_string()
+            card.title = Some(if missing.is_none() && unshot {
+                Text::new(TextKey::LiveGapsFound)
+            } else if missing.is_none() && open && none_shot {
+                Text::new(TextKey::LiveGapsRemain)
             } else {
-                coverage.verdict()
-            };
+                verdict_text(coverage)
+            });
             if let Some(pass) = coverage.passes.last() {
-                card.closing.push(pass.lines().swap_remove(0));
-                let notes = too_narrow(&coverage.remaining, run.min_step_nm)
-                    .map(|n| format!("Gap {n} is too narrow to re-shoot"));
+                card.closing.push(pass_text(pass));
+                let notes = too_narrow(&coverage.remaining, run.min_step_nm).map(too_narrow_note);
                 card.closing.extend(notes);
             }
             card.closing.extend(missing);
@@ -710,7 +782,7 @@ fn finished_card(run: &CaptureRun) -> RunCard {
         }
     }
     if unshot {
-        card.lines.push(NOTHING_RESHOT.to_string());
+        card.lines.push(Text::new(TextKey::LiveNothingReshot));
     }
     let fourth_gap = card
         .rows
@@ -724,16 +796,21 @@ fn finished_card(run: &CaptureRun) -> RunCard {
 
 /// How one position of a second-axis plan ended, with `passes` re-shoot passes
 /// allowed; short enough for a one-line card row.
-fn position_words(passes: u32, reshot: bool, flagged: bool, open: bool, missing: usize) -> String {
+fn position_outcome(
+    passes: u32,
+    reshot: bool,
+    flagged: bool,
+    open: bool,
+    missing: usize,
+) -> TextKey {
     match (open, missing) {
-        (true, 0) if passes == 0 => "gaps reported".to_string(),
-        (true, 0) => "gaps remain".to_string(),
-        (true, n) => format!("gaps, {n} missing"),
-        (false, 0) if !reshot => "no focus gaps".to_string(),
-        (false, 0) if flagged => "gaps closed".to_string(),
-        (false, 0) => "all frames".to_string(),
-        (false, 1) => "1 frame missing".to_string(),
-        (false, n) => format!("{n} frames missing"),
+        (true, 0) if passes == 0 => TextKey::LiveStackGapsReported,
+        (true, 0) => TextKey::LiveStackGapsRemain,
+        (true, _) => TextKey::LiveStackGapsMissing,
+        (false, 0) if !reshot => TextKey::LiveStackNoGaps,
+        (false, 0) if flagged => TextKey::LiveStackGapsClosed,
+        (false, 0) => TextKey::LiveStackAllFrames,
+        (false, _) => TextKey::LiveStackFramesMissing,
     }
 }
 
@@ -757,7 +834,7 @@ fn gap_rows(gaps: &[FocusGap]) -> impl Iterator<Item = CardRow> + '_ {
             number: index + 1,
             color: gap_color(index, gaps.len()),
         },
-        range: gap_words(gap, "\u{2013}"),
+        range: gap_words(gap, false),
     })
 }
 
@@ -794,6 +871,7 @@ pub(crate) fn frame_list(
     diverged: impl Fn(&str) -> Option<DivergenceReason>,
 ) -> FrameList {
     let gaps = run.report.as_ref().map_or(&[][..], |report| &report.gaps);
+    let planned = planned_frames(run);
     let rows: Vec<FrameRow> = run
         .shots
         .iter()
@@ -809,36 +887,38 @@ pub(crate) fn frame_list(
                     color: gap_color(index, gaps.len()),
                 })
                 .collect();
-            let unnamed = || format!("shot {}", index + 1);
+            let unnamed = || Text::new(TextKey::LiveShotName).value((index + 1).to_string());
             let unaligned = || {
                 shot.frame
                     .as_deref()
                     .and_then(&diverged)
-                    .map(|_| "Not aligned in the preview".to_string())
+                    .map(|_| Text::new(TextKey::LiveNotAligned))
             };
             let warning = run
                 .missed
                 .get(&index)
-                .map(|detail| format!("No frame arrived: {detail}"))
-                .or_else(unaligned)
-                .unwrap_or_default();
+                .map(|detail| Text::new(TextKey::LiveNoFrameArrived).value(detail))
+                .or_else(unaligned);
             FrameRow {
-                name: shot.frame.clone().unwrap_or_else(unnamed),
+                name: shot.frame.as_deref().map_or_else(unnamed, Text::plain),
                 rail: format!("{} mm", millimetres(shot.reported_nm as f64 / 1_000_000.0)),
+                color: crate::job::source_color(index as u16, planned as u32),
                 flags,
                 warning,
             }
         })
         .collect();
     let shot = run.shots.len();
-    let header = if run.state == CaptureState::Finished {
-        format!("{shot} {}", if shot == 1 { "frame" } else { "frames" })
+    let count = if run.state == CaptureState::Finished {
+        Text::plain(shot.to_string())
     } else {
-        format!("{shot} of {} frames", planned_frames(run))
+        Text::new(TextKey::StepOf)
+            .value(shot.to_string())
+            .value(planned.to_string())
     };
     let pass = run.reshoot_pass().or_else(|| Some(run.shots.last()?.pass));
-    let note = pass.map_or_else(String::new, |pass| format!("pass {pass}"));
-    FrameList { header, note, rows }
+    let note = pass.map(|pass| Text::new(TextKey::LivePass).value(pass.to_string()));
+    FrameList { count, note, rows }
 }
 
 /// A gap label chip's height, as the pane draws it.
@@ -855,10 +935,16 @@ const PANE_LABEL_BOTTOM: f32 = 32.0;
 fn place_chips(labels: &mut [GapLabel], pane_width: f32) {
     let mut placed: Vec<(f32, f32, f32)> = Vec::new();
     for label in labels {
-        // The width is estimated at 7 px a character, which errs wide, so a
-        // chip moves down rather than overlaps.
+        // The width is estimated at 7 px a character of the English words,
+        // which errs wide, so a chip moves down rather than overlaps.
         let digits = label.number.to_string().len();
-        let width = 28.0 + 7.0 * (digits + label.words.chars().count()) as f32;
+        let fixed = if label.words.key == TextKey::LiveGapFrames {
+            "frames  to ".len()
+        } else {
+            " to  mm".len()
+        };
+        let values = label.words.values.iter().map(|value| value.chars().count());
+        let width = 28.0 + 7.0 * (digits + fixed + values.sum::<usize>()) as f32;
         let (x, y, ..) = label.anchor.rect;
         let left = x.min(pane_width - width - CHIP_EDGE).max(CHIP_EDGE);
         let mut top = (y - CHIP_HEIGHT - CHIP_GAP).max(PANE_LABEL_BOTTOM + CHIP_GAP);
@@ -899,12 +985,20 @@ fn mapped_bounds(map: &Transform, cell: Rect) -> Option<(f64, f64, f64, f64)> {
     })
 }
 
-/// A gap's rail interval, or its frames where the rail's positions are unknown.
-fn gap_words(gap: &FocusGap, between: &str) -> String {
+/// A gap's rail interval, or its frames where the rail's positions are unknown,
+/// worded for a pane's `label` or for a run card's row.
+fn gap_words(gap: &FocusGap, label: bool) -> Text {
     let mm = |nm: i64| millimetres(nm as f64 / 1_000_000.0);
+    let frames = |key| {
+        Text::new(key)
+            .value(gap.frames.0.to_string())
+            .value(gap.frames.1.to_string())
+    };
     match gap.positions_nm {
-        Some((a, b)) => format!("{} {between} {} mm", mm(a), mm(b)),
-        None => format!("frames {} {between} {}", gap.frames.0, gap.frames.1),
+        Some((a, b)) if label => Text::new(TextKey::LiveGapSpan).value(mm(a)).value(mm(b)),
+        Some((a, b)) => Text::plain(format!("{} \u{2013} {} mm", mm(a), mm(b))),
+        None if label => frames(TextKey::LiveGapFrames),
+        None => frames(TextKey::LiveGapFrameRange),
     }
 }
 
@@ -1210,8 +1304,8 @@ pub(crate) enum JogMotion {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct AxisState {
     pub position_nm: Option<i64>,
-    /// `counted` or `read`.
-    pub provenance: &'static str,
+    /// The chip beside the position, as [`InfoView::chip`] shows it.
+    pub provenance: Option<Text>,
     pub travel_nm: Option<(i64, i64)>,
     pub moving: bool,
     pub last_move: MoveReport,
@@ -1233,11 +1327,12 @@ pub struct JogBarView {
     /// A move runs: Stop takes input.
     pub moving: bool,
     /// The running move, `Moving back 100 µm` or `Stopping…` after Stop, or
-    /// the running sweep, `Searching, swept 3 of 6` or `Stopping…`; empty
+    /// the running sweep, `Searching, swept 3 of 6` or `Stopping…`; `None`
     /// while idle.
-    pub motion: String,
-    pub coarse_label: String,
-    pub fine_label: String,
+    pub motion: Option<Text>,
+    /// `Coarse 100 µm` and `Fine 2 µm`; `None` while the tab is not open.
+    pub coarse_label: Option<Text>,
+    pub fine_label: Option<Text>,
     pub fine: bool,
     pub goto_mode: bool,
     /// Go to can be chosen: Start or End parses.
@@ -1247,48 +1342,70 @@ pub struct JogBarView {
     /// The axis stands on that end in Go to mode.
     pub start_current: bool,
     pub end_current: bool,
-    /// The raised-step note; empty without one.
-    pub note: String,
-    /// The refused go-to or the refused or failed move; empty without one.
-    pub error: String,
+    /// The raised-step note.
+    pub note: Option<Text>,
+    /// The refused go-to or the refused or failed move.
+    pub error: Option<Text>,
 }
 
 impl JogBarView {
     /// The one message the bottom bar draws for the rail, with its tone: the
-    /// running move or sweep, else the refusal, else the note; empty without any.
-    pub(crate) fn message(&self) -> (&str, &'static str) {
-        if !self.motion.is_empty() {
-            (&self.motion, "busy")
-        } else if !self.error.is_empty() {
-            (&self.error, "failure")
+    /// running move or sweep, else the refusal, else the note; `None` without
+    /// any.
+    pub(crate) fn message(&self) -> (Option<&Text>, &'static str) {
+        if let Some(motion) = &self.motion {
+            (Some(motion), "busy")
+        } else if let Some(error) = &self.error {
+            (Some(error), "failure")
         } else {
-            (&self.note, "info")
+            (self.note.as_ref(), "info")
         }
     }
 }
 
 /// The capture run as the toolbar, the Live stack tab's badge and the bottom
 /// bar show it.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CaptureView {
     /// Which buttons the toolbar holds: `idle` (Start capture), `running`,
     /// `paused`, `stopping` or `resumable` (Resume).
     pub toolbar: &'static str,
-    /// `shot n of N` of a running, paused, stopped or failed run, with the
+    /// `Shot n of N` of a running, paused, stopped or failed run, with the
     /// re-shoot pass and the second axis's position it is in.
-    pub shot: String,
+    pub shot: Option<Text>,
     /// Why Resume is greyed in `resumable`; empty while it takes input.
-    pub resume_reason: String,
+    pub resume_reason: Option<Text>,
     /// Why the last start was refused.
-    pub error: String,
+    pub error: Option<Text>,
     /// The tab badge, `n / N`, over every position of a second axis plan;
     /// empty where `shot` is.
     pub badge: String,
     /// The run behind the badge is running or paused.
     pub badge_live: bool,
-    pub stage_word: &'static str,
+    pub stage_word: Text,
     pub bar_tone: &'static str,
     pub fraction: f32,
+}
+
+/// Where a run stands: the second axis's position first, then the frames
+/// `scoring` counts, or the shots with the re-shoot pass under way.
+fn progress_line(run: &CaptureRun, scoring: Option<(usize, usize)>) -> Text {
+    let pass = run.reshoot_pass().filter(|_| scoring.is_none());
+    let key = match (scoring, pass, run.position) {
+        (Some(_), _, None) => TextKey::LiveFrame,
+        (Some(_), _, Some(_)) => TextKey::LivePositionFrame,
+        (None, None, None) => TextKey::LiveShot,
+        (None, Some(_), None) => TextKey::LiveReshootShot,
+        (None, None, Some(_)) => TextKey::LivePositionShot,
+        (None, Some(_), Some(_)) => TextKey::LivePositionReshootShot,
+    };
+    let (done, total) = scoring.unwrap_or((run.done, run.total));
+    let position = run.position.into_iter();
+    position
+        .flat_map(|(index, count)| [index + 1, count])
+        .chain(pass.map(|pass| pass as usize))
+        .chain([done, total])
+        .fold(Text::new(key), |text, value| text.value(value.to_string()))
 }
 
 /// `run` as the tab shows it; `ready` says a capture can start and
@@ -1296,12 +1413,16 @@ pub struct CaptureView {
 /// continue.
 pub(crate) fn capture_view(run: &CaptureRun, ready: bool, unfinished: usize) -> CaptureView {
     use CaptureState as State;
-    let idle_word = if ready { READY } else { NOT_READY };
+    let idle_word = if ready {
+        TextKey::LiveReady
+    } else {
+        TextKey::LiveNotReady
+    };
     let (stage_word, bar_tone) = match run.state {
-        State::Running => ("Capturing", "running"),
-        State::Paused => ("Paused", "held"),
-        State::Stopped => ("Stopped", "held"),
-        State::Failed => ("Failed", "failed"),
+        State::Running => (TextKey::LiveCapturing, "running"),
+        State::Paused => (TextKey::RunPaused, "held"),
+        State::Stopped => (TextKey::CauseStopped, "held"),
+        State::Failed => (TextKey::RunFailed, "failed"),
         State::Idle | State::Refused | State::Finished => (idle_word, "held"),
     };
     let toolbar = match run.state {
@@ -1313,9 +1434,14 @@ pub(crate) fn capture_view(run: &CaptureRun, ready: bool, unfinished: usize) -> 
     };
     let mut view = CaptureView {
         toolbar,
-        stage_word,
+        shot: None,
+        resume_reason: None,
+        error: None,
+        badge: String::new(),
+        badge_live: false,
+        stage_word: Text::new(stage_word),
         bar_tone,
-        ..CaptureView::default()
+        fraction: 0.0,
     };
     if run.state == State::Refused {
         view.error.clone_from(&run.message);
@@ -1325,25 +1451,16 @@ pub(crate) fn capture_view(run: &CaptureRun, ready: bool, unfinished: usize) -> 
         run.state,
         State::Running | State::Paused | State::Stopped | State::Failed
     ) {
-        view.shot = format!("shot {} of {}", run.done, run.total);
-        if let Some(pass) = run.reshoot_pass() {
-            view.shot = format!("re-shoot pass {pass}: {}", view.shot);
-        }
-        if let Some((index, count)) = run.position {
-            view.shot = format!("position {} of {count} \u{b7} {}", index + 1, view.shot);
-        }
         let (done, total) = plan_frames(run).unwrap_or((run.done, run.total));
         view.badge = format!("{done} / {total}");
         view.badge_live = matches!(run.state, State::Running | State::Paused);
         view.fraction = run.done as f32 / run.total.max(1) as f32;
-        if let (State::Running, Some((done, total))) = (run.state, run.scoring) {
-            view.stage_word = "Checking";
-            view.shot = format!("frame {done} of {total}");
-            if let Some((index, count)) = run.position {
-                view.shot = format!("position {} of {count} \u{b7} {}", index + 1, view.shot);
-            }
+        let scoring = run.scoring.filter(|_| run.state == State::Running);
+        if let Some((done, total)) = scoring {
+            view.stage_word = Text::new(TextKey::LiveChecking);
             view.fraction = done as f32 / total.max(1) as f32;
         }
+        view.shot = Some(progress_line(run, scoring));
     }
     view
 }
@@ -1399,12 +1516,13 @@ impl Entries {
         let value = self.value(desc);
         FieldView {
             label: desc.label.clone(),
+            help: desc.help.clone(),
             text: self
                 .typed
                 .get(id)
                 .cloned()
                 .unwrap_or_else(|| rig::param_text(value)),
-            error: self.errors.get(id).map(violation_text).unwrap_or_default(),
+            error: self.errors.get(id).map(violation_text),
         }
     }
 }
@@ -1437,9 +1555,9 @@ pub(crate) fn millimetres(value: f64) -> String {
     format!("{value:.3}").replace('-', "\u{2212}")
 }
 
-/// Why `what` is refused: its target lies outside the travel. Whole
-/// millimetres read bare (`100`), others to the micrometre (`−10.100`).
-fn travel_refusal(what: &str, target_nm: i64, (lo_nm, hi_nm): (i64, i64)) -> String {
+/// Why the move `key` names is refused: its target lies outside the travel.
+/// Whole millimetres read bare (`100`), others to the micrometre (`−10.100`).
+fn travel_refusal(key: TextKey, target_nm: i64, (lo_nm, hi_nm): (i64, i64)) -> Text {
     let mm = |nm: i64| {
         if nm % 1_000_000 == 0 {
             rig::millimetres(nm)
@@ -1447,12 +1565,10 @@ fn travel_refusal(what: &str, target_nm: i64, (lo_nm, hi_nm): (i64, i64)) -> Str
             millimetres(nm as f64 / 1e6)
         }
     };
-    format!(
-        "{what}: target {} mm is outside the travel {} to {} mm",
-        mm(target_nm),
-        mm(lo_nm),
-        mm(hi_nm)
-    )
+    Text::new(key)
+        .value(mm(target_nm))
+        .value(mm(lo_nm))
+        .value(mm(hi_nm))
 }
 
 /// `<Pictures>/FocusForge`, the folder every run's own subfolder lands in; the
@@ -1469,18 +1585,21 @@ pub(crate) fn default_output_folder() -> PathBuf {
 }
 
 /// Why no capture can save into `folder`; `None` when it can be used or made.
-fn output_folder_refusal(folder: &Path) -> Option<&'static str> {
-    if folder.as_os_str().is_empty() {
-        Some("Set an output folder")
+fn output_folder_refusal(folder: &Path) -> Option<Text> {
+    let key = if folder.as_os_str().is_empty() {
+        TextKey::OutputFolderUnset
     } else if !folder.is_absolute() {
-        Some("Give the output folder a full path")
+        TextKey::OutputFolderRelative
+    } else if folder
+        .ancestors()
+        .find(|path| path.exists())
+        .is_some_and(|path| !path.is_dir())
+    {
+        TextKey::OutputFolderThroughFile
     } else {
-        folder
-            .ancestors()
-            .find(|path| path.exists())
-            .is_some_and(|path| !path.is_dir())
-            .then_some("This path runs through a file")
-    }
+        return None;
+    };
+    Some(Text::new(key))
 }
 
 impl LiveStack {
@@ -1568,10 +1687,9 @@ impl LiveStack {
         };
         let available = axis.is_some_and(|a| a.frame_source);
         let mut view = FindRangeView {
-            refusal: match axis {
-                Some(axis) if !axis.frame_source => rig::FIND_NEEDS_FRAMES.to_string(),
-                _ => String::new(),
-            },
+            refusal: axis
+                .filter(|axis| !axis.frame_source)
+                .map(|_| Text::new(TextKey::FindNeedsFrames)),
             available,
             // A sweep that lost the rig still shows its error.
             open: self.find_range_open
@@ -1589,7 +1707,7 @@ impl LiveStack {
             SweepState::Running => view.state = "running",
             SweepState::Failed(error) => {
                 view.state = "refused";
-                view.error = error.clone();
+                view.error = Some(error.clone());
             }
             SweepState::Reported => {
                 let report = sweep
@@ -1604,14 +1722,8 @@ impl LiveStack {
                             .iter()
                             .filter(|visit| visit.subject_cells > 0)
                             .count();
-                        view.subject = format!(
-                            "subject in {positions} {}",
-                            if positions == 1 {
-                                "position"
-                            } else {
-                                "positions"
-                            }
-                        );
+                        view.subject =
+                            Some(Text::new(TextKey::SweepSubjectPositions).count(positions));
                         view.proposal = format!(
                             "{} \u{2192} {} mm",
                             millimetres(from as f64 / 1e6),
@@ -1620,26 +1732,30 @@ impl LiveStack {
                     }
                     Err(NoRange::NoSubject) => {
                         view.state = "refused";
-                        view.error = "No subject found between From and To.".to_string();
+                        view.error = Some(Text::new(TextKey::SweepNoSubject));
                     }
                     Err(NoRange::SubjectPastSpan { position_nm }) => {
                         view.state = "refused";
-                        view.error = format!(
-                            "Subject goes past {} mm. Widen From and To.",
-                            rig::millimetres(position_nm)
+                        view.error = Some(
+                            Text::new(TextKey::SweepSubjectPastSpan)
+                                .value(rig::millimetres(position_nm)),
                         );
                     }
                 }
             }
         }
         if sweep.total > 0 {
-            if sweep.state == SweepState::Running && sweep.scored > 0 {
-                view.swept = format!("Measuring {} of {}", sweep.scored, sweep.total);
-                view.fraction = sweep.scored as f32 / sweep.total as f32;
+            let (key, done) = if sweep.state == SweepState::Running && sweep.scored > 0 {
+                (TextKey::SweepMeasuring, sweep.scored)
             } else {
-                view.swept = format!("Searching {} of {}", sweep.done, sweep.total);
-                view.fraction = sweep.done as f32 / sweep.total as f32;
-            }
+                (TextKey::SweepSearching, sweep.done)
+            };
+            view.swept = Some(
+                Text::new(key)
+                    .value(done.to_string())
+                    .value(sweep.total.to_string()),
+            );
+            view.fraction = done as f32 / sweep.total as f32;
         }
         view
     }
@@ -1665,18 +1781,20 @@ impl LiveStack {
     fn turntable_view(&self, caps: &AxisCapabilities) -> TurntableView {
         let unit = caps.unit.name().to_string();
         let caption = caps.travel_nm.map_or_else(
-            || "Travel unknown".to_string(),
-            |(lo, hi)| format!("Travel {} to {} {unit}", whole(lo), whole(hi)),
+            || Text::new(TextKey::TravelUnknown),
+            |(lo, hi)| {
+                Text::new(TextKey::TravelSpan)
+                    .value(whole(lo))
+                    .value(whole(hi))
+                    .value(&unit)
+            },
         );
         let plan = self.second_axis_plan();
         let entries: Vec<(&ParamDesc, FieldView)> = SECOND_AXIS_PARAMS
             .iter()
             .map(|desc| (desc, self.second_axis.field(desc)))
             .collect();
-        let entry_error = entries
-            .iter()
-            .map(|(_, field)| &field.error)
-            .find(|error| !error.is_empty());
+        let entry_error = entries.iter().find_map(|(_, field)| field.error.clone());
         let refused = plan.and_then(|plan| check_plan(&plan, Some(caps)).err());
         // The fields the plan's refusal marks.
         let marked: &[&str] = match refused {
@@ -1684,29 +1802,27 @@ impl LiveStack {
             Some(PlanError::ZeroStep { .. } | PlanError::StepBelowMinimum { .. }) => &[STEP_ID],
             _ => &[],
         };
-        let error = entry_error
-            .cloned()
-            .or_else(|| {
-                refused.as_ref().map(|refused| match refused {
-                    PlanError::OutOfTravel {
-                        value,
-                        lo,
-                        hi,
-                        unit,
-                    } => format!(
-                        "{} {unit} is outside the turntable's travel ({} to {})",
-                        whole(*value),
-                        whole(*lo),
-                        whole(*hi)
-                    ),
-                    PlanError::StepBelowMinimum { min_step, unit, .. } => {
-                        format!("Step is below the turntable's minimum of {min_step} {unit}")
-                    }
-                    PlanError::ZeroStep { .. } => "Step can't be 0 for several stacks".to_string(),
-                    other => other.to_string(),
-                })
+        let error = entry_error.or_else(|| {
+            refused.as_ref().map(|refused| match refused {
+                PlanError::OutOfTravel {
+                    value,
+                    lo,
+                    hi,
+                    unit,
+                } => Text::new(TextKey::TurntableOutOfTravel)
+                    .value(whole(*value))
+                    .value(unit.to_string())
+                    .value(whole(*lo))
+                    .value(whole(*hi)),
+                PlanError::StepBelowMinimum { min_step, unit, .. } => {
+                    Text::new(TextKey::TurntableStepBelowMinimum)
+                        .value(min_step.to_string())
+                        .value(unit.to_string())
+                }
+                PlanError::ZeroStep { .. } => Text::new(TextKey::TurntableZeroStep),
+                other => Text::plain(other.to_string()),
             })
-            .unwrap_or_default();
+        });
         let stacks_at = plan.map_or_else(String::new, |plan| {
             let at = |index: u32| whole(plan.value(index as usize));
             if plan.count <= 4 {
@@ -1720,13 +1836,13 @@ impl LiveStack {
             fields: entries
                 .into_iter()
                 .map(|(desc, field)| TurntableFieldView {
-                    invalid: !field.error.is_empty() || marked.contains(&desc.id.as_str()),
+                    invalid: field.error.is_some() || marked.contains(&desc.id.as_str()),
                     id: desc.id.clone(),
                     label: field.label,
                     text: field.text,
                 })
                 .collect(),
-            stacks: plan.map(|plan| plan.count).filter(|_| error.is_empty()),
+            stacks: plan.map(|plan| plan.count).filter(|_| error.is_none()),
             unit,
             stacks_at,
             error,
@@ -1784,12 +1900,12 @@ impl LiveStack {
         let target = self.end_nm(end)?;
         match travel {
             Some((lo, hi)) if target < lo || target > hi => {
-                let name = if end == RangeField::Start {
-                    "Go to start"
+                let key = if end == RangeField::Start {
+                    TextKey::TravelGoToStart
                 } else {
-                    "Go to end"
+                    TextKey::TravelGoToEnd
                 };
-                let text = travel_refusal(name, target, (lo, hi));
+                let text = travel_refusal(key, target, (lo, hi));
                 self.goto_refused.push((end, (lo, hi)));
                 self.goto_refusal = Some((text, (lo, hi)));
                 None
@@ -1838,23 +1954,28 @@ impl LiveStack {
         let last_move = axis.map(|a| &a.last_move);
         let moving = axis.is_some_and(|a| a.moving);
         let motion = match (moving, self.jog_stopping, self.jog_motion) {
-            (false, _, _) | (true, false, None) => String::new(),
-            (true, true, _) => "Stopping\u{2026}".to_string(),
-            (true, false, Some(JogMotion::Jog { direction, step_nm })) => format!(
-                "Moving {} {} \u{00B5}m",
-                if direction < 0 { "back" } else { "forward" },
-                micrometres(step_nm)
-            ),
-            (true, false, Some(JogMotion::GoTo(RangeField::Start, _))) => "Moving to Start".into(),
-            (true, false, Some(JogMotion::GoTo(..))) => "Moving to End".into(),
+            (false, _, _) | (true, false, None) => None,
+            (true, true, _) => Some(Text::new(TextKey::JogStopping)),
+            (true, false, Some(JogMotion::Jog { direction, step_nm })) => {
+                let key = if direction < 0 {
+                    TextKey::JogMovingBack
+                } else {
+                    TextKey::JogMovingForward
+                };
+                Some(Text::new(key).value(micrometres(step_nm)))
+            }
+            (true, false, Some(JogMotion::GoTo(RangeField::Start, _))) => {
+                Some(Text::new(TextKey::JogMovingToStart))
+            }
+            (true, false, Some(JogMotion::GoTo(..))) => Some(Text::new(TextKey::JogMovingToEnd)),
         };
         JogBarView {
             idle,
             sweeping,
             moving,
             motion,
-            coarse_label: format!("Coarse {} \u{00B5}m", micrometres(steps.0)),
-            fine_label: format!("Fine {} \u{00B5}m", micrometres(steps.1)),
+            coarse_label: Some(Text::new(TextKey::JogCoarse).value(micrometres(steps.0))),
+            fine_label: Some(Text::new(TextKey::JogFine).value(micrometres(steps.1))),
             fine: self.jog_fine,
             goto_mode: self.jog_goto,
             goto_available: self.goto_available(),
@@ -1864,42 +1985,33 @@ impl LiveStack {
             end_current,
             note: last_move
                 .and_then(|m| m.raised_to_nm)
-                .map(|nm| {
-                    format!(
-                        "Step raised to the rail's minimum, {} \u{00B5}m",
-                        micrometres(nm)
-                    )
+                .map(|nm| Text::new(TextKey::JogStepRaised).value(micrometres(nm))),
+            error: refusal.map(|(text, _)| text.clone()).or_else(|| {
+                let error = last_move?.error.as_ref()?;
+                Some(match (error, self.jog_motion) {
+                    (
+                        &JogError::OutOfTravel {
+                            target_nm,
+                            lo_nm,
+                            hi_nm,
+                        },
+                        Some(JogMotion::Jog { direction, .. }),
+                    ) => {
+                        let key = if direction < 0 {
+                            TextKey::TravelJogBack
+                        } else {
+                            TextKey::TravelJogForward
+                        };
+                        travel_refusal(key, target_nm, (lo_nm, hi_nm))
+                    }
+                    (&JogError::OutOfTravel { lo_nm, hi_nm, .. }, _) => {
+                        Text::new(TextKey::JogLeavesTravel)
+                            .value(rig::millimetres(lo_nm))
+                            .value(rig::millimetres(hi_nm))
+                    }
+                    _ => Text::plain(error.to_string()),
                 })
-                .unwrap_or_default(),
-            error: refusal
-                .map(|(text, _)| text.clone())
-                .or_else(|| {
-                    let error = last_move?.error.as_ref()?;
-                    Some(match (error, self.jog_motion) {
-                        (
-                            &JogError::OutOfTravel {
-                                target_nm,
-                                lo_nm,
-                                hi_nm,
-                            },
-                            Some(JogMotion::Jog { direction, .. }),
-                        ) => {
-                            let name = if direction < 0 {
-                                "Jog back"
-                            } else {
-                                "Jog forward"
-                            };
-                            travel_refusal(name, target_nm, (lo_nm, hi_nm))
-                        }
-                        (&JogError::OutOfTravel { lo_nm, hi_nm, .. }, _) => format!(
-                            "That move would leave the travel ({} to {} mm)",
-                            rig::millimetres(lo_nm),
-                            rig::millimetres(hi_nm)
-                        ),
-                        _ => error.to_string(),
-                    })
-                })
-                .unwrap_or_default(),
+            }),
         }
     }
 
@@ -1989,7 +2101,7 @@ impl LiveStack {
     }
 
     /// [`output_folder_refusal`] of the chosen folder.
-    pub(crate) fn output_folder_refusal(&self) -> Option<&'static str> {
+    pub(crate) fn output_folder_refusal(&self) -> Option<Text> {
         output_folder_refusal(&self.output_folder)
     }
 
@@ -2065,25 +2177,43 @@ impl LiveStack {
             .and_then(|a| a.second_axis.as_ref())
             .map(|caps| self.turntable_view(caps));
         let stacks = turntable.as_ref().and_then(|t| t.stacks);
-        let entry_error = |name: &str, text: &str, valid: bool| {
+        let entry_error = |text: &str, valid: bool, empty: TextKey, invalid: TextKey| {
             if text.trim().is_empty() {
-                Some(format!("{name} is empty"))
+                Some(Text::new(empty))
             } else {
-                (!valid).then(|| format!("{name} is not valid"))
+                (!valid).then(|| Text::new(invalid))
             }
         };
-        let plan_error = entry_error("Start", &self.start, number(&self.start).is_some())
-            .or_else(|| entry_error("End", &self.end, number(&self.end).is_some()))
-            .or_else(|| entry_error("Step", &self.step, step_valid))
-            .or_else(|| outside.then(|| "Outside the travel".to_string()))
-            .unwrap_or_default();
+        let plan_error = entry_error(
+            &self.start,
+            number(&self.start).is_some(),
+            TextKey::PlanStartEmpty,
+            TextKey::PlanStartInvalid,
+        )
+        .or_else(|| {
+            entry_error(
+                &self.end,
+                number(&self.end).is_some(),
+                TextKey::PlanEndEmpty,
+                TextKey::PlanEndInvalid,
+            )
+        })
+        .or_else(|| {
+            entry_error(
+                &self.step,
+                step_valid,
+                TextKey::PlanStepEmpty,
+                TextKey::PlanStepInvalid,
+            )
+        })
+        .or_else(|| outside.then(|| Text::new(TextKey::PlanOutsideTravel)));
         let position_nm = axis.and_then(|a| a.position_nm);
         let info = InfoView {
             position: position_nm.map_or_else(
                 || "\u{2014} mm".to_string(),
                 |nm| format!("{} mm", millimetres(nm as f64 / 1e6)),
             ),
-            chip: axis.map_or("", |a| a.provenance),
+            chip: axis.and_then(|a| a.provenance.clone()),
             connected: axis.is_some(),
             frames: frames.map_or_else(String::new, |n| match stacks {
                 Some(m) => format!("{m} \u{00D7} {n}"),
@@ -2109,31 +2239,31 @@ impl LiveStack {
                 .filter(|_| step_valid)
                 .map(|step| format!("{} \u{00B5}m", trimmed(step)))
                 .unwrap_or_else(|| "\u{2014} \u{00B5}m".into());
-            let passes = self.reshoot_passes;
             vec![
                 (
-                    "Range".to_string(),
-                    format!(
+                    Text::new(TextKey::SummaryRange),
+                    Text::plain(format!(
                         "{} \u{2192} {} mm",
                         end_text(&self.start),
                         end_text(&self.end)
-                    ),
+                    )),
                 ),
-                ("Step".to_string(), step),
+                (Text::new(TextKey::CalculatorStep), Text::plain(step)),
                 (
-                    "Re-shoot".to_string(),
-                    format!("{passes} {}", if passes == 1 { "pass" } else { "passes" }),
+                    Text::new(TextKey::Reshoot),
+                    Text::new(TextKey::SummaryPasses).count(self.passes() as usize),
                 ),
             ]
         } else {
             Vec::new()
         };
         let output_folder_refusal = self.output_folder_refusal();
+        let output_folder_missing = output_folder_refusal.is_none() && self.folder_missing;
         LiveSettingsView {
             start: field(&self.start, number(&self.start).is_some()),
             end: field(&self.end, number(&self.end).is_some()),
             step: field(&self.step, step_valid),
-            step_caption: String::new(),
+            step_caption: None,
             info,
             find_range: self.find_range_view(axis, sweep),
             turntable,
@@ -2145,7 +2275,7 @@ impl LiveStack {
             align_frames: self.align_frames,
             output_folder: self.output_folder.to_string_lossy().into_owned(),
             output_folder_refusal,
-            output_folder_missing: output_folder_refusal.is_none() && self.folder_missing,
+            output_folder_missing,
             summary,
         }
     }
@@ -2160,34 +2290,36 @@ pub(crate) fn start_capture_reason(
     moving: bool,
     range_outside_travel: bool,
     sweeping: bool,
-) -> Option<String> {
-    if calculator_open {
-        return Some("Close Step calculator".to_string());
-    }
-    match rig {
-        RigStatus::NoneChosen => Some("Choose a rig".to_string()),
-        RigStatus::NotConnected | RigStatus::Connecting | RigStatus::DriverUnconfirmed { .. } => {
-            Some("Connect the rig".to_string())
+) -> Option<Text> {
+    let key = if calculator_open {
+        TextKey::StartCloseCalculator
+    } else {
+        match rig {
+            RigStatus::NoneChosen => TextKey::StartChooseRig,
+            RigStatus::NotConnected
+            | RigStatus::Connecting
+            | RigStatus::DriverUnconfirmed { .. } => TextKey::StartConnectRig,
+            RigStatus::Failed { cause, .. } => cause.keys().1,
+            RigStatus::Connected if !range_valid => TextKey::StartSetRange,
+            RigStatus::Connected if sweeping => TextKey::StartWaitFindRange,
+            RigStatus::Connected if moving => TextKey::StartWaitRail,
+            RigStatus::Connected if range_outside_travel => TextKey::StartOutsideTravel,
+            RigStatus::Connected => return None,
         }
-        RigStatus::Failed { words, .. } => Some(format!("Rig not connected: {words}")),
-        RigStatus::Connected if !range_valid => Some("Set the range".to_string()),
-        RigStatus::Connected if sweeping => Some("Wait for Find range to finish".to_string()),
-        RigStatus::Connected if moving => Some("Wait for the rail to stop".to_string()),
-        RigStatus::Connected if range_outside_travel => {
-            Some("Range is outside the travel".to_string())
-        }
-        RigStatus::Connected => None,
-    }
+    };
+    Some(Text::new(key))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::notifications::context_line;
-    use focusforge_capture::AxisUnit;
-    use focusforge_capture::reshoot::PassReport;
+    use crate::rig::FailureCause;
+    use crate::texts::english;
     use focusforge_capture::search::{NoRange, Range, SearchReport, Visit};
     use focusforge_capture::sequencer::positions;
+    use focusforge_capture::setup::Outcome;
+    use focusforge_capture::{AxisUnit, CaptureError, ErrorKind};
     use focusforge_core::project::capture_log::PositionProvenance;
 
     use focusforge_core::io::{Rect, TiffSpec, TiffWriter};
@@ -2356,53 +2488,114 @@ mod tests {
         assert!(view.start.invalid);
     }
 
+    // tier: synthetic; layer: GUI controller
     #[test]
     fn start_capture_reason_follows_the_calculator_then_the_rig_then_the_range() {
-        let failed = RigStatus::Failed {
-            words: "device not found".to_string(),
-            message: "the simulated device is not there".to_string(),
-        };
         let unconfirmed = RigStatus::DriverUnconfirmed {
             path: PathBuf::from("driver"),
             hash: "abc".to_string(),
         };
+        let choose = (TextKey::StartChooseRig, "Choose a rig");
+        let connect = (TextKey::StartConnectRig, "Connect the rig");
+        let calculator = (TextKey::StartCloseCalculator, "Close Step calculator");
+        let set_range = (TextKey::StartSetRange, "Set the range");
         let cases = [
-            (false, RigStatus::NoneChosen, true, Some("Choose a rig")),
-            (
-                false,
-                RigStatus::NotConnected,
-                true,
-                Some("Connect the rig"),
-            ),
-            (false, RigStatus::Connecting, true, Some("Connect the rig")),
-            (false, unconfirmed, true, Some("Connect the rig")),
-            (
-                false,
-                failed,
-                true,
-                Some("Rig not connected: device not found"),
-            ),
-            (false, RigStatus::Connected, false, Some("Set the range")),
+            (false, RigStatus::NoneChosen, true, Some(choose)),
+            (false, RigStatus::NotConnected, true, Some(connect)),
+            (false, RigStatus::Connecting, true, Some(connect)),
+            (false, unconfirmed, true, Some(connect)),
+            (false, RigStatus::Connected, false, Some(set_range)),
             (false, RigStatus::Connected, true, None),
-            (
-                true,
-                RigStatus::Connected,
-                true,
-                Some("Close Step calculator"),
-            ),
-            (
-                true,
-                RigStatus::NoneChosen,
-                false,
-                Some("Close Step calculator"),
-            ),
+            (true, RigStatus::Connected, true, Some(calculator)),
+            (true, RigStatus::NoneChosen, false, Some(calculator)),
         ];
         for (calculator_open, rig, range_valid, want) in cases {
+            let got = start_capture_reason(calculator_open, &rig, range_valid, false, false, false);
             assert_eq!(
-                start_capture_reason(calculator_open, &rig, range_valid, false, false, false)
-                    .as_deref(),
-                want,
+                got.map(|text| (text.key, english(&text))),
+                want.map(|(key, words)| (key, words.to_string())),
                 "calculator {calculator_open}, {rig:?}, range valid {range_valid}"
+            );
+        }
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn start_capture_reason_words_every_failure_cause() {
+        let reason = |outcome| match outcome {
+            Outcome::Ok => (TextKey::StartCouldNotConnect, "could not connect"),
+            Outcome::BackendNotAvailable => (TextKey::StartNotInVersion, "not in this version"),
+            Outcome::DeviceNotFound => (TextKey::StartDeviceNotFound, "device not found"),
+            Outcome::DeviceNotResponding => {
+                (TextKey::StartDeviceNotResponding, "device not responding")
+            }
+            Outcome::AxisDidNotMove => (TextKey::StartRailDidNotMove, "rail did not move"),
+            Outcome::TriggerFailed => (TextKey::StartTriggerFailed, "trigger failed"),
+            Outcome::NoFrameArrived => (TextKey::StartNoFrameArrived, "no frame arrived"),
+            Outcome::CapabilityMissing => (TextKey::StartNotSupported, "not supported by this rig"),
+            Outcome::DriverProtocolError => (TextKey::StartDriverError, "driver error"),
+            Outcome::Stopped => (TextKey::StartStopped, "stopped"),
+        };
+        let causes = Outcome::ALL
+            .map(|outcome| (FailureCause::Outcome(outcome), reason(outcome)))
+            .into_iter()
+            .chain([
+                (
+                    FailureCause::CouldNotConnect,
+                    (TextKey::StartCouldNotConnect, "could not connect"),
+                ),
+                (
+                    FailureCause::DriverNotConfirmed,
+                    (TextKey::StartDriverNotConfirmed, "driver not confirmed"),
+                ),
+            ]);
+        for (cause, (key, words)) in causes {
+            let failed = RigStatus::Failed {
+                cause,
+                message: "the simulated device is not there".to_string(),
+            };
+            let text = start_capture_reason(false, &failed, true, false, false, false)
+                .expect("a failed rig greys Start");
+            assert_eq!(
+                (text.key, english(&text)),
+                (key, format!("Rig not connected: {words}")),
+                "{cause:?}"
+            );
+        }
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn output_folder_refusal_words_each_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, "").unwrap();
+        let cases = [
+            (
+                PathBuf::new(),
+                Some((TextKey::OutputFolderUnset, "Set an output folder")),
+            ),
+            (
+                PathBuf::from("pictures"),
+                Some((
+                    TextKey::OutputFolderRelative,
+                    "Give the output folder a full path",
+                )),
+            ),
+            (
+                file.join("live-stack"),
+                Some((
+                    TextKey::OutputFolderThroughFile,
+                    "This path runs through a file",
+                )),
+            ),
+            (dir.path().join("to-be-made"), None),
+        ];
+        for (folder, want) in cases {
+            assert_eq!(
+                output_folder_refusal(&folder).map(|text| (text.key, english(&text))),
+                want.map(|(key, words)| (key, words.to_string())),
+                "{folder:?}"
             );
         }
     }
@@ -2415,8 +2608,9 @@ mod tests {
             (false, "Set the range"),
         ] {
             assert_eq!(
-                start_capture_reason(false, &connected, range_valid, false, true, true).as_deref(),
-                Some(want)
+                start_capture_reason(false, &connected, range_valid, false, true, true)
+                    .map(|text| english(&text)),
+                Some(want.to_string())
             );
         }
     }
@@ -2447,8 +2641,8 @@ mod tests {
                     outside,
                     false
                 )
-                .as_deref(),
-                want,
+                .map(|text| english(&text)),
+                want.map(str::to_string),
                 "calculator {calculator_open}, range valid {range_valid}, moving {moving}, outside {outside}"
             );
         }
@@ -2573,7 +2767,7 @@ mod tests {
         assert_eq!(marks.labels.len(), 1);
         assert_eq!(marks.labels[0].anchor, marks.cells[0]);
         assert_eq!(marks.labels[0].number, 1);
-        assert_eq!(marks.labels[0].words, "1.000 to 2.000 mm");
+        assert_eq!(english(&marks.labels[0].words), "1.000 to 2.000 mm");
         // 50 %, the picture inset in the pane.
         let below = draw((0, 0, 512, 512), (72.0, 22.0, 256.0, 256.0));
         let marks = live.gap_marks(&run, PANE, below, false);
@@ -2596,7 +2790,7 @@ mod tests {
         assert_eq!(marks.cells.len(), 3, "a cell outside the crop stays");
         assert_eq!(marks.labels.len(), 1, "no label without a visible cell");
         assert_eq!(marks.labels[0].anchor.rect, (192.0, 128.0, 64.0, 64.0));
-        assert_eq!(marks.labels[0].words, "frames 2 to 3");
+        assert_eq!(english(&marks.labels[0].words), "frames 2 to 3");
         assert_eq!(marks.cells[0].color, gap_color(0, 2));
         assert_eq!(marks.cells[2].color, gap_color(1, 2));
         assert_ne!(gap_color(0, 2), gap_color(1, 2));
@@ -2647,12 +2841,82 @@ mod tests {
                 shot(0, 4 * MM, Some("d.tif")),
                 shot(0, 5 * MM, Some("e.tif")),
                 shot(0, 6 * MM, None),
+                shot(0, 7 * MM, None),
             ],
+            missed: BTreeMap::from([(6, "no TIFF after 5 s".to_string())]),
             ..CaptureRun::default()
         };
         let list = frame_list(&run, |frame| live.preview()?.diverged(frame));
-        let warnings: Vec<&str> = list.rows.iter().map(|row| row.warning.as_str()).collect();
-        assert_eq!(warnings, ["Not aligned in the preview", "", "", "", "", ""]);
+        let warnings: Vec<String> = list.rows.iter().map(|row| words(&row.warning)).collect();
+        assert_eq!(
+            warnings,
+            [
+                "Not aligned in the preview",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "No frame arrived: no TIFF after 5 s",
+            ]
+        );
+        assert_eq!(english(&list.rows[0].name), "a.tif");
+        assert_eq!(english(&list.rows[5].name), "shot 6");
+    }
+
+    #[test]
+    fn frame_list_header_counts_the_plan_and_names_the_pass() {
+        let shots = |n: usize, pass: u32| -> Vec<ShotRecord> {
+            (0..n)
+                .map(|i| shot(pass, i as i64 * MM, Some(&format!("{i:04}.tif"))))
+                .collect()
+        };
+        let list_of = |run: &CaptureRun| frame_list(run, |_| None);
+        let header = |list: &FrameList| (english(&list.count), words(&list.note));
+        let words = |count: &str, note: &str| (count.to_string(), note.to_string());
+
+        // A finished run of one frame counts the frame alone.
+        let finished = CaptureRun {
+            state: CaptureState::Finished,
+            shots: shots(1, 0),
+            done: 1,
+            total: 1,
+            ..CaptureRun::default()
+        };
+        let list = list_of(&finished);
+        assert_eq!(header(&list), words("1", "Pass 0"));
+        assert_eq!(list.rows[0].color, crate::job::source_color(0, 1));
+
+        // A run short of its end counts against the plan, not a fixed total.
+        let running = CaptureRun {
+            state: CaptureState::Running,
+            shots: shots(4, 0),
+            done: 4,
+            total: 9,
+            ..CaptureRun::default()
+        };
+        let list = list_of(&running);
+        assert_eq!(header(&list), words("4 of 9", "Pass 0"));
+        let colours: Vec<_> = list.rows.iter().map(|row| row.color).collect();
+        let expected: Vec<_> = (0..4).map(|i| crate::job::source_color(i, 9)).collect();
+        assert_eq!(colours, expected, "each frame takes its place in the plan");
+
+        // Inside a re-shoot pass the plan holds the shots made and the pass's targets.
+        let reshoot = CaptureRun {
+            state: CaptureState::Running,
+            shots: shots(14, 1),
+            done: 1,
+            total: 2,
+            report: Some(report(1, &[open_gap(MM, MM)], &[MM, 2 * MM])),
+            ..CaptureRun::default()
+        };
+        let list = list_of(&reshoot);
+        assert_eq!(header(&list), words("14 of 15", "Pass 1"));
+        assert_eq!(list.rows[13].color, crate::job::source_color(13, 15));
+
+        // Before the first shot the note is empty.
+        let list = list_of(&CaptureRun::default());
+        assert_eq!(header(&list), words("0 of 0", ""));
     }
 
     #[test]
@@ -2695,16 +2959,30 @@ mod tests {
         assert_eq!(notices.len(), 2);
         for notice in &notices {
             assert_eq!((notice.kind, notice.source), (Kind::Warning, Source::Run));
-            assert_eq!(notice.project_title.as_deref(), Some(TAB_TITLE));
+            assert_eq!(notice.project_title, Some(Text::new(TAB_TITLE)));
         }
-        assert_eq!(notices[0].title, "A frame could not be aligned");
-        assert_eq!(notices[0].frame.as_deref(), Some("b.tif"));
-        assert_eq!(context_line(&notices[0]), "Live stack · b.tif");
+        assert_eq!(notices[0].title, Text::new(TextKey::PreviewFrameNotAligned));
         assert_eq!(
             notices[0].message,
+            Text::new(TextKey::PreviewShowsUnaligned)
+        );
+        assert_eq!(english(&notices[0].title), "A frame could not be aligned");
+        assert_eq!(notices[0].frame.as_deref(), Some("b.tif"));
+        assert_eq!(
+            context_line(&notices[0]),
+            [Text::new(TAB_TITLE), Text::plain("b.tif")]
+        );
+        assert_eq!(
+            english(&notices[0].message),
             "The preview shows it unaligned. The final stack aligns it again."
         );
-        assert_eq!(notices[1].title, "Preview is slower now");
+        assert_eq!(notices[1].title, Text::new(TextKey::PreviewSlower));
+        assert_eq!(notices[1].message, Text::new(TextKey::GraphicsCardStopped));
+        assert_eq!(english(&notices[1].title), "Preview is slower now");
+        assert_eq!(
+            english(&notices[1].message),
+            "The graphics card stopped responding. The capture goes on."
+        );
         assert_eq!(notices[1].frame, None);
         assert!(live.take_notices().is_empty(), "told once");
 
@@ -2729,10 +3007,10 @@ mod tests {
             Some("the device was lost".to_string()),
         );
         let again = live.take_notices();
-        let titles: Vec<&str> = again.iter().map(|notice| notice.title.as_str()).collect();
+        let titles: Vec<TextKey> = again.iter().map(|notice| notice.title.key).collect();
         assert_eq!(
             titles,
-            ["A frame could not be aligned", "Preview is slower now"]
+            [TextKey::PreviewFrameNotAligned, TextKey::PreviewSlower]
         );
         assert_eq!(again[0].frame.as_deref(), Some("g.tif"));
     }
@@ -2746,7 +3024,9 @@ mod tests {
             },
             top: 0.0,
             number: 1,
-            words: "1.000 to 2.000 mm".to_string(),
+            words: Text::new(TextKey::LiveGapSpan)
+                .value("1.000")
+                .value("2.000"),
         };
         let mut labels = [
             label(100.0, 200.0),
@@ -2798,6 +3078,15 @@ mod tests {
         run_card(run, false)
     }
 
+    fn words_of(texts: &[Text]) -> Vec<String> {
+        texts.iter().map(english).collect()
+    }
+
+    /// `text` in English; empty without one.
+    fn words(text: &Option<Text>) -> String {
+        text.as_ref().map(english).unwrap_or_default()
+    }
+
     #[test]
     fn run_card_says_nothing_about_passes_when_none_shot_anything() {
         let narrow = open_gap(MM, 1_000);
@@ -2811,29 +3100,117 @@ mod tests {
         };
         let card = card_of(&run).expect("a card");
         assert_eq!(
-            (card.icon, card.title.as_str()),
-            ("flag", "focus gaps remain")
+            (card.icon, words(&card.title).as_str()),
+            ("flag", "Focus gaps remain")
         );
+        assert_eq!(words(&card.heading), "Last run");
         assert_eq!(
-            card.closing,
+            words_of(&card.closing),
             [
                 "8 shots done",
-                "re-shoot pass 1: 1 gap flagged, nothing to shoot",
+                "Re-shoot pass 1: 1 gap flagged, nothing to shoot",
                 "Gap 1 is too narrow to re-shoot",
             ]
         );
         run.passes = 0;
         run.stacks[0].2 = outcome(Vec::new(), vec![open_gap(MM, MM)]);
         let card = card_of(&run).expect("a card");
-        assert_eq!(card.title, "Focus gaps found");
-        assert_eq!(card.lines, [NOTHING_RESHOT]);
+        assert_eq!(words(&card.title), "Focus gaps found");
+        assert_eq!(words_of(&card.lines), ["Re-shoot was off."]);
         run.passes = 3;
         let wide = open_gap(MM, MM);
         let shot = report(1, std::slice::from_ref(&wide), &[MM + MM / 2]);
         run.stacks[0].2 = outcome(vec![shot], vec![wide]);
         let card = card_of(&run).expect("a card");
-        assert_eq!(card.title, "focus gaps remain after 1 re-shoot pass");
+        assert_eq!(
+            words(&card.title),
+            "Focus gaps remain after 1 re-shoot pass"
+        );
         assert!(card.lines.is_empty());
+    }
+
+    #[test]
+    fn run_card_words_passes_and_verdicts_as_the_capture_run_does() {
+        let gaps_of = |n: usize| -> Vec<FocusGap> { (0..n).map(|_| open_gap(MM, MM)).collect() };
+        let mut passes = Vec::new();
+        for found in 0..3 {
+            for missed in 0..3 {
+                for targets in [&[][..], &[MM], &[MM, 3 * MM / 2]] {
+                    passes.push(PassReport {
+                        pass: 2,
+                        gaps: gaps_of(found),
+                        targets_nm: targets.to_vec(),
+                        too_narrow: Vec::new(),
+                        missing_nm: vec![MM; missed],
+                    });
+                }
+            }
+        }
+        for pass in &passes {
+            let text = pass_text(pass);
+            assert_ne!(text.key, TextKey::Plain, "{pass:?}");
+            assert_eq!(english(&text), rig::sentence(&pass.lines()[0]), "{pass:?}");
+        }
+        let silent = report(1, &[], &[]);
+        let shot = report(1, &gaps_of(1), &[MM]);
+        let only_missing = PassReport {
+            missing_nm: vec![MM],
+            ..report(2, &[], &[MM])
+        };
+        let runs = [
+            Vec::new(),
+            vec![silent.clone()],
+            vec![only_missing.clone()],
+            vec![shot.clone()],
+            vec![shot.clone(), silent.clone()],
+            vec![shot.clone(), shot.clone()],
+            vec![silent.clone(), silent],
+        ];
+        for passes in runs {
+            for remaining in [0, 1, 2] {
+                for missing in [0, 1, 2] {
+                    let coverage = reshoot::Coverage {
+                        passes: passes.clone(),
+                        remaining: gaps_of(remaining),
+                        missing_nm: vec![MM; missing],
+                    };
+                    let verdict = verdict_text(&coverage);
+                    assert_ne!(verdict.key, TextKey::Plain, "{coverage:?}");
+                    assert_eq!(
+                        english(&verdict),
+                        rig::sentence(&coverage.verdict()),
+                        "{coverage:?}"
+                    );
+                    let line = missing_text(&coverage);
+                    assert_eq!(
+                        line.as_ref().map(english),
+                        coverage.missing_line().map(|line| rig::sentence(&line)),
+                        "{coverage:?}"
+                    );
+                    if let Some(line) = line {
+                        assert_ne!(line.key, TextKey::Plain);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_card_heads_a_running_pass_and_plan_position() {
+        let mut run = CaptureRun {
+            state: CaptureState::Running,
+            position: Some((1, 3)),
+            axis_value: (90, "\u{b0}".to_string()),
+            ..CaptureRun::default()
+        };
+        let card = card_of(&run).expect("a card");
+        assert_eq!(words(&card.heading), "Turntable");
+        assert_eq!(words(&card.title), "Stack 2 of 3: 90 \u{b0}");
+        run.report = Some(report(2, &[open_gap(MM, MM)], &[MM]));
+        let card = card_of(&run).expect("a card");
+        assert_eq!(words(&card.heading), "Re-shoot");
+        assert!(words(&card.title).starts_with("Re-shoot pass 2: "));
+        assert_eq!((card.icon, card.progress), ("flag", true));
     }
 
     #[test]
@@ -2859,15 +3236,16 @@ mod tests {
         };
         let card = card_of(&run).expect("a card");
         assert_eq!(card.positions.len(), 8);
-        assert_eq!(card.positions[0], "Stack 1 of 8: no focus gaps");
-        assert_eq!(card.positions[1], "Stack 2 of 8: gaps remain");
+        assert_eq!(english(&card.positions[0]), "Stack 1 of 8: no focus gaps");
+        assert_eq!(english(&card.positions[1]), "Stack 2 of 8: gaps remain");
+        assert_eq!(card.title, None);
         assert!(card.lines.is_empty() && card.closing.is_empty());
         let rows: Vec<String> = card
             .rows
             .iter()
             .map(|row| match row {
-                CardRow::Heading(text) | CardRow::Note(text) => text.clone(),
-                CardRow::Gap { flag, range, .. } => format!("{} {range}", flag.number),
+                CardRow::Heading(text) | CardRow::Note(text) => english(text),
+                CardRow::Gap { flag, range } => format!("{} {}", flag.number, english(range)),
             })
             .collect();
         assert_eq!(
@@ -2893,6 +3271,7 @@ mod tests {
             (false, false, 0, "all frames"),
             (true, false, 0, "gaps closed"),
             (true, true, 1, "gaps, 1 missing"),
+            (true, true, 2, "gaps, 2 missing"),
             (true, true, 0, "gaps remain"),
         ];
         let stacks = cases
@@ -2926,26 +3305,50 @@ mod tests {
             .enumerate()
             .map(|(index, case)| format!("Stack {} of {count}: {}", index + 1, case.3))
             .collect();
-        assert_eq!(card_of(&run).expect("a card").positions, expected);
+        let positions = |run: &CaptureRun| words_of(&card_of(run).expect("a card").positions);
+        assert_eq!(positions(&run), expected);
 
         // A position left before a resume is worded from its last check.
         run.stacks.remove(0);
         let mut last = report(2, &[], &[]);
         last.missing_nm = vec![MM];
         run.earlier_checks.insert(0, (last, false));
-        assert_eq!(card_of(&run).expect("a card").positions, expected);
+        assert_eq!(positions(&run), expected);
+
+        // Without a re-shoot limit open gaps are only reported; a stack that
+        // was not checked reads completed.
+        let mut unchecked = outcome(Vec::new(), Vec::new());
+        unchecked.coverage = None;
+        let run = CaptureRun {
+            state: CaptureState::Finished,
+            position: Some((1, 2)),
+            stacks: vec![
+                (0, Some(0), outcome(Vec::new(), vec![gap.clone()])),
+                (1, Some(0), unchecked),
+            ],
+            ..CaptureRun::default()
+        };
+        let card = card_of(&run).expect("a card");
+        assert_eq!(
+            words_of(&card.positions),
+            ["Stack 1 of 2: gaps reported", "Stack 2 of 2: completed"]
+        );
+        assert_eq!(words_of(&card.lines), ["Re-shoot was off."]);
     }
 
     #[test]
     fn run_card_counts_every_shot_of_a_resumed_stack_as_done() {
         let mut done = outcome(Vec::new(), Vec::new());
         done.summary.taken = 3;
-        let run = CaptureRun {
+        let mut run = CaptureRun {
             state: CaptureState::Finished,
             stacks: vec![(0, None, done)],
             ..CaptureRun::default()
         };
-        assert_eq!(card_of(&run).expect("a card").closing, ["8 shots done"]);
+        let closing = |run: &CaptureRun| words_of(&card_of(run).expect("a card").closing);
+        assert_eq!(closing(&run), ["8 shots done"]);
+        run.stacks[0].2.summary.total = 1;
+        assert_eq!(closing(&run), ["1 shots done"]);
     }
 
     #[test]
@@ -2963,6 +3366,44 @@ mod tests {
             })
             .unwrap_or_default();
         assert_eq!(folder.parent(), Some(base.as_path()));
+    }
+
+    #[test]
+    fn capture_view_words_each_state_and_each_progress_line() {
+        let states = [
+            (CaptureState::Idle, "Ready", ""),
+            (CaptureState::Refused, "Ready", ""),
+            (CaptureState::Running, "Capturing", "Shot 3 of 18"),
+            (CaptureState::Paused, "Paused", "Shot 3 of 18"),
+            (CaptureState::Stopped, "Stopped", "Shot 3 of 18"),
+            (CaptureState::Failed, "Failed", "Shot 3 of 18"),
+            (CaptureState::Finished, "Ready", ""),
+        ];
+        for (state, word, shot) in states {
+            let run = CaptureRun {
+                state,
+                done: 3,
+                total: 18,
+                ..CaptureRun::default()
+            };
+            let view = capture_view(&run, true, 0);
+            assert_eq!(english(&view.stage_word), word, "{state:?}");
+            assert_eq!(words(&view.shot), shot, "{state:?}");
+        }
+        let idle = capture_view(&CaptureRun::default(), false, 0);
+        assert_eq!(english(&idle.stage_word), "Not ready");
+
+        let reshoot = CaptureRun {
+            state: CaptureState::Running,
+            done: 1,
+            total: 2,
+            report: Some(report(2, &[open_gap(MM, MM)], &[MM, 2 * MM])),
+            ..CaptureRun::default()
+        };
+        assert_eq!(
+            words(&capture_view(&reshoot, true, 0).shot),
+            "Re-shoot pass 2: shot 1 of 2"
+        );
     }
 
     #[test]
@@ -3013,7 +3454,10 @@ mod tests {
             ..stopped.clone()
         };
         let card = run_card(&unfinished, true).expect("a card");
-        assert_eq!(card.lines, ["Resume shoots only what is missing."]);
+        assert_eq!(
+            words_of(&card.lines),
+            ["Resume shoots only what is missing."]
+        );
     }
 
     #[test]
@@ -3026,11 +3470,17 @@ mod tests {
             shots: (0..7).map(|i| shot(0, i * MM, None)).collect(),
             ..CaptureRun::default()
         };
-        let kept = card_of(&run).expect("a card");
-        assert_eq!(kept.title, "7 of 13 frames kept");
+        let title = |run: &CaptureRun| words(&card_of(run).expect("a card").title);
+        assert_eq!(title(&run), "7 of 13 frames kept");
+        let one = CaptureRun {
+            state: CaptureState::Failed,
+            total: 1,
+            ..CaptureRun::default()
+        };
+        assert_eq!(title(&one), "0 of 1 frames kept");
         run.state = CaptureState::Stopped;
         run.position = Some((1, 3));
-        assert_eq!(card_of(&run).expect("a card").title, "20 of 39 frames kept");
+        assert_eq!(title(&run), "20 of 39 frames kept");
         run.card_retired = true;
         assert_eq!(card_of(&run), None);
         for state in [CaptureState::Idle, CaptureState::Refused] {
@@ -3055,14 +3505,14 @@ mod tests {
         };
         let view = capture_view(&run, true, 0);
         assert_eq!(
-            view.shot,
-            "position 2 of 4 \u{b7} re-shoot pass 1: shot 1 of 2"
+            words(&view.shot),
+            "Position 2 of 4 \u{b7} re-shoot pass 1: shot 1 of 2"
         );
         assert_eq!(view.badge, "26 / 52");
         run.report = None;
         run.total = 13;
         let view = capture_view(&run, true, 0);
-        assert_eq!(view.shot, "position 2 of 4 \u{b7} shot 1 of 13");
+        assert_eq!(words(&view.shot), "Position 2 of 4 \u{b7} shot 1 of 13");
         assert_eq!(view.badge, "14 / 52");
         run.position = None;
         assert_eq!(capture_view(&run, true, 0).badge, "1 / 13");
@@ -3079,22 +3529,30 @@ mod tests {
         };
         let view = capture_view(&run, true, 0);
         assert_eq!(
-            (view.stage_word, view.shot.as_str(), view.bar_tone),
-            ("Checking", "frame 3 of 18", "running")
+            (
+                english(&view.stage_word).as_str(),
+                words(&view.shot).as_str(),
+                view.bar_tone
+            ),
+            ("Checking", "Frame 3 of 18", "running")
         );
         assert_eq!(view.fraction, 3.0 / 18.0);
 
         run.position = Some((1, 4));
         assert_eq!(
-            capture_view(&run, true, 0).shot,
-            "position 2 of 4 \u{b7} frame 3 of 18"
+            words(&capture_view(&run, true, 0).shot),
+            "Position 2 of 4 \u{b7} frame 3 of 18"
         );
 
         run.state = CaptureState::Stopped;
         let view = capture_view(&run, true, 0);
         assert_eq!(
-            (view.stage_word, view.shot.as_str(), view.fraction),
-            ("Stopped", "position 2 of 4 \u{b7} shot 18 of 18", 1.0)
+            (
+                english(&view.stage_word).as_str(),
+                words(&view.shot).as_str(),
+                view.fraction
+            ),
+            ("Stopped", "Position 2 of 4 \u{b7} shot 18 of 18", 1.0)
         );
 
         let card = card(&Sweep {
@@ -3102,7 +3560,7 @@ mod tests {
             total: 8,
             ..swept(SweepState::Running, 8, None)
         });
-        assert_eq!(card.swept, "Measuring 3 of 8");
+        assert_eq!(words(&card.swept), "Measuring 3 of 8");
         assert_eq!(card.fraction, 3.0 / 8.0);
     }
 
@@ -3123,7 +3581,7 @@ mod tests {
     fn axis_at(position_nm: i64) -> AxisState {
         AxisState {
             position_nm: Some(position_nm),
-            provenance: "estimated",
+            provenance: Some(Text::new(TextKey::ProvenanceCounted)),
             travel_nm: Some(TRAVEL),
             moving: false,
             last_move: MoveReport::default(),
@@ -3139,8 +3597,8 @@ mod tests {
         assert!(!bar.idle && !bar.moving);
         assert!(!bar.start_enabled && !bar.end_enabled);
         assert_eq!(
-            (bar.coarse_label.as_str(), bar.fine_label.as_str()),
-            ("Coarse 100 \u{00B5}m", "Fine 2 \u{00B5}m")
+            (words(&bar.coarse_label), words(&bar.fine_label)),
+            ("Coarse 100 \u{00B5}m".into(), "Fine 2 \u{00B5}m".into())
         );
     }
 
@@ -3149,7 +3607,7 @@ mod tests {
         let live = ranged("-10", "-5", "422.4");
         let idle = live.jog_bar(Some(&axis_at(-10 * MM)), (100_000, 500));
         assert!(idle.idle && !idle.moving && idle.start_enabled && idle.end_enabled);
-        assert_eq!(idle.fine_label, "Fine 0.5 \u{00B5}m");
+        assert_eq!(words(&idle.fine_label), "Fine 0.5 \u{00B5}m");
         let moving = AxisState {
             moving: true,
             ..axis_at(100_000)
@@ -3173,7 +3631,7 @@ mod tests {
             step_nm: 100_000,
         });
         let bar = live.jog_bar(Some(&moving_at(0)), (100_000, 2_000));
-        assert_eq!(bar.motion, "Moving back 100 \u{00B5}m");
+        assert_eq!(words(&bar.motion), "Moving back 100 \u{00B5}m");
     }
 
     #[test]
@@ -3184,7 +3642,7 @@ mod tests {
             step_nm: 2_000,
         });
         let bar = live.jog_bar(Some(&moving_at(0)), (100_000, 2_000));
-        assert_eq!(bar.motion, "Moving forward 2 \u{00B5}m");
+        assert_eq!(words(&bar.motion), "Moving forward 2 \u{00B5}m");
     }
 
     #[test]
@@ -3192,7 +3650,7 @@ mod tests {
         let mut live = ranged("-10", "-5", "422.4");
         live.set_jog_motion(JogMotion::GoTo(RangeField::Start, 0));
         let bar = live.jog_bar(Some(&moving_at(0)), (100_000, 2_000));
-        assert_eq!(bar.motion, "Moving to Start");
+        assert_eq!(words(&bar.motion), "Moving to Start");
     }
 
     #[test]
@@ -3200,7 +3658,7 @@ mod tests {
         let mut live = ranged("-10", "-5", "422.4");
         live.set_jog_motion(JogMotion::GoTo(RangeField::End, 0));
         let bar = live.jog_bar(Some(&moving_at(0)), (100_000, 2_000));
-        assert_eq!(bar.motion, "Moving to End");
+        assert_eq!(words(&bar.motion), "Moving to End");
     }
 
     #[test]
@@ -3209,15 +3667,15 @@ mod tests {
         live.set_jog_motion(JogMotion::GoTo(RangeField::End, 0));
         live.set_jog_stopping();
         let bar = live.jog_bar(Some(&moving_at(0)), (100_000, 2_000));
-        assert_eq!(bar.motion, "Stopping\u{2026}");
+        assert_eq!(words(&bar.motion), "Stopping\u{2026}");
         let ended = live.jog_bar(Some(&axis_at(0)), (100_000, 2_000));
-        assert_eq!(ended.motion, "");
+        assert_eq!(ended.motion, None);
         live.set_jog_motion(JogMotion::Jog {
             direction: 1,
             step_nm: 100_000,
         });
         let next = live.jog_bar(Some(&moving_at(0)), (100_000, 2_000));
-        assert_eq!(next.motion, "Moving forward 100 \u{00B5}m");
+        assert_eq!(words(&next.motion), "Moving forward 100 \u{00B5}m");
     }
 
     #[test]
@@ -3231,8 +3689,27 @@ mod tests {
             ..axis_at(0)
         };
         let bar = live.jog_bar(Some(&raised), (100_000, 500));
-        assert_eq!(bar.note, "Step raised to the rail's minimum, 1 \u{00B5}m");
-        assert_eq!(bar.error, "");
+        assert_eq!(
+            words(&bar.note),
+            "Step raised to the rail's minimum, 1 \u{00B5}m"
+        );
+        assert_eq!(bar.error, None);
+    }
+
+    #[test]
+    fn jog_bar_hands_on_a_backend_move_error_as_it_is() {
+        let detail = "Schrittmotor {0} {n} \u{dc}bersicht";
+        let error = CaptureError::new(ErrorKind::RefusedMove, detail);
+        let failed = AxisState {
+            last_move: MoveReport {
+                raised_to_nm: None,
+                error: Some(JogError::Axis(error.clone())),
+            },
+            ..axis_at(0)
+        };
+        let bar = ranged("", "", "").jog_bar(Some(&failed), (100_000, 2_000));
+        assert_eq!(bar.error, Some(Text::plain(error.to_string())));
+        assert_eq!(bar.message(), (bar.error.as_ref(), "failure"));
     }
 
     #[test]
@@ -3266,8 +3743,26 @@ mod tests {
                 ..axis_at(0)
             };
             let bar = live.jog_bar(Some(&refused), (100_000, 2_000));
-            assert_eq!(bar.error, text);
+            assert_eq!(words(&bar.error), text);
         }
+        // A go-to that the rail refused has no jog's name.
+        live.set_jog_motion(JogMotion::GoTo(RangeField::End, 0));
+        let refused = AxisState {
+            last_move: MoveReport {
+                raised_to_nm: None,
+                error: Some(JogError::OutOfTravel {
+                    target_nm: 120 * MM,
+                    lo_nm: TRAVEL.0,
+                    hi_nm: TRAVEL.1,
+                }),
+            },
+            ..axis_at(0)
+        };
+        let bar = live.jog_bar(Some(&refused), (100_000, 2_000));
+        assert_eq!(
+            words(&bar.error),
+            "That move would leave the travel (\u{2212}10 to 100 mm)"
+        );
     }
 
     #[test]
@@ -3299,7 +3794,17 @@ mod tests {
     }
 
     fn summary_row(view: &LiveSettingsView, at: usize) -> String {
-        view.summary[at].1.clone()
+        english(&view.summary[at].1)
+    }
+
+    #[test]
+    fn next_run_counts_the_re_shoot_passes_in_both_forms() {
+        let mut live = ranged("-10", "-5", "422.4");
+        for (passes, text) in [(1, "1 pass"), (2, "2 passes")] {
+            live.step_reshoot(passes - live.reshoot_passes);
+            let view = live.view(1.0, None, &Sweep::default());
+            assert_eq!(summary_row(&view, 2), text);
+        }
     }
 
     #[test]
@@ -3312,7 +3817,7 @@ mod tests {
         ] {
             let live = ranged(start, end, "422.4");
             let view = live.view(1.0, Some(&axis), &Sweep::default());
-            let labels: Vec<&str> = view.summary.iter().map(|row| row.0.as_str()).collect();
+            let labels: Vec<String> = view.summary.iter().map(|row| english(&row.0)).collect();
             assert_eq!(labels, ["Range", "Step", "Re-shoot"], "{start:?} {end:?}");
             assert_eq!(summary_row(&view, 0), range);
             assert_eq!(summary_row(&view, 1), "422.4 \u{00B5}m");
@@ -3339,7 +3844,7 @@ mod tests {
             (view.info.frames.as_str(), view.info.duration.as_str()),
             ("", "")
         );
-        assert_eq!(view.info.plan_error, "Outside the travel");
+        assert_eq!(words(&view.info.plan_error), "Outside the travel");
         assert_eq!(summary_row(&view, 0), "\u{2212}10.000 \u{2192} 120.000 mm");
         assert_eq!(summary_row(&view, 1), "422.4 \u{00B5}m");
         let unreported = AxisState {
@@ -3352,7 +3857,7 @@ mod tests {
                 (view.info.frames.as_str(), view.info.duration.as_str()),
                 ("309", "\u{2248} 5 min 9 s")
             );
-            assert_eq!(view.info.plan_error, "");
+            assert_eq!(view.info.plan_error, None);
         }
     }
 
@@ -3377,7 +3882,7 @@ mod tests {
         let bar = live.jog_bar(Some(&axis_at(0)), (100_000, 2_000));
         assert!(!bar.start_enabled && !bar.end_enabled);
         assert_eq!(
-            bar.error,
+            words(&bar.error),
             "Go to start: target \u{2212}20 mm is outside the travel \u{2212}10 to 100 mm"
         );
     }
@@ -3389,7 +3894,7 @@ mod tests {
         assert_eq!(live.go_to_target(RangeField::End, Some(TRAVEL)), None);
         live.set_jog_motion(JogMotion::GoTo(RangeField::Start, -10 * MM));
         let bar = live.jog_bar(Some(&axis_at(-10 * MM)), (100_000, 2_000));
-        assert_eq!(bar.error, "");
+        assert_eq!(bar.error, None);
         assert!(!bar.end_enabled);
     }
 
@@ -3404,7 +3909,7 @@ mod tests {
         assert_eq!(live.go_to_target(RangeField::End, Some(TRAVEL)), None);
         let bar = live.jog_bar(Some(&axis_at(0)), (100_000, 2_000));
         assert_eq!(
-            bar.error,
+            words(&bar.error),
             "Go to end: target 120 mm is outside the travel \u{2212}10 to 100 mm"
         );
         assert!(!bar.end_enabled && bar.start_enabled);
@@ -3413,10 +3918,10 @@ mod tests {
             ..axis_at(0)
         };
         let bar = live.jog_bar(Some(&wider), (100_000, 2_000));
-        assert!(bar.end_enabled && bar.error.is_empty(), "another travel");
+        assert!(bar.end_enabled && bar.error.is_none(), "another travel");
         live.edit_range(RangeField::End, "50");
         let bar = live.jog_bar(Some(&axis_at(0)), (100_000, 2_000));
-        assert!(bar.end_enabled && bar.error.is_empty(), "an edited End");
+        assert!(bar.end_enabled && bar.error.is_none(), "an edited End");
         assert_eq!(live.go_to_target(RangeField::End, None), Some(50 * MM));
     }
 
@@ -3425,8 +3930,8 @@ mod tests {
         let live = ranged("-10", "-5", "422.4");
         let info = live.view(1.0, None, &Sweep::default()).info;
         assert_eq!(
-            (info.position.as_str(), info.chip, info.connected),
-            ("\u{2014} mm", "", false)
+            (info.position.as_str(), words(&info.chip), info.connected),
+            ("\u{2014} mm", String::new(), false)
         );
         assert_eq!(
             (info.frames.as_str(), info.duration.as_str()),
@@ -3436,8 +3941,8 @@ mod tests {
         let axis = axis_at(-10 * MM);
         let info = live.view(1.0, Some(&axis), &Sweep::default()).info;
         assert_eq!(
-            (info.position.as_str(), info.chip, info.connected),
-            ("\u{2212}10.000 mm", "estimated", true)
+            (info.position.as_str(), words(&info.chip), info.connected),
+            ("\u{2212}10.000 mm", "Counted".into(), true)
         );
     }
 
@@ -3454,7 +3959,11 @@ mod tests {
         ] {
             let view = ranged(start, end, step).view(1.0, Some(&axis_at(0)), &Sweep::default());
             let info = view.info;
-            assert_eq!(info.plan_error, reason, "{start:?} {end:?} {step:?}");
+            assert_eq!(
+                words(&info.plan_error),
+                reason,
+                "{start:?} {end:?} {step:?}"
+            );
             assert_eq!(info.depth_range, depth, "{start:?} {end:?} {step:?}");
             assert_eq!((info.frames.as_str(), info.duration.as_str()), ("", ""));
         }
@@ -3512,7 +4021,7 @@ mod tests {
             .view(1.0, Some(&axis_at(0)), &Sweep::default())
             .find_range;
         assert!(view.search_enabled);
-        assert_eq!((view.swept.as_str(), view.error.as_str()), ("", ""));
+        assert_eq!((view.swept, view.error), (None, None));
 
         // A card opened again over a shown sweep keeps its fields.
         live.close_find_range();
@@ -3524,10 +4033,10 @@ mod tests {
     fn find_range_card_counts_the_running_sweep() {
         let view = card(&swept(SweepState::Running, 3, None));
         assert_eq!(view.state, "running");
-        assert_eq!(view.swept, "Searching 3 of 4");
+        assert_eq!(words(&view.swept), "Searching 3 of 4");
         assert_eq!(view.fraction, 0.75);
         assert!(!view.search_enabled, "no second sweep starts");
-        assert_eq!((view.subject.as_str(), view.proposal.as_str()), ("", ""));
+        assert_eq!((view.subject, view.proposal.as_str()), (None, ""));
     }
 
     #[test]
@@ -3535,8 +4044,8 @@ mod tests {
         let proposed = |range| card(&swept(SweepState::Reported, 4, Some(Ok(range))));
         let view = proposed((650_000, 5_200_000));
         assert_eq!(view.state, "proposed");
-        assert_eq!(view.swept, "Searching 4 of 4");
-        assert_eq!(view.subject, "subject in 2 positions");
+        assert_eq!(words(&view.swept), "Searching 4 of 4");
+        assert_eq!(words(&view.subject), "subject in 2 positions");
         assert_eq!(view.proposal, "0.650 \u{2192} 5.200 mm");
         assert_eq!(
             proposed((5_200_000, -650_000)).proposal,
@@ -3544,7 +4053,7 @@ mod tests {
         );
         let mut one = swept(SweepState::Reported, 4, Some(Ok((0, MM))));
         one.report.as_mut().unwrap().visits.truncate(2);
-        assert_eq!(card(&one).subject, "subject in 1 position");
+        assert_eq!(words(&card(&one).subject), "subject in 1 position");
     }
 
     #[test]
@@ -3555,16 +4064,27 @@ mod tests {
             Some(Err(NoRange::NoSubject)),
         ));
         assert_eq!(view.state, "refused");
-        assert_eq!(view.error, "No subject found between From and To.");
-        assert_eq!(view.swept, "Searching 4 of 4");
+        assert_eq!(words(&view.error), "No subject found between From and To.");
+        assert_eq!(words(&view.swept), "Searching 4 of 4");
         assert_eq!(view.proposal, "");
+        let past = card(&swept(
+            SweepState::Reported,
+            4,
+            Some(Err(NoRange::SubjectPastSpan {
+                position_nm: 12 * MM,
+            })),
+        ));
+        assert_eq!(
+            words(&past.error),
+            "Subject goes past 12 mm. Widen From and To."
+        );
 
-        let mut failed = swept(SweepState::Failed("the rail said no".into()), 0, None);
+        let mut failed = swept(SweepState::Failed(Text::plain("the rail said no")), 0, None);
         failed.total = 0;
         let view = card(&failed);
         assert_eq!(
-            (view.state, view.error.as_str(), view.swept.as_str()),
-            ("refused", "the rail said no", "")
+            (view.state, view.error, view.swept),
+            ("refused", Some(Text::plain("the rail said no")), None)
         );
         // The error stays on screen when the failure took the rig with it.
         let mut live = ranged("0", "3", "1000");
@@ -3579,7 +4099,7 @@ mod tests {
         live.open_find_range(true);
         let view = live.view(1.0, None, &Sweep::default()).find_range;
         assert!(!view.available && !view.open);
-        assert_eq!(view.refusal, "", "no line without a rig");
+        assert_eq!(view.refusal, None, "no line without a rig");
 
         let blind = AxisState {
             frame_source: false,
@@ -3587,7 +4107,7 @@ mod tests {
         };
         let view = live.view(1.0, Some(&blind), &Sweep::default()).find_range;
         assert!(!view.available && !view.open && !view.search_enabled);
-        assert_eq!(view.refusal, "Find range needs a rig that sends frames.");
+        assert_eq!(view.refusal, Some(Text::new(TextKey::FindNeedsFrames)));
     }
 
     #[test]
@@ -3638,18 +4158,18 @@ mod tests {
         let live = ranged("-10", "-5", "422.4");
         let view = live.view(1.0, Some(&turntable()), &Sweep::default());
         let section = view.turntable.expect("the rig reports a second axis");
-        assert_eq!(section.caption, "Travel 0 to 360 degrees");
+        assert_eq!(english(&section.caption), "Travel 0 to 360 degrees");
         assert_eq!(section.unit, "degrees");
         let texts: Vec<&str> = section.fields.iter().map(|f| f.text.as_str()).collect();
         assert_eq!(texts, ["0", "0", "0"]);
         assert_eq!(
-            (
-                section.stacks_at.as_str(),
-                section.error.as_str(),
-                section.stacks
-            ),
-            ("", "", None)
+            (section.stacks_at.as_str(), section.error, section.stacks),
+            ("", None, None)
         );
+        let mut unbounded = turntable();
+        unbounded.second_axis.as_mut().unwrap().travel_nm = None;
+        let view = live.view(1.0, Some(&unbounded), &Sweep::default());
+        assert_eq!(english(&view.turntable.unwrap().caption), "Travel unknown");
         assert_eq!(view.info.frames, "13");
         assert!(
             live.view(1.0, Some(&axis_at(0)), &Sweep::default())
@@ -3678,7 +4198,7 @@ mod tests {
         let view = turned("40", "60", "7");
         let section = view.turntable.expect("shown");
         assert_eq!(
-            section.error,
+            words(&section.error),
             "400 degrees is outside the turntable's travel (0 to 360)"
         );
         assert_eq!(marked(&section), [false, true, true]);
@@ -3693,14 +4213,14 @@ mod tests {
             ("1", "Step is below the turntable's minimum of 5 degrees"),
         ] {
             let section = turned("0", step, "2").turntable.unwrap();
-            assert_eq!(section.error, error);
+            assert_eq!(words(&section.error), error);
             assert_eq!(marked(&section), [false, true, false], "{step}");
         }
         // A refused entry marks its own field and drops the stack prefix.
         let view = turned("0", "90", "-1");
         let section = view.turntable.expect("shown");
         assert_eq!(marked(&section), [false, false, true]);
-        assert!(!section.error.is_empty());
+        assert!(!words(&section.error).is_empty());
         assert_eq!(view.info.frames, "13");
     }
 
@@ -3716,7 +4236,7 @@ mod tests {
         assert!(bar.sweeping && !bar.idle && !bar.moving);
         assert!(!bar.start_enabled && !bar.end_enabled);
         assert!(!bar.start_current && !bar.end_current);
-        assert_eq!(bar.motion, "");
+        assert_eq!(bar.motion, None);
     }
 
     /// A square 16-bit RGB frame of `side` pixels whose samples depend on `seed`.
@@ -4002,7 +4522,8 @@ mod tests {
         }
 
         let diagnostics = focusforge_diagnostics::init(&focusforge_diagnostics::Options {
-            data_dir: None,
+            log_dir: None,
+            crash_dir: None,
             verbosity: -1,
         });
         assert!(focusforge_core::timing::timing_enabled());

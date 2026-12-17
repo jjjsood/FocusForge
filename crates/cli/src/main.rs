@@ -107,18 +107,18 @@ mod step_plan;
 /// feature off, always [`stack::BackendChoice::cpu()`].
 fn resolve_backend(
     algorithm_id: &str,
-    no_gpu: bool,
+    request: focusforge_gpu::DeviceRequest,
     max_vram: Option<u64>,
     quiet: bool,
-) -> stack::BackendChoice {
+) -> Result<stack::BackendChoice, String> {
     #[cfg(feature = "gpu")]
     {
-        gpu::resolve_backend(algorithm_id, no_gpu, max_vram, quiet)
+        gpu::resolve_backend(algorithm_id, request, max_vram, quiet)
     }
     #[cfg(not(feature = "gpu"))]
     {
-        let _ = (algorithm_id, no_gpu, max_vram, quiet);
-        stack::BackendChoice::cpu()
+        let _ = (algorithm_id, request, max_vram, quiet);
+        Ok(stack::BackendChoice::cpu())
     }
 }
 
@@ -334,17 +334,23 @@ enum Command {
         priority: sharp_areas::Priority,
     },
     /// Fuse supported TIFF, JPEG or RAW frames of a directory into one **project** per
-    /// detected stack, through a registered stacking algorithm. A run
-    /// prepares projects for review; it does not export images -- run
-    /// `focusforge-cli export` for that.
+    /// detected stack, through a registered stacking algorithm; with
+    /// `--image`, into one image per stack instead.
     Stack {
         /// Directory of TIFF, 8-bit JPEG or supported RAW frames to fuse (non-recursive, descending into
         /// `<dir>/frames` when that subdirectory exists).
         dir: PathBuf,
-        /// Directory to collect this run's projects into. Omit to write
-        /// each project beside its own frames.
+        /// Directory to collect this run's projects or images into. Omit to
+        /// write each one beside its own frames.
         #[arg(short = 'o', long = "output", value_name = "DIR")]
         output: Option<PathBuf>,
+        /// Write each stack's result as an image and keep no project: TIFF
+        /// when no extension is given, else EXT (tif, tiff, png, jpg, jpeg or
+        /// dng) with `export`'s defaults, named `<group>-<algorithm>.<ext>`.
+        /// Frames lying directly in DIR need `-o <another folder>`. Put this
+        /// after the folder or write `--image=png`.
+        #[arg(long, value_name = "EXT", num_args = 0..=1, default_missing_value = "tif")]
+        image: Option<String>,
         /// Registered stacking algorithm id (`focusforge-cli algorithms`
         /// lists them). Required unless a `--preset` supplies `algo`.
         #[arg(long = "algorithm")]
@@ -391,7 +397,9 @@ enum Command {
         no_progress: bool,
         /// Override the scheduler's outer tile size, in pixels. Omit to use
         /// the largest size both memory budgets allow without fewer tiles in
-        /// flight than the method's default size.
+        /// flight than the method's default size. On a GPU, a size whose tile
+        /// the device cannot take is lowered to the largest it can, with a
+        /// notice.
         #[arg(long = "tile-size", value_name = "PX")]
         tile_size: Option<u32>,
         /// The sample width a RAW stack's developed frames are stored and
@@ -461,11 +469,22 @@ enum Command {
         /// alignment, so it reports no crop rect and no output extent.
         #[arg(long = "dry-run")]
         dry_run: bool,
+        /// Print one line per frame -- what its header says and why it starts
+        /// a new stack or joins the one before -- then exit. Needs no
+        /// `--algorithm` and writes nothing, except the file `--write-groups`
+        /// names.
+        #[arg(long, conflicts_with_all = ["groups", "only", "resume", "dry_run", "json"])]
+        explain: bool,
         /// Force the CPU path even when a usable GPU adapter is available.
         /// Only in builds with GPU support.
         #[cfg(feature = "gpu")]
         #[arg(long = "cpu", action = clap::ArgAction::SetFalse)]
         gpu: bool,
+        /// Run on the GPU without measuring it against the CPU; fails when no
+        /// usable adapter exists. Only in builds with GPU support.
+        #[cfg(feature = "gpu")]
+        #[arg(long = "gpu", conflicts_with = "gpu")]
+        force_gpu: bool,
         /// Skip the stage cache: recompute the alignment even when a valid
         /// entry exists, and store no new entry.
         #[arg(long = "no-cache", action = clap::ArgAction::SetFalse)]
@@ -479,8 +498,7 @@ enum Command {
     },
     /// Turn a project into an image file: the image with `-o`, the
     /// Z-Map with `--zmap`, either or both in one invocation. At least one
-    /// of the two is required. This is the only command that writes an
-    /// image.
+    /// of the two is required.
     Export {
         /// The `.ffp` project to read.
         project: PathBuf,
@@ -809,13 +827,14 @@ fn main() -> ExitCode {
     {
         return capture::serve_simulator_driver(args);
     }
-    let data_dir = focusforge_diagnostics::data_dir_from_env();
+    let folders = diagnostics::diagnostic_folders();
     let _diagnostics = focusforge_diagnostics::init(&focusforge_diagnostics::Options {
-        data_dir: data_dir.clone(),
+        log_dir: folders.log_dir.clone(),
+        crash_dir: folders.crash_dir.clone(),
         verbosity: verbosity(&cli),
     });
     // Ahead of the job span, so the notice carries no subcommand of its own.
-    diagnostics::announce_crashes(data_dir.as_deref());
+    diagnostics::announce_crashes(folders.crash_dir.as_deref());
     // The earliest point a forced crash is observable: `init` is what
     // installs the hook that reports it.
     focusforge_diagnostics::force_crash("startup");
@@ -858,7 +877,14 @@ fn main() -> ExitCode {
         } => sharpness_map::run(&dir, &out, composite.as_deref(), json, priority),
         Command::Stack {
             dir,
+            group_args,
+            explain: true,
+            ..
+        } => groups::explain(&dir, group_args.write_groups.as_deref()),
+        Command::Stack {
+            dir,
             output,
+            image,
             algo,
             json: JsonFlag { json },
             set,
@@ -882,8 +908,11 @@ fn main() -> ExitCode {
             cancel_file,
             progress_file,
             dry_run,
+            explain: _,
             #[cfg(feature = "gpu")]
             gpu,
+            #[cfg(feature = "gpu")]
+            force_gpu,
             cache,
             trace_accounting,
         } => {
@@ -891,14 +920,19 @@ fn main() -> ExitCode {
                 focusforge_core::timing::enable_trace_accounting();
             }
             #[cfg(feature = "gpu")]
-            let no_gpu = !gpu;
+            let request = match (gpu, force_gpu) {
+                (false, _) => focusforge_gpu::DeviceRequest::Cpu,
+                (true, true) => focusforge_gpu::DeviceRequest::Gpu,
+                (true, false) => focusforge_gpu::DeviceRequest::Measured,
+            };
             #[cfg(not(feature = "gpu"))]
-            let no_gpu = false;
+            let request = focusforge_gpu::DeviceRequest::Measured;
             #[cfg(not(feature = "gpu"))]
             let max_vram: Option<u64> = None;
             stack::run(
                 &dir,
                 output.as_deref(),
+                image.as_deref(),
                 algo.as_deref(),
                 json,
                 &set,
@@ -928,7 +962,7 @@ fn main() -> ExitCode {
                 },
                 &group_args,
                 &std::env::args().collect::<Vec<_>>(),
-                no_gpu,
+                request,
                 max_host_memory,
                 max_vram,
             )
@@ -2260,6 +2294,118 @@ mod tests {
         assert!(
             message.starts_with("failed to serialize JSON: "),
             "{message}"
+        );
+    }
+
+    /// The `(method, id, default cell)` of every declared setting of the real
+    /// stack and alignment methods, as the settings table writes it.
+    fn declared_settings() -> Vec<(String, String, String)> {
+        use focusforge_core::params::{ParamDesc, ParamValue};
+        use focusforge_core::registry;
+
+        let cell = |p: &ParamDesc| match (&p.auto, &p.default) {
+            (Some(_), _) => "chosen from the image size".to_string(),
+            (None, ParamValue::Float(v)) => format!("{v:?}"),
+            (None, ParamValue::Int(v)) => v.to_string(),
+            (None, ParamValue::Bool(v)) => v.to_string(),
+            (None, ParamValue::Enum(v) | ParamValue::Text(v)) => v.clone(),
+        };
+        registry::algorithms()
+            .iter()
+            .filter(|a| !a.test_only())
+            .flat_map(|entry| {
+                entry
+                    .params()
+                    .iter()
+                    .map(|p| (entry.id().to_string(), p.id.clone(), cell(p)))
+            })
+            .collect()
+    }
+
+    /// What differs between the settings table of `reference` and `declared`.
+    fn settings_table_errors(
+        reference: &str,
+        declared: &[(String, String, String)],
+    ) -> Vec<String> {
+        let rows: Vec<(String, String, String)> = reference
+            .split_once("| method | id | values | default |")
+            .map(|(_, table)| table)
+            .unwrap_or_default()
+            .lines()
+            .skip(1)
+            .take_while(|line| line.starts_with('|'))
+            .filter(|line| !line.contains("---"))
+            .map(|line| {
+                let cells: Vec<String> = table_cells(line)
+                    .iter()
+                    .map(|cell| cell.trim().trim_matches('`').to_string())
+                    .collect();
+                (cells[1].clone(), cells[2].clone(), cells[4].clone())
+            })
+            .collect();
+        let mut errors = Vec::new();
+        for (method, id, default) in declared {
+            match rows.iter().find(|(m, i, _)| m == method && i == id) {
+                None => errors.push(format!("missing row: {method} {id}")),
+                Some((_, _, shown)) if shown != default => errors.push(format!(
+                    "stale default: {method} {id} shows `{shown}`, declared `{default}`"
+                )),
+                Some(_) => {}
+            }
+        }
+        for (method, id, _) in &rows {
+            if !declared.iter().any(|(m, i, _)| m == method && i == id) {
+                errors.push(format!("undeclared row: {method} {id}"));
+            }
+        }
+        errors
+    }
+
+    #[test]
+    fn settings_table_lists_every_parameter_with_its_default() {
+        let reference = cli_reference();
+        let declared = declared_settings();
+        assert!(declared.len() >= 13, "{declared:?}");
+        let errors = settings_table_errors(&reference, &declared);
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+
+        let doctored: String = reference
+            .lines()
+            .filter(|line| !line.starts_with("| `laplacian` | `range-projection` |"))
+            .map(|line| {
+                if line.starts_with("| `weighted-average` | `radius` |") {
+                    line.replace("`16` |", "`15` |")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let errors = settings_table_errors(&doctored, &declared);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("missing row") && e.contains("range-projection")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("stale default")
+                && e.contains("weighted-average")
+                && e.contains("radius")),
+            "{errors:?}"
+        );
+
+        let extra = reference.replace(
+            "| `laplacian` | `levels` |",
+            "| `laplacian` | `sharpness` | 0 to 1 | `0` |\n| `laplacian` | `levels` |",
+        );
+        let errors = settings_table_errors(&extra, &declared);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("undeclared row") && e.contains("sharpness")),
+            "{errors:?}"
         );
     }
 

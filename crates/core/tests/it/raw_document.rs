@@ -738,7 +738,6 @@ const CAPTURE_TIME: &str = "2026:10:30 12:00:00";
 fn colour_frames(count: usize, width: u32, height: u32) -> Vec<tempfile::NamedTempFile> {
     dng_frames_with(count, width, height, |spec| {
         spec.color_matrix = Some(MATRIX_D65);
-        spec.orientation = Some(6);
         spec.capture_time = Some(CAPTURE_TIME.to_string());
     })
 }
@@ -1012,7 +1011,7 @@ fn check_dng_tags(label: &str, second: Option<([f32; 9], u16)>, exif: bool, cali
     assert_eq!(dng.need(50708).ascii(), "FocusForge Test Synthetic Bayer");
     assert_eq!(dng.need(271).ascii(), "FocusForge Test", "{label}");
     assert_eq!(dng.need(272).ascii(), "Synthetic Bayer", "{label}");
-    assert_eq!(dng.need(274).shorts(), [6], "{label}: Orientation");
+    assert_eq!(dng.need(274).shorts(), [1], "{label}: Orientation");
     match (exif, dng.exif_ifd()) {
         (true, Some(entries)) => {
             let taken = entries

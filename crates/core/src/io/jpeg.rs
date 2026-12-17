@@ -6,7 +6,7 @@
 //! applied per tile.
 
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read};
+use std::io::{BufRead, BufReader, Cursor, ErrorKind, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -581,6 +581,22 @@ fn read_header(path: &Path) -> Result<Header, JpegError> {
         path: path.to_path_buf(),
         source,
     };
+    let file = File::open(path).map_err(io_error)?;
+    let file_size = file.metadata().map_err(io_error)?.len();
+    parse_header(BufReader::new(file), file_size, path)
+}
+
+/// The header of the JPEG stream `reader`, `file_size` bytes long; errors name
+/// `path`.
+fn parse_header<R: BufRead + Seek>(
+    mut reader: R,
+    file_size: u64,
+    path: &Path,
+) -> Result<Header, JpegError> {
+    let io_error = |source| JpegError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
     let malformed = |detail| JpegError::Malformed {
         path: path.to_path_buf(),
         detail,
@@ -590,10 +606,7 @@ fn read_header(path: &Path) -> Result<Header, JpegError> {
         field,
         found,
     };
-    let file = File::open(path).map_err(io_error)?;
-    let file_size = file.metadata().map_err(io_error)?.len();
-    let mut reader = BufReader::new(file);
-    let read = |reader: &mut BufReader<File>, buffer: &mut [u8]| {
+    let read = |reader: &mut R, buffer: &mut [u8]| {
         reader.read_exact(buffer).map_err(|source| {
             if source.kind() == ErrorKind::UnexpectedEof {
                 malformed("the header ends early")
@@ -689,6 +702,12 @@ fn read_header(path: &Path) -> Result<Header, JpegError> {
 /// from the header without decoding the scan; `None` when the file has none.
 pub(crate) fn read_exif(path: &Path) -> Result<Option<Vec<u8>>, JpegError> {
     read_header(path).map(|header| header.exif)
+}
+
+/// [`read_exif`] over a JPEG held in memory, such as a RAW frame's preview;
+/// errors name `path`.
+pub(crate) fn read_exif_bytes(bytes: &[u8], path: &Path) -> Result<Option<Vec<u8>>, JpegError> {
+    parse_header(Cursor::new(bytes), bytes.len() as u64, path).map(|header| header.exif)
 }
 
 fn decode(frame: &JpegFrame) -> Result<DecodedFrame, JpegError> {

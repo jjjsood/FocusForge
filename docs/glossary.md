@@ -14,17 +14,24 @@ See: [What alignment does](guide/alignment.md#what-alignment-does).
 
 ## Auto-crop
 
-The **FINISH** setting that trims the result to the area every aligned frame
+The **Finish** setting that trims the result to the area every aligned frame
 covers, so the edges are clean. It is why a result is usually a few pixels
 smaller than the frames. On the command line, `--no-crop` keeps the full
 frame.
-See: [FINISH: trim the edges](guide/stacking.md#finish-trim-the-edges).
+See: [Finish: trim the edges](guide/stacking.md#finish-trim-the-edges).
 
 ## Batch run
 
 A command-line run that stacks a whole folder holding several stacks in one
 go, one project per stack.
 See: [Batch runs from the command line](reference/batch-runs.md).
+
+## Backlash
+
+The play in a rail's thread: after a change of direction the motor turns a
+little before the carriage moves. FocusForge backs up first so the shots are
+evenly spaced.
+See: [Rig settings](capture-rig-settings.md#movement).
 
 ## Branch
 
@@ -35,9 +42,9 @@ See: [Branch from an older checkpoint](guide/history.md#branch-from-an-older-che
 
 ## Brightness equalization
 
-The **PREPARE** step that gives every frame one brightness factor (a gain),
+The **Prepare** step that gives every frame one brightness factor (a gain),
 so all frames share the same average brightness before they are aligned and
-fused. It is off by default; with it on, **Max brightness gain** limits
+fused. It is off by default; with it on, **Max brightness boost (×)** limits
 how far a frame may be changed.
 See: [Brightness equalization](guide/stacking.md#brightness-equalization).
 
@@ -45,7 +52,7 @@ See: [Brightness equalization](guide/stacking.md#brightness-equalization).
 
 **Target brightness (stops)**: an optional shift, up to half a stop, that
 makes the whole stack a little brighter or darker during the fuse. It works
-within the **Max brightness gain** limit.
+within the **Max brightness boost (×)** limit.
 See: [Set a brightness target](guide/stacking.md#set-a-brightness-target).
 
 ## Brush stroke
@@ -71,7 +78,7 @@ and [Choose a file format](stacking/shooting-practice.md#choose-a-file-format).
 
 A version of a project's result you can go back to. Every fuse you keep adds
 one, and so does every set of strokes you keep with **Save checkpoint**.
-Checkpoints are listed under **CHECKPOINTS** in the dock and stored in the
+Checkpoints are listed under **Checkpoints** in the dock and stored in the
 project file.
 See: [Checkpoints and saving](guide/history.md).
 
@@ -98,8 +105,8 @@ and [The two panes](guide/gui.md#the-two-panes).
 The evidence FocusForge writes when it stops unexpectedly: the error, where
 it happened and the most recent log activity, or a snapshot of the program's
 memory after a hard crash. It stays on your computer; the next start tells you about
-it with the notice "Previous session stopped".
-See: [Crash reports](guide/diagnostics.md#crash-reports).
+it with the notice "Last session crashed".
+See: [Crash reports](guide/diagnostics.md#what-focusforge-keeps).
 
 ## Depth of field
 
@@ -129,11 +136,11 @@ See: [Details](guide/stacking.md#details).
 
 ## Diagnostics bundle
 
-One ZIP file holding FocusForge's logs, any [crash reports](#crash-report)
+The **support file**: one ZIP file holding FocusForge's logs, any [crash reports](#crash-report)
 and a description of your system, with your home folder and user name
 replaced. You make it yourself, from the settings window's **Diagnostics**
 section, and attach it to a bug report; nothing is ever sent automatically.
-See: [Make a diagnostics bundle](guide/diagnostics.md#make-a-diagnostics-bundle).
+See: [Make a support file](guide/diagnostics.md#make-a-support-file).
 
 ## Diffraction
 
@@ -145,14 +152,14 @@ See: [Diffraction](stacking/shooting-practice.md#diffraction) and
 
 ## Dock
 
-The panel down the right side of the window: the **STACKING** / **EDITOR**
-switch, the **CHECKPOINTS** list and, in stacking, the **Images** and
+The panel down the right side of the window: the **Stacking** / **Editor**
+switch, the **Checkpoints** list and, in stacking, the **Images** and
 **Settings** tabs.
 See: [The dock](guide/gui.md#the-dock).
 
 ## Editor
 
-The window's **EDITOR** mode, in which you retouch a fused result with the
+The window's **Editor** mode, in which you retouch a fused result with the
 brush. It becomes available once a project holds a fused result.
 See: [Switch to the editor](guide/retouch.md#switch-to-the-editor).
 
@@ -166,7 +173,7 @@ See: [Effective aperture](stacking/shooting-practice.md#effective-aperture).
 ## Exclude
 
 Leaving a frame out of the next fuse without removing it from the project,
-with **Exclude** in the **Images** panel.
+with the eye button in the **Images** panel.
 See: [Leave a frame out of the next fuse](guide/images-panel.md#leave-a-frame-out-of-the-next-fuse).
 
 ## F-number
@@ -188,7 +195,7 @@ See: [Which frames FocusForge reads](guide/open-and-fuse.md#which-frames-focusfo
 ## Focus breathing
 
 The slight change in image size many lenses show as the focus moves. Left
-alone it doubles edges in a stack; alignment's default **Rotation + Scale**
+alone it doubles edges in a stack; alignment's default **Shift, rotation and scale**
 mode corrects it.
 See: [What alignment absorbs](stacking/shooting-practice.md#what-alignment-absorbs)
 and [Alignment](guide/alignment.md).
@@ -200,6 +207,12 @@ A slice of the subject that is sharp in none of the frames, because the
 shows as a soft band across the result and cannot be repaired from the
 frames you have.
 See: [Focus gaps](stacking/failure-images.md#focus-gaps).
+
+## Focusing rail
+
+A sled that moves the camera or the subject in small steps along the lens axis.
+A motorized one can be driven by the computer.
+See: [Shooting a stack with a focusing rail](guide/capture.md).
 
 ## Focus map
 
@@ -236,18 +249,12 @@ from. The window offers three: [Details](#details),
 [Soft transitions](#soft-transitions) and [Focus map](#focus-map).
 See: [Choose a fusion method](guide/stacking.md#choose-a-fusion-method).
 
-## GPU processing
-
-Fusing on the graphics card. It is usually faster and gives the same result
-as the processor. When no usable graphics card is found, FocusForge uses the
-processor instead.
-See: [Use the graphics card](guide/settings-window.md#use-the-graphics-card).
-
 ## Grouping
 
-How FocusForge splits a folder into stacks: by subfolder, and within a
-folder by a gap of more than a minute in the frames' capture times. The
-window asks before it opens a folder as several projects.
+How FocusForge splits a folder into stacks. It goes by subfolders and file
+kinds, the camera's own sequence marks, the camera, lens and exposure
+settings, the focus distance, the file numbers and the pauses between frames.
+The window asks before it opens a folder as several projects.
 See: [A folder with several stacks](guide/open-and-fuse.md#a-folder-with-several-stacks).
 
 ## Halo
@@ -258,6 +265,13 @@ be reduced by the choice of [fusion method](#fusion-method) or painted away in
 the editor.
 See: [Halos at depth edges](stacking/failure-images.md#halos-at-depth-edges)
 and [Example: fix a halo](guide/retouch.md#example-fix-a-halo).
+
+## Live stack
+
+The preview FocusForge builds while the rail shoots, one picture at a time. It
+is for checking the shoot; the finished image comes from fusing the pictures
+afterwards.
+See: [Shoot](guide/capture.md#shoot).
 
 ## Magnification
 
@@ -317,6 +331,18 @@ The frame the others are aligned to. By default it is the middle frame of
 the stack.
 See: [Choose the reference frame](guide/alignment.md#choose-the-reference-frame).
 
+## Re-shoot
+
+Shooting extra positions, after a capture, where a [focus gap](#focus-gap) was
+found.
+See: [Focus gaps and re-shoots](guide/capture.md#focus-gaps-and-re-shoots).
+
+## Rig
+
+A rail, the way the camera is fired and the way its pictures arrive, saved
+together under one name.
+See: [Set up your rig](guide/capture.md#set-up-your-rig).
+
 ## Soft transitions
 
 A [fusion method](#fusion-method) (`weighted-average` on the command line,
@@ -358,7 +384,7 @@ See: [Effective aperture](stacking/shooting-practice.md#effective-aperture).
 
 Each open [project](#project) has a tab in the strip across the top of the
 window, with its name, an **x** to close it and, when needed, the
-**UNSAVED** chip.
+**Unsaved** chip.
 See: [Tabs: one project each](guide/gui.md#tabs-one-project-each).
 
 ## TIFF
@@ -369,6 +395,13 @@ TIFF, BigTIFF and TIFF compressed with JPEG are not read. Uncompressed 16-bit
 TIFFs open fastest.
 See: [Choose a file format](stacking/shooting-practice.md#choose-a-file-format)
 and [Camera RAW, JPEG and compressed TIFF](guide/open-and-fuse.md#camera-raw-jpeg-and-compressed-tiff).
+
+## Use graphics card
+
+The switch for fusing on the graphics card. It is usually faster and gives the same result
+as the processor. When no usable graphics card is found, FocusForge uses the
+processor instead.
+See: [Use the graphics card](guide/settings-window.md#use-the-graphics-card).
 
 ## Z-Map
 

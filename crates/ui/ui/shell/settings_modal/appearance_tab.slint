@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The source-presentation choice, with cancellable keyboard navigation.
+// The language, image-list and motion choices.
 
 import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
@@ -25,8 +25,30 @@ export component FFAppearanceTab inherits Rectangle {
         }
     }
 
-    property <string> presentation-label: Shell.appearance-presentation == "list" ? "Compact"
-        : Shell.appearance-presentation == "large" ? "Large previews" : "With thumbnails";
+    property <string> presentation-label: Shell.appearance-presentation == "list"
+        ? @tr("Appearance tab, image list option" => "Compact")
+        : Shell.appearance-presentation == "large"
+        ? @tr("Appearance tab, image list option" => "Large previews")
+        : @tr("Appearance tab, image list option" => "With thumbnails");
+
+    property <bool> language-menu-open: Shell.appearance-language-menu-open;
+    property <int> pending-language: Shell.appearance-language-index;
+    changed language-menu-open => {
+        if Shell.appearance-language-menu-open {
+            root.pending-language = Shell.appearance-language-index;
+        }
+    }
+
+    // Each language is named in its own language.
+    property <[string]> languages: [
+        @tr("Appearance tab, language option" => "System language"),
+        "English",
+        "Deutsch",
+        "Français",
+        "Español",
+        "Italiano",
+    ];
+    property <[string]> language-ids: ["system", "en", "de", "fr", "es", "it"];
 
     scroller := Flickable {
         width: 100%;
@@ -41,43 +63,101 @@ export component FFAppearanceTab inherits Rectangle {
             alignment: start;
 
             FFSettingsSection {
-                heading: "IMAGE LIST";
+                heading: @tr("Appearance tab, section heading" => "Language");
+                // Over the image-list section, open list included.
+                z: Shell.appearance-language-menu-open || language-menu.list-drawn ? 2 : 0;
+
+                FFSettingsRow {
+                    label: @tr("Appearance tab, row label" => "Language");
+                    align-end: true;
+
+                    language-menu := FFMenu {
+                        name: @tr("Appearance tab, selector name" => "Language");
+                        width: max(ShellGeometry.settings-field-width, self.needed-width);
+                        chevron-inset: Theme.space-3;
+                        label: root.languages[Shell.appearance-language-index];
+                        choices: root.languages;
+                        choice-ids: root.language-ids;
+                        show-choice-ids: false;
+                        selected: root.language-ids[Shell.appearance-language-index];
+                        open: Shell.appearance-language-menu-open;
+                        focused-index: root.pending-language;
+                        toggled => { Shell.appearance-language-menu-toggled(); }
+                        option-selected(choice) => { Shell.appearance-language-selected(choice); }
+                        previous-requested => {
+                            if Shell.appearance-language-menu-open { root.pending-language = max(0, root.pending-language - 1); }
+                            else { Shell.appearance-language-menu-toggled(); }
+                        }
+                        next-requested => {
+                            if Shell.appearance-language-menu-open { root.pending-language = min(5, root.pending-language + 1); }
+                            else { Shell.appearance-language-menu-toggled(); }
+                        }
+                        accepted => {
+                            if Shell.appearance-language-menu-open {
+                                Shell.appearance-language-selected(root.language-ids[root.pending-language]);
+                            } else { Shell.appearance-language-menu-toggled(); }
+                        }
+                        dismissed => { if Shell.appearance-language-menu-open { Shell.appearance-language-menu-toggled(); } }
+                    }
+                }
+
+                if Shell.appearance-language-restart: VerticalLayout {
+                    padding-top: Theme.space-2;
+
+                    FFRowText {
+                        text: @tr("Appearance tab, language restart note" => "Takes effect after a restart.");
+                        hint: true;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                padding-top: ShellGeometry.settings-section-gap - Theme.space-2;
                 // An open list draws over the rows and notes below.
                 z: Shell.appearance-menu-open || presentation-menu.list-drawn ? 1 : 0;
 
-                FFSettingsRow {
-                    label: "Show images as";
-                    align-end: true;
+                FFSettingsSection {
+                    heading: @tr("Appearance tab, section heading" => "Image list");
 
-                    presentation-menu := FFMenu {
-                        name: "Show images as";
-                        width: ShellGeometry.settings-field-width;
-                        label: root.presentation-label;
-                        choices: ["Compact", "With thumbnails", "Large previews"];
-                        choice-ids: ["list", "image-list", "large"];
-                        show-choice-ids: false;
-                        selected: Shell.appearance-presentation;
-                        open: Shell.appearance-menu-open;
-                        focused: Shell.appearance-menu-focused;
-                        focused-index: root.pending-index;
-                        disabled: Shell.appearance-menu-disabled;
-                        toggled => { Shell.appearance-menu-toggled(); }
-                        option-selected(choice) => { Shell.appearance-presentation-selected(choice); }
-                        previous-requested => {
-                            if Shell.appearance-menu-open { root.pending-index = max(0, root.pending-index - 1); }
-                            else { Shell.appearance-menu-toggled(); }
+                    FFSettingsRow {
+                        label: @tr("Appearance tab, row label" => "Show images as");
+                        align-end: true;
+
+                        presentation-menu := FFMenu {
+                            name: @tr("Appearance tab, selector name" => "Show images as");
+                            width: max(ShellGeometry.settings-field-width, self.needed-width);
+                            chevron-inset: Theme.space-3;
+                            label: root.presentation-label;
+                            choices: [
+                                @tr("Appearance tab, image list option" => "Compact"),
+                                @tr("Appearance tab, image list option" => "With thumbnails"),
+                                @tr("Appearance tab, image list option" => "Large previews"),
+                            ];
+                            choice-ids: ["list", "image-list", "large"];
+                            show-choice-ids: false;
+                            selected: Shell.appearance-presentation;
+                            open: Shell.appearance-menu-open;
+                            focused: Shell.appearance-menu-focused;
+                            focused-index: root.pending-index;
+                            disabled: Shell.appearance-menu-disabled;
+                            toggled => { Shell.appearance-menu-toggled(); }
+                            option-selected(choice) => { Shell.appearance-presentation-selected(choice); }
+                            previous-requested => {
+                                if Shell.appearance-menu-open { root.pending-index = max(0, root.pending-index - 1); }
+                                else { Shell.appearance-menu-toggled(); }
+                            }
+                            next-requested => {
+                                if Shell.appearance-menu-open { root.pending-index = min(2, root.pending-index + 1); }
+                                else { Shell.appearance-menu-toggled(); }
+                            }
+                            accepted => {
+                                if Shell.appearance-menu-open {
+                                    Shell.appearance-presentation-selected(root.pending-index == 0 ? "list"
+                                        : root.pending-index == 2 ? "large" : "image-list");
+                                } else { Shell.appearance-menu-toggled(); }
+                            }
+                            dismissed => { if Shell.appearance-menu-open { Shell.appearance-menu-toggled(); } }
                         }
-                        next-requested => {
-                            if Shell.appearance-menu-open { root.pending-index = min(2, root.pending-index + 1); }
-                            else { Shell.appearance-menu-toggled(); }
-                        }
-                        accepted => {
-                            if Shell.appearance-menu-open {
-                                Shell.appearance-presentation-selected(root.pending-index == 0 ? "list"
-                                    : root.pending-index == 2 ? "large" : "image-list");
-                            } else { Shell.appearance-menu-toggled(); }
-                        }
-                        dismissed => { if Shell.appearance-menu-open { Shell.appearance-menu-toggled(); } }
                     }
                 }
             }
@@ -86,15 +166,15 @@ export component FFAppearanceTab inherits Rectangle {
                 padding-top: ShellGeometry.settings-section-gap - Theme.space-2;
 
                 FFSettingsSection {
-                    heading: "MOTION";
+                    heading: @tr("Appearance tab, section heading" => "Motion");
 
                     FFSettingsRow {
-                        label: "Reduce motion";
+                        label: @tr("Appearance tab, row label" => "Reduce motion");
                         align-end: true;
                         divider: false;
 
                         FFToggle {
-                            name: "Reduce motion";
+                            name: @tr("Appearance tab, switch name" => "Reduce motion");
                             on: Shell.appearance-reduce-motion;
                             toggled => { Shell.appearance-reduce-motion-toggled(!Shell.appearance-reduce-motion); }
                         }
@@ -112,7 +192,7 @@ export component FFAppearanceTab inherits Rectangle {
                     wrap-message: true;
                 }
                 FFRowText {
-                    text: "Applies until you quit.";
+                    text: @tr("Appearance tab, save-failure note" => "Applies until you quit.");
                     vertical-alignment: top;
                 }
             }

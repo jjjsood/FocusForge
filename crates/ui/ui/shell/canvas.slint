@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The canvas region: two panes, a divider between them, each pane carrying
+// The canvas region: two panes side by side, each pane carrying
 // the wgpu-written image, a label and an undock control.
 
 import { Theme } from "../theme.slint";
@@ -28,7 +28,7 @@ export component FFCanvas inherits Rectangle {
                 && hit-area.mouse-y <= pane-right.y + pane-right.height));
 
     // The pane geometry `AppController::set_pane_geometry` needs, read back
-    // as plain property reads -- no arithmetic, `pane-gutter`/`pane-divider`
+    // as plain property reads -- no arithmetic, the inset and gap
     // stay derived once, here. `pane-left`/`pane-right` share one `y`,
     // `width` and `height` by construction (below), so only `pane-left`'s
     // are exposed for those three.
@@ -75,12 +75,12 @@ export component FFCanvas inherits Rectangle {
     }
 
     pane-left := FFPane {
-        x: ShellGeometry.pane-gutter;
-        y: ShellGeometry.pane-gutter;
-        width: Shell.detached-pane == "composite" ? parent.width - 2 * ShellGeometry.pane-gutter
+        x: ShellGeometry.pane-inset;
+        y: ShellGeometry.pane-inset;
+        width: Shell.detached-pane == "composite" ? parent.width - 2 * ShellGeometry.pane-inset
             : Shell.detached-pane == "frame" ? 0px
-            : (parent.width - 3 * ShellGeometry.pane-gutter) / 2;
-        height: parent.height - 2 * ShellGeometry.pane-gutter;
+            : (parent.width - 2 * ShellGeometry.pane-inset - ShellGeometry.pane-gap) / 2;
+        height: parent.height - 2 * ShellGeometry.pane-inset;
         visible: Shell.detached-pane != "frame";
         source: Shell.frame-source;
         label: Shell.frame-label;
@@ -89,8 +89,7 @@ export component FFCanvas inherits Rectangle {
         label-icon-color: Shell.frame-label-icon-color;
         message-lines: Shell.frame-message-lines;
         undock-enabled: Shell.canvas-undock-enabled;
-        // The label shows once there is a frame to name.
-        project-loaded: Shell.project-loaded || (Shell.live-stack-selected && Shell.frame-label != "");
+        project-loaded: Shell.project-loaded || Shell.live-stack-selected;
         live-stack: Shell.live-stack-selected;
         image-x: Shell.frame-image-x;
         image-y: Shell.frame-image-y;
@@ -109,23 +108,12 @@ export component FFCanvas inherits Rectangle {
         undock-requested => { Shell.frame-undock-requested(); }
     }
 
-    // Centred inside the gutter between the panes, not added on top of it.
-    pane-divider := Rectangle {
-        x: pane-left.x + pane-left.width
-            + (ShellGeometry.pane-gutter - ShellGeometry.pane-divider) / 2;
-        y: ShellGeometry.pane-gutter;
-        width: ShellGeometry.pane-divider;
-        height: parent.height - 2 * ShellGeometry.pane-gutter;
-        background: Theme.border-default;
-        visible: Shell.detached-pane == "";
-    }
-
     pane-right := FFPane {
-        x: Shell.detached-pane == "frame" ? ShellGeometry.pane-gutter
+        x: Shell.detached-pane == "frame" ? ShellGeometry.pane-inset
             : Shell.detached-pane == "composite" ? parent.width
-            : parent.width - ShellGeometry.pane-gutter - pane-left.width;
-        y: ShellGeometry.pane-gutter;
-        width: Shell.detached-pane == "frame" ? parent.width - 2 * ShellGeometry.pane-gutter
+            : parent.width - ShellGeometry.pane-inset - pane-left.width;
+        y: ShellGeometry.pane-inset;
+        width: Shell.detached-pane == "frame" ? parent.width - 2 * ShellGeometry.pane-inset
             : Shell.detached-pane == "composite" ? 0px
             : pane-left.width;
         height: pane-left.height;
@@ -187,7 +175,8 @@ export component FFCanvas inherits Rectangle {
     live-frame-placeholder := FFPanePlaceholder {
         x: pane-left.x + (pane-left.width - self.width) / 2;
         y: pane-left.y + (pane-left.height - self.height) / 2;
-        title: Shell.live-preview-reason != "" ? LivePaneCopy.no-preview-title : LivePaneCopy.title;
+        bare: true;
+        title: Shell.live-preview-reason != "" ? LivePaneCopy.no-preview-title : LivePaneCopy.frame-title;
         body: Shell.live-preview-reason;
         visible: Shell.live-stack-selected && !Shell.live-frame-ready && Shell.detached-pane != "frame";
     }
@@ -195,7 +184,8 @@ export component FFCanvas inherits Rectangle {
     live-composite-placeholder := FFPanePlaceholder {
         x: pane-right.x + (pane-right.width - self.width) / 2;
         y: pane-right.y + (pane-right.height - self.height) / 2;
-        title: Shell.live-preview-reason != "" ? LivePaneCopy.no-preview-title : LivePaneCopy.title;
+        bare: true;
+        title: Shell.live-preview-reason != "" ? LivePaneCopy.no-preview-title : LivePaneCopy.composite-title;
         body: Shell.live-preview-reason;
         visible: Shell.live-stack-selected && !Shell.live-composite-ready && Shell.detached-pane != "composite";
     }

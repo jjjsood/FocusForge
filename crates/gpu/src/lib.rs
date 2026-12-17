@@ -24,6 +24,18 @@
 //! [`warp_coords`], [`budget`] and [`limits`] compile without it;
 //! inside [`limits`], only what names a `wgpu` type is gated.
 
+/// Which path a stack run asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceRequest {
+    /// The device on a discrete adapter; on an integrated one, whichever path
+    /// measures faster for the run.
+    Measured,
+    /// The CPU path, without measuring.
+    Cpu,
+    /// The GPU path, without measuring; an error when no adapter is usable.
+    Gpu,
+}
+
 pub mod budget;
 pub mod limits;
 pub mod pack;
@@ -33,6 +45,8 @@ pub mod warp_coords;
 pub mod blend;
 #[cfg(feature = "gpu")]
 pub mod device;
+#[cfg(feature = "gpu")]
+pub mod device_choice;
 /// The display kernel: a 16-to-8-bit reduction with ordered dither and no
 /// tone curve, the display texture Slint imports, and the one readback
 /// path that exists only for the parity test.

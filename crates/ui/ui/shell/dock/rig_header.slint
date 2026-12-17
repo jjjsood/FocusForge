@@ -3,6 +3,7 @@
 // The Live stack dock's rig header and the popover it opens.
 
 import { Theme } from "../../theme.slint";
+import { ShellGeometry } from "../../geometry.slint";
 import { FFStatusGlyph } from "../../components/ff_status_glyph.slint";
 import { FFTabGlyph } from "../../components/ff_tab_glyph.slint";
 import { FFRowText } from "../../components/ff_row_text.slint";
@@ -24,72 +25,98 @@ component MenuDivider inherits VerticalLayout {
 }
 
 export component FFRigHeader inherits Rectangle {
-    private property <length> text-x: 30px;
-    private property <length> line-height: 16px;
-    private property <length> button-width: Shell.rig.action == "Connect" ? 95px : 108px;
+    private property <length> line-height: Theme.text-body.size * Theme.text-body.line-height;
     private property <length> popover-width: 288px;
+    // The text column ends this far before the action pill.
+    private property <length> text-end: root.width - action.x + Theme.space-2;
 
-    height: 57px;
+    // The status text, one line or more, at the width it is given.
+    private property <length> status-height: max(root.line-height, status-measure.preferred-height);
+
+    height: ShellGeometry.connection-height + root.status-height - root.line-height;
+
+    // Sizes the status lines; draws nothing.
+    status-measure := FFRowText {
+        visible: false;
+        x: ShellGeometry.connection-text-x;
+        width: root.width - self.x - root.text-end;
+        text: Shell.rig.status;
+        hint: true;
+        wrap: word-wrap;
+    }
 
     FFStatusGlyph {
-        x: 12px;
-        y: 23px;
+        x: ShellGeometry.dock-divider-width + ShellGeometry.dock-title-inset;
+        y: ShellGeometry.connection-dot-y;
         kind: Shell.rig.dot;
     }
 
     name := FFRowText {
-        x: root.text-x;
-        y: 11px;
-        width: min(self.preferred-width, root.width - root.text-x - root.button-width - Theme.space-6);
-        height: root.line-height;
+        x: ShellGeometry.connection-text-x;
+        y: ShellGeometry.connection-name-y;
+        width: min(self.preferred-width, root.width - self.x - root.text-end);
+        height: Theme.text-emphasis-strong.size * Theme.text-emphasis-strong.line-height;
         text: Shell.rig.name;
+        name: true;
         overflow: elide;
     }
 
     FFTabGlyph {
-        x: name.x + name.width + Theme.space-1;
-        y: name.y;
-        height: root.line-height;
+        x: name.x + name.width + Theme.space-1 / 2;
+        y: name.y + (name.height - self.height) / 2;
+        height: Theme.icon-md;
         icon: @image-url("../../../../../assets/icons/chevron-down.svg");
     }
 
     if !Shell.rig.failed: FFRowText {
-        x: root.text-x;
-        y: 27px;
-        width: root.width - root.text-x - root.button-width - Theme.space-6;
-        height: root.line-height;
+        x: ShellGeometry.connection-text-x;
+        y: ShellGeometry.connection-status-y;
+        width: root.width - self.x - root.text-end;
+        height: root.status-height;
         text: Shell.rig.status;
-        muted: true;
-        overflow: elide;
+        hint: true;
+        wrap: word-wrap;
     }
     if Shell.rig.failed: FFErrorRow {
-        x: root.text-x;
-        y: 27px;
-        width: root.width - root.text-x - root.button-width - Theme.space-6;
-        height: root.line-height;
+        x: ShellGeometry.connection-text-x;
+        y: ShellGeometry.connection-status-y;
+        width: root.width - self.x - root.text-end;
+        height: root.status-height;
         message: Shell.rig.status;
+        wrap-message: true;
     }
 
     TouchArea {
         x: 0px;
         y: 0px;
-        width: root.width - root.button-width - Theme.space-6;
+        width: action.x - Theme.space-2;
         height: root.height;
         mouse-cursor: pointer;
         clicked => { Shell.rig-menu-toggled(); }
     }
 
-    FFButton {
-        x: root.width - self.width - Theme.space-3;
-        y: 14px;
-        width: root.button-width;
-        compact: true;
-        kind: "primary";
-        has-icon: true;
-        icon-source: @image-url("../../../../../assets/icons/plug.svg");
-        text: Shell.rig.action;
-        enabled: Shell.rig.action-enabled;
-        clicked => { Shell.rig-action-pressed(); }
+    // The pill hugs its label and ends `dock-content-inset` before the edge.
+    HorizontalLayout {
+        x: 0px;
+        y: (root.height - ShellGeometry.connection-button-height) / 2;
+        width: parent.width;
+        height: ShellGeometry.connection-button-height;
+        alignment: end;
+        padding-right: ShellGeometry.dock-content-inset;
+
+        action := FFButton {
+            min-width: self.preferred-width;
+            height: ShellGeometry.connection-button-height;
+            kind: Shell.rig.connected ? "default" : "primary";
+            has-icon: true;
+            icon-source: @image-url("../../../../../assets/icons/plug.svg");
+            text: Shell.rig.action;
+            enabled: Shell.rig.action-enabled;
+            tooltip: Shell.rig.connected
+                ? @tr("Rig header, button tooltip" => "Let go of the camera and rail")
+                : @tr("Rig header, button tooltip" => "Connect to the rig's camera and rail");
+            clicked => { Shell.rig-action-pressed(); }
+        }
     }
 
     FFDivider {
@@ -110,9 +137,9 @@ export component FFRigHeader inherits Rectangle {
                 padding-bottom: Theme.space-3;
                 spacing: Theme.space-1;
 
-                FFHeading { size: "body"; text: "No rig chosen"; }
+                FFHeading { size: "body"; text: @tr("Rig menu, heading" => "No rig chosen"); }
                 FFRowText {
-                    text: "Pick a profile, then Connect.";
+                    text: @tr("Rig menu, hint" => "Pick a profile, then Connect.");
                     wrap: word-wrap;
                 }
             }
@@ -150,7 +177,7 @@ export component FFRigHeader inherits Rectangle {
                         kind: Shell.rig.dot;
                     }
                 }
-                FFRowText { text: Shell.rig.connected ? "Connected" : Shell.rig.status; }
+                FFRowText { text: Shell.rig.connected ? @tr("Rig menu, connection state" => "Connected") : Shell.rig.status; }
                 Rectangle { horizontal-stretch: 1; }
             }
 
@@ -164,14 +191,14 @@ export component FFRigHeader inherits Rectangle {
                 FFSectionHeading {
                     height: 20px;
                     flat: true;
-                    label: "PROFILES";
+                    label: @tr("Rig menu, section heading" => "Profiles");
                 }
             }
             if Shell.rig.profiles.length == 0: HorizontalLayout {
                 padding-left: Theme.space-2;
                 height: 28px;
 
-                FFRowText { text: "No saved profiles yet"; muted: true; }
+                FFRowText { text: @tr("Rig menu, empty note" => "No saved profiles yet"); muted: true; }
             }
             for profile in Shell.rig.profiles: FFActionRow {
                 dot: profile.dot;
@@ -185,13 +212,13 @@ export component FFRigHeader inherits Rectangle {
 
             FFActionRow {
                 icon: @image-url("../../../../../assets/icons/activity.svg");
-                label: "Test connection…";
+                label: @tr("Rig menu, entry" => "Test connection…");
                 enabled: Shell.rig.test-enabled;
                 clicked => { Shell.rig-test-pressed(); }
             }
             FFActionRow {
                 icon: @image-url("../../../../../assets/icons/pencil.svg");
-                label: "Edit profile…";
+                label: @tr("Rig menu, entry" => "Edit profile…");
                 enabled: Shell.rig.chosen;
                 clicked => { Shell.rig-settings-requested(); }
             }
@@ -200,7 +227,7 @@ export component FFRigHeader inherits Rectangle {
 
             FFActionRow {
                 icon: @image-url("../../../../../assets/icons/plus.svg");
-                label: "New profile…";
+                label: @tr("Rig menu, entry" => "New profile…");
                 enabled: Shell.rig.can-create;
                 clicked => { Shell.rig-new-profile-requested(); }
             }

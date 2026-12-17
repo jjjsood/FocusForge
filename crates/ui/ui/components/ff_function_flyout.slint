@@ -4,25 +4,30 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFFloatingSurface } from "ff_floating_surface.slint";
 import { FFKeyCap } from "ff_key_cap.slint";
 import { FFSlider } from "ff_slider.slint";
 import { FFSegmented } from "ff_segmented.slint";
 import { FFToggle } from "ff_toggle.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
-// One setting. `kind`: "enum" (a button group over `choices`, `selected`
-// chosen), "bool" (a switch, `on`), any other (a slider at `fraction`).
+// One setting. `kind`: "enum" (a button group over `choices`, the one whose
+// id is `selected` chosen), "bool" (a switch, `on`), any other (a slider at
+// `fraction`).
 export struct FlyoutRow {
     kind: string,
     id: string,
     label: string,
+    help: string,
     value-text: string,
     fraction: float,
     choices: [string],
+    choice-ids: [string],
     selected: string,
     on: bool,
 }
 
-export component FFFunctionFlyout inherits Rectangle {
+export component FFFunctionFlyout inherits FFFloatingSurface {
     in property <string> title;
     in property <[string]> key-caps: [];
     // One line in place of settings, for a function without any.
@@ -42,12 +47,6 @@ export component FFFunctionFlyout inherits Rectangle {
 
     width: ShellGeometry.function-flyout-width;
     height: content.preferred-height;
-    background: Theme.surface-overlay;
-    border-width: 1px;
-    border-color: Theme.border-strong;
-    drop-shadow-color: Theme.shadow-floating-color;
-    drop-shadow-offset-y: Theme.shadow-floating-offset-y;
-    drop-shadow-blur: Theme.shadow-floating-blur;
 
     content := VerticalLayout {
         alignment: start;
@@ -60,8 +59,8 @@ export component FFFunctionFlyout inherits Rectangle {
                 height: parent.height;
                 text: root.title;
                 color: Theme.text-primary;
-                font-size: Theme.text-flyout-title.size;
-                font-weight: Theme.text-flyout-title.weight;
+                font-size: Theme.text-emphasis-strong.size;
+                font-weight: Theme.text-emphasis-strong.weight;
                 vertical-alignment: center;
             }
             HorizontalLayout {
@@ -121,8 +120,8 @@ export component FFFunctionFlyout inherits Rectangle {
                     Text {
                         text: root.notice-reason;
                         color: Theme.text-primary;
-                        font-size: Theme.text-value-strong.size;
-                        font-weight: Theme.text-value-strong.weight;
+                        font-size: Theme.text-section-title.size;
+                        font-weight: Theme.text-section-title.weight;
                     }
                 }
             }
@@ -143,6 +142,9 @@ export component FFFunctionFlyout inherits Rectangle {
                 font-size: Theme.text-body.size;
                 font-weight: Theme.text-body.weight;
                 vertical-alignment: center;
+                if row.help != "": Tooltip {
+                    FFTooltip { text: row.help; }
+                }
             }
             if row.kind == "enum": FFSegmented {
                 x: ShellGeometry.function-flyout-inset;
@@ -151,8 +153,9 @@ export component FFFunctionFlyout inherits Rectangle {
                 recessed: true;
                 disabled: root.locked;
                 segments: row.choices;
+                segment-ids: row.choice-ids;
                 selected: row.selected;
-                segment-selected(label) => { root.choice-selected(row.id, label); }
+                segment-selected(variant) => { root.choice-selected(row.id, variant); }
             }
             if row.kind == "bool": FFToggle {
                 x: ShellGeometry.function-flyout-caption-end;

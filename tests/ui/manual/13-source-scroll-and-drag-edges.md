@@ -1,10 +1,10 @@
 # Source list scrolling, keyboard and drag edges over a long list
-Start: --open .scratch/source-scroll/frames
+Start: --language en --open .scratch/source-scroll/frames
 Before the first step, make a folder of 40 frames, one of them with a file name long enough to clip in a row of every "Show images as" choice (`fixtures/mantis-512/frames` holds 8 frames; its files are copied under 40 names):
 `mkdir -p .scratch/source-scroll/frames`
 `for i in $(seq -w 1 40); do cp fixtures/mantis-512/frames/0$((10#$i % 8)).tif .scratch/source-scroll/frames/frame-$i.tif; done`
 `mv .scratch/source-scroll/frames/frame-40.tif .scratch/source-scroll/frames/frame-40-a-file-name-long-enough-to-clip-in-every-row.tif`
-The Images list then scrolls in Compact, With thumbnails and Large previews. Pick the choice under Settings > Appearance (Show images as, `FFMenu::root`) and close the Settings window with **Close settings** (`FFSettingsModal::close`); reopen it with the Settings icon in the icon bar (bottom-left). These steps need the mouse wheel, held mouse buttons and the window's own keyboard focus, so a person runs them.
+The Images list then scrolls in Compact, With thumbnails and Large previews. Pick the choice under Settings > Appearance (Show images as, `FFMenu::root` 1) and close the Settings window with **Close settings** (`FFSettingsModal::close`); reopen it with the Settings icon in the icon bar (bottom-left). These steps need the mouse wheel, held mouse buttons and the window's own keyboard focus, so a person runs them.
 ## Must not work
 1. (human only) Start a filename drag, observe its row following the pointer, leave the source viewport, and release.
    Expect: Must not: a drag remains active after release or a later pointer move reorders sources.

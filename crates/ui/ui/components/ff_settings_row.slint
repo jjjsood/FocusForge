@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // A settings row: a label column and, beside it, a slot for its value or
-// control, over a 1 px rule.
+// control, over a 1 px rule. A slot taller than the row makes the row taller.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
@@ -10,33 +10,48 @@ import { FFDivider } from "ff_divider.slint";
 
 export component FFSettingsRow inherits Rectangle {
     in property <string> label: "";
+    // Shown after the pointer rests on the label; empty shows nothing.
+    in property <string> label-tooltip: "";
     // The slot's children start at the value column, or end at the row's
     // right edge.
     in property <bool> align-end: false;
     // The last row of a section has no rule.
     in property <bool> divider: true;
-    // The label may run past its column into the value column; for a row
-    // whose control sits at the far end (`align-end`).
-    in property <bool> wide-label: false;
+    // The slot's children share its width by their stretch factors, for a
+    // control that fills the row (`FFFolderField`).
+    in property <bool> fill: false;
+    // The slot's own height, plus Theme.space-1 of room above and below.
+    property <length> body-height: max(
+        ShellGeometry.settings-dialog-row-height,
+        slot.preferred-height + 2 * Theme.space-1,
+        label.preferred-height + 2 * Theme.space-1);
+    // A control at the far end leaves its label all the rest of the row; any
+    // other label keeps its column.
+    property <length> label-room: root.align-end
+        ? max(ShellGeometry.settings-label-width, root.width - control.preferred-width - Theme.space-2)
+        : ShellGeometry.settings-label-width;
 
-    height: ShellGeometry.settings-row-height + (root.divider ? 1px : 0px);
+    height: root.body-height + (root.divider ? 1px : 0px);
 
-    FFRowLabel {
+    label := FFRowLabel {
         x: 0px;
-        y: (ShellGeometry.settings-row-height - self.height) / 2;
-        width: root.wide-label ? parent.width : ShellGeometry.settings-label-width;
-        height: ShellGeometry.param-label-height;
+        y: max(Theme.space-1, (root.body-height - self.preferred-height) / 2);
+        tooltip: root.label-tooltip;
+        width: root.label-room;
+        wrap-width: root.label-room;
+        height: self.preferred-height;
         label-text: root.label;
+        emphasized: true;
     }
 
-    VerticalLayout {
+    slot := VerticalLayout {
         x: ShellGeometry.settings-label-width;
         width: parent.width - ShellGeometry.settings-label-width;
-        height: ShellGeometry.settings-row-height;
+        height: root.body-height;
         alignment: center;
 
-        HorizontalLayout {
-            alignment: root.align-end ? end : start;
+        control := HorizontalLayout {
+            alignment: root.fill ? stretch : root.align-end ? end : start;
             spacing: Theme.space-1;
 
             @children
@@ -44,7 +59,7 @@ export component FFSettingsRow inherits Rectangle {
     }
 
     if root.divider: FFDivider {
-        y: ShellGeometry.settings-row-height;
+        y: root.body-height;
         width: 100%;
     }
 }

@@ -2,10 +2,14 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFFocusOutline } from "ff_focus_outline.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
-// One rail entry: icon and label, an accent bar on the left edge when
-// selected, a 1 px accent ring when focused.
+// One rail entry: icon and label; selected, hovered or pressed it sits in a
+// raised box inset from the rail's sides, and the focus outline rings it.
 export component FFNavRailEntry inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
     in property <string> label: "";
     in property <image> icon-source;
     in property <bool> selected: false;
@@ -16,7 +20,6 @@ export component FFNavRailEntry inherits Rectangle {
     callback clicked();
 
     height: ShellGeometry.settings-rail-entry-height;
-    background: root.selected || root.hovered || area.has-hover ? Theme.surface-hover : transparent;
     accessible-role: tab;
     accessible-label: root.label;
     accessible-checked: root.selected;
@@ -34,6 +37,20 @@ export component FFNavRailEntry inherits Rectangle {
         }
     }
 
+    box := Rectangle {
+        x: ShellGeometry.settings-rail-box-inset;
+        y: 1px;
+        width: parent.width - 2 * ShellGeometry.settings-rail-box-inset;
+        height: parent.height - 2px;
+        border-radius: Theme.radius-field;
+        background: root.selected ? Theme.surface-overlay
+            : root.hovered || area.has-hover ? Theme.surface-hover : transparent;
+
+        if root.focused || key.has-focus: ring := FFFocusOutline {
+            radius: Theme.radius-field;
+        }
+    }
+
     area := TouchArea {
         clicked => { root.clicked(); }
     }
@@ -42,7 +59,7 @@ export component FFNavRailEntry inherits Rectangle {
         x: ShellGeometry.settings-rail-icon-x;
         y: (parent.height - self.height) / 2;
         source: root.icon-source;
-        colorize: root.selected ? Theme.accent-default : Theme.text-secondary;
+        colorize: root.selected ? Theme.text-primary : Theme.text-secondary;
         width: Theme.icon-sm;
         height: Theme.icon-sm;
     }
@@ -51,22 +68,12 @@ export component FFNavRailEntry inherits Rectangle {
         height: 100%;
         text: root.label;
         color: root.selected ? Theme.text-primary : Theme.text-secondary;
-        font-size: Theme.text-body.size;
-        font-weight: Theme.text-body.weight;
+        font-size: Theme.text-emphasis.size;
+        font-weight: Theme.text-emphasis.weight;
         vertical-alignment: center;
     }
 
-    if root.selected: Rectangle {
-        x: 0px;
-        y: 0px;
-        width: 2px;
-        height: parent.height;
-        background: Theme.accent-default;
-    }
-    if root.focused || key.has-focus: ring := Rectangle {
-        width: 100%;
-        height: 100%;
-        border-width: 1px;
-        border-color: Theme.accent-default;
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

@@ -684,6 +684,7 @@ fn gestures_come_from_the_input_map() {
         "images_panel.slint",
         "checkpoint_panel.slint",
         "ff_image_row.slint",
+        "ff_project_card.slint",
         "gallery.slint",
         "ff_manifest_list.slint",
         "ff_modal_panel.slint",

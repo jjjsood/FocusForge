@@ -40,9 +40,8 @@ pub enum GpuError {
     #[error("failed to create wgpu device: {0}")]
     RequestDevice(#[from] wgpu::RequestDeviceError),
 
-    /// A tile's largest single buffer or its dispatch would exceed a hard
-    /// device limit (`crate::budget::buffer_limit_shortfalls`,
-    /// `crate::budget::dispatch_limit_shortfall`), refused before any read or
+    /// A tile's largest single buffer would exceed a hard device limit
+    /// (`crate::budget::buffer_limit_shortfalls`), refused before any read or
     /// allocation rather than surfacing as a wgpu validation error.
     #[error("tile exceeds a device limit: {detail}")]
     TileTooLarge { detail: String },
@@ -65,11 +64,10 @@ pub enum GpuError {
     DeviceLost { detail: String },
 
     /// An in-run allocation refusal caught by a `push_error_scope` /
-    /// `pop_error_scope(OutOfMemory)` pair around a tile's dispatch. Its
-    /// message names `--max-vram` as the flag to lower -- mid-run
-    /// exhaustion after a successful startup probe is a run failure, never
-    /// a fallback.
-    #[error("GPU ran out of device memory mid-run: {detail}; lower --max-vram to reduce demand")]
+    /// `pop_error_scope(OutOfMemory)` pair around a tile's dispatch. A tile
+    /// is run again with fewer tiles in flight and finished on the host when
+    /// it is refused alone; an alignment reruns on the CPU.
+    #[error("GPU ran out of device memory mid-run: {detail}")]
     DeviceOutOfMemory { detail: String },
 
     /// [`crate::budget::probe_budget`] backed all the way down to
@@ -98,12 +96,10 @@ impl GpuError {
         GpuError::TileTooLarge {
             detail: format!(
                 "{}; the adapter itself allows up to max_storage_buffer_binding_size={} \
-                 max_buffer_size={} max_compute_workgroups_per_dimension={} -- raise \
-                 crate::limits::required_limits() to use more",
+                 max_buffer_size={} -- raise crate::limits::required_limits() to use more",
                 describe_shortfalls(shortfalls),
                 adapter_limits.max_storage_buffer_binding_size,
                 adapter_limits.max_buffer_size,
-                adapter_limits.max_compute_workgroups_per_dimension,
             ),
         }
     }

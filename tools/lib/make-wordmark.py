@@ -24,7 +24,7 @@ FS = 74.22                      # cap height 54 -- exactly the anvil's height
 GAP = 24.0                      # four modules of the mark's 6 unit grid
 MARK_SCALE = 1.0                # beside the word the mark stands at its own size
 
-DARK, LIGHT, ACCENT = "#23303B", "#F2F4F6", "#E8763A"
+DARK, LIGHT, ACCENT = "#23303B", "#F2F4F6", "#EA7A40"
 
 
 def mark_shapes(base: str) -> str:

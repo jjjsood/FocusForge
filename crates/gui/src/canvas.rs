@@ -2289,6 +2289,51 @@ mod tests {
     }
 
     #[test]
+    fn peaking_map_reads_a_float_composite() {
+        let reference =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mantis-64/reference.tif");
+        let source = TiffStack::open_staged(&reference).expect("the fixture reference opens");
+        let (width, height) = source.dimensions();
+        let samples_per_pixel = source.header(0).samples_per_pixel;
+        let rect = Rect::new(0, 0, width, height);
+        let pixels = (width * height) as usize;
+        let mut samples = vec![0f32; pixels * samples_per_pixel as usize];
+        source
+            .read_tile_f32_into(0, rect, &mut samples)
+            .expect("the reference reads");
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let composite = dir.path().join("composite.tif");
+        let mut writer = TiffWriter::create_as(
+            &composite,
+            TiffSpec {
+                width,
+                height,
+                samples_per_pixel,
+                description: None,
+            },
+            focusforge_core::tile::SampleFormat::F32,
+        )
+        .expect("the float copy is created");
+        writer.write_tile(rect, &samples).expect("it is written");
+        writer.finish().expect("it is sealed");
+
+        let map = peaking_map(
+            &composite,
+            dir.path(),
+            &JobControl::new(),
+            None::<&focusforge_gpu::harness::LazySharpnessBackend>,
+        )
+        .unwrap_or_else(|failed| panic!("a float composite has a map: {}", failed.0));
+        assert_eq!(map.weights.dimensions(), (width, height));
+        let mut weights = vec![0u16; pixels];
+        map.weights
+            .read_tile_into(0, rect, &mut weights)
+            .expect("the map reads");
+        assert!(weights.iter().any(|&w| w > 0));
+    }
+
+    #[test]
     fn a_warm_up_stops_when_told_to() {
         assert_eq!(resident_after(0), Vec::<usize>::new());
         // One neighbour decodes, and the shown frame is read again after it.

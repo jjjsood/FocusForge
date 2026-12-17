@@ -4,20 +4,15 @@
 // governing both panes, so it lives here rather than in either pane.
 
 import { Theme } from "../../theme.slint";
+import { ShellGeometry } from "../../geometry.slint";
 import { FFIconButton } from "../../components/ff_icon_button.slint";
 import { FFPressRipple } from "../../components/ff_press_ripple.slint";
+import { FFTooltip } from "../../components/ff_tooltip.slint";
 import { Shell } from "../../shell_state.slint";
 
-// The zoom button box is 32px square (`Theme.icon-md` plus a full
-// `Theme.space-2` pad on every side), so the cluster's own height follows
-// that token rather than a pinned value, and everything else in the cluster
-// matches it for one shared baseline. At the bar's right end, `Theme.space-3`
-// in from the edge: `zoom-group 120 (32+56+32, one shared surface) | 16 |
-// Fit 80` -- 120+16+80 = 216. Zoom-out, the readout
-// and zoom-in share one rounded surface -- the same track-plus-segments
-// idiom `FFModeSwitch` uses -- so they read as one control rather than
-// three floating pieces, with `Fit` kept visually separate by a full
-// `Theme.space-4` gap as its own action.
+// The zoom pill (zoom-out, readout, zoom-in on one rounded surface) and the
+// separate `Fit` pill after it, `bottom-bar-gap` apart. Both hug their
+// contents, so the cluster's width follows the readout's text.
 export component FFZoomCluster inherits Rectangle {
     // Whether a project is open, so the readout, the zoom buttons and `Fit`
     // grey out together instead of only the readout going blank -- there is
@@ -28,27 +23,25 @@ export component FFZoomCluster inherits Rectangle {
     property <float> disabled-mix: !root.project-loaded ? 1.0 : 0.0;
     animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
 
-    width: 216px;
+    width: zoom-fit.x + zoom-fit.width;
     height: zoom-group.height;
 
-    // The shared "track": one rounded surface behind zoom-out, the readout
-    // and zoom-in, with no gap between them -- this is what makes the three
-    // read as one element. Anonymous (not its own `component`), so
-    // `zoom-out`/`zoom-in` keep the qualified ids `FFZoomCluster::zoom-out`
-    // / `zoom-in`. Its height follows the icon buttons' own token-derived
-    // height, never a repeated literal.
+    // Anonymous (not its own `component`), so `zoom-out`/`zoom-in` keep the
+    // qualified ids `FFZoomCluster::zoom-out` / `zoom-in`.
     zoom-group := Rectangle {
         x: 0px;
         y: 0px;
-        width: 120px;
-        height: zoom-out.height;
+        width: zoom-in.x + zoom-in.width + Theme.space-1;
+        height: ShellGeometry.button-height;
         background: Theme.surface-overlay;
-        border-radius: Theme.radius-sm;
+        border-radius: Theme.radius-pill;
 
         zoom-out := FFIconButton {
-            name: "Zoom out";
-            x: 0px;
-            y: 0px;
+            name: @tr("Zoom control, button" => "Zoom out");
+            tooltip: self.name;
+            x: Theme.space-1;
+            y: (parent.height - self.height) / 2;
+            pad: Theme.space-1;
             enabled: root.project-loaded;
             icon: @image-url("../../../../../assets/icons/zoom-out.svg");
             triggered => { Shell.zoom-out-requested(); }
@@ -57,7 +50,7 @@ export component FFZoomCluster inherits Rectangle {
         zoom-readout := Text {
             x: zoom-out.x + zoom-out.width;
             y: 0px;
-            width: 56px;
+            width: self.preferred-width + 2 * Theme.space-2;
             height: zoom-group.height;
             // A project-less window has nothing to report a percentage
             // for -- an em dash rather than a blank space, matching the
@@ -73,9 +66,11 @@ export component FFZoomCluster inherits Rectangle {
         }
 
         zoom-in := FFIconButton {
-            name: "Zoom in";
+            name: @tr("Zoom control, button" => "Zoom in");
+            tooltip: self.name;
             x: zoom-readout.x + zoom-readout.width;
-            y: 0px;
+            y: (parent.height - self.height) / 2;
+            pad: Theme.space-1;
             enabled: root.project-loaded;
             icon: @image-url("../../../../../assets/icons/zoom-in.svg");
             triggered => { Shell.zoom-in-requested(); }
@@ -83,16 +78,14 @@ export component FFZoomCluster inherits Rectangle {
     }
 
     zoom-fit := Rectangle {
-        // A full step of breathing room ahead of `Fit` (`Theme.space-4`),
-        // separating it from the zoom group above.
-        x: zoom-group.x + zoom-group.width + Theme.space-4;
+        x: zoom-group.x + zoom-group.width + ShellGeometry.bottom-bar-gap;
         y: 0px;
-        width: 80px;
+        width: fit-label.preferred-width + 2 * ShellGeometry.button-padding;
         height: zoom-group.height;
         property <color> enabled-fill: root.project-loaded && fit-area.has-hover
             ? Theme.surface-hover : Theme.surface-overlay;
         background: Theme.surface-overlay.with-alpha(0.5).mix(self.enabled-fill, root.disabled-mix);
-        border-radius: Theme.radius-sm;
+        border-radius: Theme.radius-pill;
         accessible-role: button;
         accessible-enabled: root.project-loaded;
 
@@ -108,15 +101,21 @@ export component FFZoomCluster inherits Rectangle {
             pressed-x: fit-area.pressed-x;
             pressed-y: fit-area.pressed-y;
             enabled: root.project-loaded;
-            radius: Theme.radius-sm;
+            radius: Theme.radius-pill;
         }
-        Text {
-            text: "Fit";
+        fit-label := Text {
+            width: parent.width;
+            height: parent.height;
+            text: @tr("Zoom control, button" => "Fit");
             color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
             font-size: Theme.text-body.size;
             font-weight: Theme.text-body.weight;
             horizontal-alignment: center;
             vertical-alignment: center;
+        }
+
+        Tooltip {
+            FFTooltip { text: @tr("Zoom control, button tooltip" => "Fit the whole image in the view"); }
         }
     }
 }

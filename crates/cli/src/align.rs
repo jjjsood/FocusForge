@@ -287,13 +287,19 @@ pub fn run(
         timer.enter(Stage::WarpWrite);
         // The fuse backend is resolved only for `--write-warped`: the
         // alignment's own accelerator was chosen above.
+        let request = if no_gpu {
+            focusforge_gpu::DeviceRequest::Cpu
+        } else {
+            focusforge_gpu::DeviceRequest::Measured
+        };
         let backend = crate::resolve_backend(
             focusforge_core::fuse::laplacian::Laplacian.id(),
-            no_gpu,
+            request,
             max_vram,
             quiet,
         )
-        .backend;
+        .ok()
+        .and_then(|choice| choice.backend);
         if let Err(msg) = write_warped_frames(
             write_warped,
             frame_reader,

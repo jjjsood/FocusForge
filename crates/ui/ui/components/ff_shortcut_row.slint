@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// A shortcut row: an action's name and its key caps, one group per chord,
+// with a refusal reason and a pending-rebind state with Cancel / Apply.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFKeyCap } from "ff_key_cap.slint";
+import { FFDivider } from "ff_divider.slint";
+import { FFStatusText } from "ff_status_text.slint";
+import { FFButton } from "ff_button.slint";
+
+export struct ShortcutChord {
+    caps: [string],
+}
+
+// The caps of every chord of a row, `/` between chords.
+component ChordList inherits HorizontalLayout {
+    in property <[ShortcutChord]> chords: [];
+    in property <bool> muted: false;
+    spacing: Theme.space-1;
+
+    for chord[index] in root.chords: HorizontalLayout {
+        spacing: Theme.space-1;
+
+        if index > 0: Text {
+            text: "/";
+            color: Theme.text-muted;
+            font-size: Theme.text-value.size;
+            vertical-alignment: center;
+        }
+
+        HorizontalLayout {
+            spacing: ShellGeometry.key-cap-gap;
+
+            for cap in chord.caps: VerticalLayout {
+                alignment: center;
+
+                FFKeyCap {
+                    text: cap;
+                    disabled: root.muted;
+                }
+            }
+        }
+    }
+}
+
+// An icon centred on the row.
+component RowIcon inherits VerticalLayout {
+    in property <image> source;
+    alignment: center;
+
+    Image {
+        source: root.source;
+        colorize: Theme.text-muted;
+        width: Theme.icon-md;
+        height: Theme.icon-md;
+    }
+}
+
+export component FFShortcutRow inherits Rectangle {
+    in property <string> label: "";
+    in property <[ShortcutChord]> chords: [];
+    // "idle" | "listening" | "pending" | "refused" | "read-only".
+    in property <string> state: "idle";
+    // The caps a `pending` row replaces.
+    in property <[ShortcutChord]> previous: [];
+    // The refusal line under a `refused` row.
+    in property <string> message: "";
+    in property <bool> hovered: false;
+    // The last row of a block has no rule.
+    in property <bool> divider: true;
+    callback clicked();
+    callback applied();
+    callback cancelled();
+
+    private property <bool> clickable: root.state == "idle" || root.state == "refused";
+    private property <bool> read-only: root.state == "read-only";
+    @testable out property <length> text-overflow: max(0px, label-text.preferred-width - label-text.width);
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.clickable;
+    height: lay.preferred-height;
+
+    lay := VerticalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            height: ShellGeometry.settings-dialog-row-height;
+
+            // The highlight reaches past the content edges so the label
+            // keeps the heading's x.
+            Rectangle {
+                x: -Theme.space-2;
+                width: parent.width + 2 * Theme.space-2;
+                background: root.clickable && (root.hovered || area.has-hover) ? Theme.surface-hover : transparent;
+                border-width: root.state == "listening" || root.state == "pending" || root.state == "refused" ? 1px : 0px;
+                border-color: root.state == "refused" ? Theme.status-failure : Theme.accent-default;
+                border-radius: Theme.radius-small;
+            }
+
+            area := TouchArea {
+                x: -Theme.space-2;
+                width: parent.width + 2 * Theme.space-2;
+                enabled: root.clickable;
+                mouse-cursor: root.clickable ? pointer : default;
+                clicked => { root.clicked(); }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-2;
+
+                label-text := Text {
+                    text: root.label;
+                    color: root.read-only ? Theme.text-secondary : Theme.text-primary;
+                    font-size: Theme.text-emphasis.size;
+                    font-weight: Theme.text-emphasis.weight;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                if root.state == "listening": Text {
+                    text: @tr("Shortcut row, prompt" => "Press a key…");
+                    color: Theme.accent-default;
+                    font-size: Theme.text-value.size;
+                    font-weight: Theme.text-value.weight;
+                    vertical-alignment: center;
+                }
+
+                if root.state == "pending": HorizontalLayout {
+                    spacing: Theme.space-1;
+
+                    ChordList {
+                        chords: root.previous;
+                        muted: true;
+                    }
+                    RowIcon { source: @image-url("../../../../assets/icons/chevron-right.svg"); }
+                    ChordList { chords: root.chords; }
+                    VerticalLayout {
+                        alignment: center;
+                        padding-left: Theme.space-1;
+
+                        FFButton {
+                            text: @tr("Shortcut row, button" => "Cancel");
+                            tooltip: @tr("Shortcut row, cancel tooltip" => "Keep the previous keys");
+                            clicked => { root.cancelled(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+
+                        FFButton {
+                            kind: "primary";
+                            text: @tr("Shortcut row, button" => "Apply");
+                            tooltip: @tr("Shortcut row, apply tooltip" => "Use the new keys instead of the old ones");
+                            clicked => { root.applied(); }
+                        }
+                    }
+                }
+
+                if root.state != "listening" && root.state != "pending": HorizontalLayout {
+                    spacing: Theme.space-1;
+
+                    if root.read-only: RowIcon {
+                        source: @image-url("../../../../assets/icons/lock.svg");
+                    }
+                    if root.clickable && (root.hovered || area.has-hover): RowIcon {
+                        source: @image-url("../../../../assets/icons/pencil.svg");
+                    }
+                    ChordList {
+                        chords: root.chords;
+                        muted: root.read-only;
+                    }
+                }
+            }
+        }
+
+        if root.state == "refused" && root.message != "": VerticalLayout {
+            padding-bottom: ShellGeometry.settings-status-gap;
+
+            FFStatusText {
+                text: root.message;
+                tone: "failure";
+                wrap: word-wrap;
+            }
+        }
+
+        if root.divider: FFDivider { }
+    }
+}

@@ -59,6 +59,57 @@ fn comparison_window_geometry() {
     assert_eq!(rect("ComparisonWindow::pane"), (1.0, 29.0, 818.0, 570.0));
 }
 
+/// The detached Live pane's placeholder is the docked pane's bare form: the
+/// same size for the same words, not the card.
+#[test]
+fn detached_live_placeholder_is_bare() {
+    use focusforge_gui::{AppWindow, ComparisonWindow, Shell};
+    use i_slint_backend_testing::ElementQuery;
+    use slint::ComponentHandle;
+
+    common::init_window_backend();
+    let app = AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    app.global::<Shell>().set_show_empty_state(false);
+    app.global::<Shell>().set_live_stack_selected(true);
+    let docked = ElementQuery::from_root(&app)
+        .match_id("FFCanvas::live-frame-placeholder")
+        .find_first()
+        .expect("the docked placeholder")
+        .size();
+
+    let window = ComparisonWindow::new().unwrap();
+    window.window().set_size(slint::PhysicalSize::new(820, 600));
+    window.set_live_pane("frame".into());
+    let detached = ElementQuery::from_root(&window)
+        .match_id("ComparisonWindow::live-placeholder")
+        .find_first()
+        .expect("the detached placeholder")
+        .size();
+    assert_eq!(detached, docked);
+}
+
+/// The tooltips `root` shows.
+fn shown_tooltips(
+    root: &impl i_slint_backend_testing::ElementRoot,
+) -> Vec<i_slint_backend_testing::ElementHandle> {
+    i_slint_backend_testing::ElementQuery::from_root(root)
+        .match_predicate(|element| element.type_name().as_deref() == Some("FFTooltip"))
+        .find_all()
+}
+
+/// A tooltip's words, then its shortcut caps.
+fn tooltip_texts(tooltip: &i_slint_backend_testing::ElementHandle) -> Vec<String> {
+    tooltip
+        .query_descendants()
+        .match_type_name("Text")
+        .find_all()
+        .iter()
+        .filter_map(|text| text.accessible_label())
+        .map(|label| label.to_string())
+        .collect()
+}
+
 /// Rests the pointer on `control` for the tooltip delay and returns the
 /// shown tooltip's text and its `(x, y, width, height)`.
 fn hover_tooltip(
@@ -66,29 +117,238 @@ fn hover_tooltip(
     root: &impl i_slint_backend_testing::ElementRoot,
     control: &i_slint_backend_testing::ElementHandle,
 ) -> (String, (f32, f32, f32, f32)) {
-    use i_slint_backend_testing::ElementQuery;
     use slint::platform::WindowEvent;
 
     window.dispatch_event(WindowEvent::PointerMoved {
         position: common::element_center(control),
     });
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
-    let tooltip = ElementQuery::from_root(root)
-        .match_predicate(|element| element.type_name().as_deref() == Some("FFTooltip"))
-        .find_first()
+    let shown = shown_tooltips(root);
+    let tooltip = shown
+        .first()
         .expect("hovering the control shows its tooltip through the control's own touch area");
-    let text = tooltip
-        .query_descendants()
-        .match_type_name("Text")
-        .find_first()
-        .and_then(|text| text.accessible_label())
+    let text = tooltip_texts(tooltip)
+        .into_iter()
+        .next()
         .expect("the tooltip holds its text");
     let position = tooltip.absolute_position();
     let size = tooltip.size();
-    (
-        text.to_string(),
-        (position.x, position.y, size.width, size.height),
-    )
+    (text, (position.x, position.y, size.width, size.height))
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn icon_button_tooltip() {
+    use focusforge_gui::AppWindow;
+    use i_slint_backend_testing::{ElementQuery, mock_elapsed_time};
+    use slint::platform::WindowEvent;
+
+    common::init_window_backend();
+    let app = AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let control = |label: &str| {
+        ElementQuery::from_root(&app)
+            .match_accessible_label(label)
+            .find_first()
+            .unwrap_or_else(|| panic!("no control {label:?}"))
+    };
+    let rest_on = |label: &str, millis| {
+        app.window().dispatch_event(WindowEvent::PointerMoved {
+            position: common::element_center(&control(label)),
+        });
+        mock_elapsed_time(Duration::from_millis(millis));
+    };
+
+    rest_on("Notifications", 300);
+    assert!(shown_tooltips(&app).is_empty(), "shown before the delay");
+    mock_elapsed_time(Duration::from_millis(300));
+    let shown = shown_tooltips(&app);
+    assert_eq!(shown.len(), 1, "the bell's tooltip");
+    assert_eq!(tooltip_texts(&shown[0]), ["Show notifications"]);
+    let (at, size) = (shown[0].absolute_position(), shown[0].size());
+    assert!(
+        at.x >= 0.0 && at.y >= 0.0 && at.x + size.width <= 1440.0 && at.y + size.height <= 900.0,
+        "the tooltip at {at:?} sized {size:?} lies inside the window"
+    );
+    app.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(720.0, 100.0),
+    });
+    mock_elapsed_time(Duration::from_millis(600));
+    assert!(
+        shown_tooltips(&app).is_empty(),
+        "stays after the pointer left"
+    );
+
+    // A control without a tooltip text shows nothing.
+    app.global::<Shell>().set_show_empty_state(false);
+    app.global::<Shell>().set_project_loaded(true);
+    rest_on("Stacking", 600);
+    assert!(shown_tooltips(&app).is_empty(), "an empty tooltip shows");
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn an_open_list_hides_the_tooltip_of_its_button() {
+    common::init_window_backend();
+    let app = focusforge_gui::AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let shell = app.global::<Shell>();
+    shell.set_show_empty_state(false);
+    shell.set_project_loaded(true);
+    shell.set_overlay_available(true);
+    let check = |id: &str, dock_tab: &str, set_open: &dyn Fn(bool)| {
+        shell.set_dock_tab(dock_tab.into());
+        let button = i_slint_backend_testing::ElementQuery::from_root(&app)
+            .match_id(id)
+            .find_first()
+            .unwrap_or_else(|| panic!("{id} is mounted"));
+        hover_tooltip(app.window(), &app, &button);
+        set_open(true);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
+        assert!(shown_tooltips(&app).is_empty(), "{id}: over its open list");
+        set_open(false);
+    };
+    check("FFImagesPanel::sort-button", "images", &|open| {
+        shell.set_images_sort_menu_open(open)
+    });
+    check("FFBottomBar::overlay-selector", "images", &|open| {
+        shell.set_overlay_mode_menu_open(open)
+    });
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn jog_tooltips_follow_the_step_size() {
+    use focusforge_gui::input_map::Action;
+    use focusforge_gui::{AppController, AppWindow, JogBarView};
+    use i_slint_backend_testing::ElementQuery;
+
+    common::init_window_backend();
+    let app = AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let shell = app.global::<Shell>();
+    shell.set_show_empty_state(false);
+    shell.set_live_stack_selected(true);
+    let controller = AppController::new();
+    focusforge_gui::bridge::push_input_map_view(&app, &controller);
+    let hover = |label: &str| {
+        let button = ElementQuery::from_root(&app)
+            .match_type_name("FFJogBar")
+            .find_first()
+            .expect("the jog bar")
+            .query_descendants()
+            .match_accessible_label(label)
+            .find_first()
+            .unwrap_or_else(|| panic!("no jog button {label:?}"));
+        hover_tooltip(app.window(), &app, &button);
+        tooltip_texts(&shown_tooltips(&app)[0])
+    };
+    let expected = |words: &str, action| {
+        let mut texts = vec![words.to_string()];
+        texts.extend(controller.action_key_caps(action));
+        texts
+    };
+
+    for (fine, back, forward) in [
+        (false, Action::JogBack, Action::JogForward),
+        (true, Action::JogBackFine, Action::JogForwardFine),
+    ] {
+        shell.set_jog_bar(JogBarView {
+            idle: true,
+            moving: true,
+            fine,
+            ..Default::default()
+        });
+        assert_eq!(
+            hover("Back"),
+            expected("Move the focus one step back", back),
+            "fine {fine}"
+        );
+        assert_eq!(
+            hover("Forward"),
+            expected("Move the focus one step forward", forward),
+            "fine {fine}"
+        );
+    }
+    assert_eq!(
+        hover("Stop"),
+        expected("Stop the motion, capture or search", Action::StopMotion)
+    );
+}
+
+/// The caption of the `component` row whose label reads `label`.
+fn row_caption(
+    app: &focusforge_gui::AppWindow,
+    component: &str,
+    label: &str,
+) -> i_slint_backend_testing::ElementHandle {
+    use i_slint_backend_testing::ElementQuery;
+
+    ElementQuery::from_root(app)
+        .match_type_name(component)
+        .find_all()
+        .into_iter()
+        .find_map(|row| {
+            // A caption is the component itself or the text inside it.
+            let itself = row.accessible_label().is_some_and(|text| text == label);
+            let inside = row
+                .query_descendants()
+                .match_type_name("Text")
+                .match_accessible_label(label)
+                .find_first();
+            if itself { Some(row) } else { inside }
+        })
+        .unwrap_or_else(|| panic!("no {component} captioned {label:?}"))
+}
+
+// tier: mantis-64; layer: GUI view
+#[test]
+fn parameter_label_shows_its_help_as_a_tooltip() {
+    use focusforge_gui::settings_panel::RowKind;
+    use focusforge_gui::{AppController, AppWindow};
+    use i_slint_backend_testing::mock_elapsed_time;
+    use slint::platform::WindowEvent;
+
+    common::init_window_backend();
+    let app = AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    app.global::<Shell>().set_project_loaded(true);
+    app.global::<Shell>().set_dock_tab("settings".into());
+    let mut controller = AppController::new();
+    common::open_mantis64_tab(&mut controller, "parameter_help_tooltip", 2);
+    focusforge_gui::bridge::push_settings_panel(&app, &controller);
+
+    let rows = controller.settings_panel().rows;
+    let first = |kinds: &[RowKind]| {
+        rows.iter()
+            .find(|row| kinds.contains(&row.kind) && !row.help.is_empty())
+            .unwrap_or_else(|| panic!("no {kinds:?} row with a help"))
+    };
+    let slider = first(&[RowKind::LinearFloat, RowKind::LogFloat, RowKind::Int]);
+    let switch = first(&[RowKind::Bool]);
+    for (component, row) in [("FFRowLabel", slider), ("FFRowText", switch)] {
+        let caption = row_caption(&app, component, &row.label);
+        let (shown, _) = hover_tooltip(app.window(), &app, &caption);
+        assert_eq!(shown, row.help, "{}", row.id);
+        assert_eq!(shown_tooltips(&app).len(), 1, "{}: one tooltip", row.id);
+    }
+
+    // A section heading and the method picker's label carry none.
+    let window_rows = app.global::<Shell>().get_settings_rows();
+    for (kind, component) in [("heading", "FFSectionHeading"), ("picker", "FFRowLabel")] {
+        use slint::Model as _;
+        let label = (0..window_rows.row_count())
+            .filter_map(|at| window_rows.row_data(at))
+            .find(|row| row.kind == kind)
+            .unwrap_or_else(|| panic!("no {kind} row"))
+            .label;
+        let caption = row_caption(&app, component, &label);
+        app.window().dispatch_event(WindowEvent::PointerMoved {
+            position: common::element_center(&caption),
+        });
+        mock_elapsed_time(Duration::from_millis(600));
+        assert!(shown_tooltips(&app).is_empty(), "{label:?} shows a tooltip");
+    }
 }
 
 // tier: synthetic; layer: GUI view
@@ -306,13 +566,13 @@ fn dock_back_restores_two_panes() {
     controller.undock_requested(PaneSource::Frame);
     app.global::<Shell>().set_detached_pane("frame".into());
     assert_eq!(app.get_canvas_pane_left_width(), 0.0);
-    assert_eq!(app.get_canvas_pane_right_width(), 1100.0);
+    assert_eq!(app.get_canvas_pane_right_width(), 1070.0);
 
     controller.undocked_window_closed(PaneSource::Frame);
     app.global::<Shell>().set_detached_pane("".into());
     assert_eq!(controller.detached_pane(), None);
-    assert_eq!(app.get_canvas_pane_left_width(), 542.0);
-    assert_eq!(app.get_canvas_pane_right_width(), 542.0);
+    assert_eq!(app.get_canvas_pane_left_width(), 530.0);
+    assert_eq!(app.get_canvas_pane_right_width(), 530.0);
 }
 
 /// A comparison capture needs a detached pane; the ready watchdog names an
@@ -472,6 +732,69 @@ fn unusable_save_folder_refuses_the_launch() {
     }
 }
 
+#[test]
+fn fuse_flag_refuses_bad_launch_arguments() {
+    use focusforge_core::params::ParamKind;
+
+    let dir = common::tree("refused_fuse");
+    let missing = dir.join("missing");
+    let file = dir.join("frame.tif");
+    std::fs::write(&file, b"x").expect("write the regular file");
+    let out_of_range = focusforge_core::registry::default_stack()
+        .expect("a default algorithm is registered")
+        .params()
+        .iter()
+        .find_map(|desc| match desc.kind {
+            ParamKind::Int { max, .. } => Some(format!("{}={}", desc.id, max + 1)),
+            ParamKind::Float { max, .. } => Some(format!("{}={}", desc.id, max + 1.0)),
+            _ => None,
+        })
+        .expect("the default algorithm has a numeric parameter");
+
+    let dir_arg = dir.display().to_string();
+    let (missing, file) = (missing.display().to_string(), file.display().to_string());
+    let cases: [(Vec<&str>, [&str; 2]); 6] = [
+        (vec!["--fuse", &missing], ["--fuse expects", &missing]),
+        (vec!["--fuse", &file], ["--fuse expects", &file]),
+        (
+            vec!["--fuse", &dir_arg, "--algorithm", "no-such-algorithm"],
+            ["--algorithm", "no-such-algorithm"],
+        ),
+        (
+            vec!["--fuse", &dir_arg, "--set", "no-such-key=1"],
+            ["--set", "no-such-key"],
+        ),
+        (
+            vec!["--fuse", &dir_arg, "--set", &out_of_range],
+            ["--set", out_of_range.split('=').next().unwrap()],
+        ),
+        (
+            vec!["--fuse", &dir_arg, "--set", "no-equals-sign"],
+            ["--set", "no-equals-sign"],
+        ),
+    ];
+    let commands = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (args, _))| {
+            let mut command = common::gui_bin(&format!("refused_fuse_{i}"));
+            command.args(args).args(["--exit-after", "500"]);
+            command
+        })
+        .collect();
+    for ((args, expected), output) in cases.iter().zip(run_together(commands)) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?} must refuse the launch: {stderr}"
+        );
+        for text in expected {
+            assert!(stderr.contains(text), "{args:?}: {stderr}");
+        }
+    }
+}
+
 /// The argv a program launching the window sends: frames as paths, a folder
 /// for the results, one export, a save and a quit.
 #[test]
@@ -532,13 +855,18 @@ fn save_folder_receives_the_export_and_the_process_exits_cleanly() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     listed.sort();
+    let algorithm = focusforge_core::registry::default_stack()
+        .expect("a default stacking algorithm is registered")
+        .id();
+    let export = format!("stack-{algorithm}.png");
+    // `-` sorts before `.`, so the export lists ahead of the project.
     assert_eq!(
         listed,
-        ["stack.ffp", "stack.png"],
+        [export.as_str(), "stack.ffp"],
         "only finished files remain: {stderr}"
     );
     let decoder = png::Decoder::new(std::io::BufReader::new(
-        std::fs::File::open(results.join("stack.png")).expect("open the export"),
+        std::fs::File::open(results.join(&export)).expect("open the export"),
     ));
     let reader = decoder.read_info().expect("the export decodes as PNG");
     // The aligner crops the border, so the export is a little smaller than a frame.
@@ -628,7 +956,7 @@ fn comparison_reopens_after_dock_and_main_close_exits() {
             "--close-main-after",
             "500",
             "--exit-after",
-            "15000",
+            "60000",
             "--screenshot",
         ])
         .arg(&watchdog_capture);
@@ -649,7 +977,8 @@ fn comparison_reopens_after_dock_and_main_close_exits() {
     );
     assert!(
         !watchdog_capture.exists(),
-        "main close did not exit before watchdog"
+        "main close did not exit before watchdog: {}",
+        String::from_utf8_lossy(&main_close_output.stderr)
     );
 }
 
@@ -1440,11 +1769,7 @@ fn job_tick_refreshes_the_toast_only_on_change() {
             (1..=newest).rev().collect::<Vec<_>>(),
             "{retained} retained: the center's rows"
         );
-        let plural = if retained == 0 { "" } else { "s" };
-        assert_eq!(
-            app.global::<Shell>().get_notification_count_text().as_str(),
-            format!("{newest} notification{plural}")
-        );
+        assert_eq!(app.global::<Shell>().get_notification_count(), newest);
         controller.lock().unwrap().cancel_fuse();
         ticks_until_settled(&controller);
     }

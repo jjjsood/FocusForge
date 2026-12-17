@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! The reusable `--set key=value` argument: parsing `key=value` text into
-//! pairs, and validating those pairs against a resolved algorithm's schema.
-//! This is the only place `--set` text becomes [`ParamValue`]s.
+//! pairs, which [`parse_settings`] validates against a resolved algorithm's
+//! schema.
 //!
 //! [`SetArgs`] is `#[command(flatten)]`ed into `algorithms`, `stack` and
 //! `align`.
 
 use clap::Args;
+pub use focusforge_core::params::parse_settings;
 use focusforge_core::params::{
     self, ParamDesc, ParamKind, ParamValue, ParamValues, ParamViolation,
 };
@@ -52,37 +53,6 @@ pub(crate) fn parse_key_val(s: &str) -> Result<(String, String), String> {
         return Err(format!("invalid KEY=VALUE: empty key in {s:?}"));
     }
     Ok((key.to_string(), value.to_string()))
-}
-
-/// Parses and validates `pairs` against `schema`, returning every setting or
-/// every violation (all pairs are visited, so several bad settings make one
-/// report). A repeated key is last-wins. [`ParamViolation::UnknownKey`] is
-/// built here; every other rejection is [`ParamValue::parse`]'s own.
-pub fn parse_settings(
-    schema: &[ParamDesc],
-    pairs: &[(String, String)],
-) -> Result<ParamValues, Vec<ParamViolation>> {
-    let mut values = ParamValues::new();
-    let mut violations = Vec::new();
-    for (key, text) in pairs {
-        match schema.iter().find(|d| &d.id == key) {
-            Some(desc) => match ParamValue::parse(desc, text) {
-                Ok(value) => {
-                    values.insert(key.clone(), value);
-                }
-                Err(err) => violations.extend(err.into_violations()),
-            },
-            None => violations.push(ParamViolation::UnknownKey {
-                key: key.clone(),
-                declared: schema.iter().map(|d| d.id.clone()).collect(),
-            }),
-        }
-    }
-    if violations.is_empty() {
-        Ok(values)
-    } else {
-        Err(violations)
-    }
 }
 
 /// The message of a rejected settings list: one line per violation.
@@ -180,6 +150,7 @@ mod tests {
                 advanced: false,
                 auto: None,
                 host_default: None,
+                enabled_by: None,
                 stack_max: None,
             },
             ParamDesc {
@@ -191,6 +162,7 @@ mod tests {
                 advanced: false,
                 auto: None,
                 host_default: None,
+                enabled_by: None,
                 stack_max: None,
             },
             ParamDesc {
@@ -202,6 +174,7 @@ mod tests {
                 advanced: false,
                 auto: None,
                 host_default: None,
+                enabled_by: None,
                 stack_max: None,
             },
             ParamDesc {
@@ -218,6 +191,7 @@ mod tests {
                 advanced: false,
                 auto: None,
                 host_default: None,
+                enabled_by: None,
                 stack_max: None,
             },
         ]

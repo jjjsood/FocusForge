@@ -9,32 +9,42 @@ import "../../../assets/fonts/Inter-SemiBold.ttf";
 // Not exported: the raw ramp stays unreachable from any other .slint file
 // or from Rust.
 global Primitives {
-    // Neutral ramp (Darkroom, Ramp A, Deep) -- 12 steps.
-    out property <color> neutral-950: #080808;
-    out property <color> neutral-900: #0E0E0E;
-    out property <color> neutral-850: #121212;
-    out property <color> neutral-800: #1A1A1A;
-    out property <color> neutral-700: #242424;
-    out property <color> neutral-600: #2E2E2E;
-    out property <color> neutral-500: #3A3A3A;
-    out property <color> neutral-400: #5A5A5A;
-    out property <color> neutral-300: #7A7A7A; // in the ramp, bound by no semantic token
-    out property <color> neutral-200: #9A9A9A;
-    out property <color> neutral-100: #C8C8C8;
-    out property <color> neutral-50: #F2F2F2;
-    // Pure black: the floating-surface shadow only.
+    // Greys, named by their hex byte.
+    out property <color> grey-08: #080808;
+    out property <color> grey-0a: #0A0A0A;
+    out property <color> grey-10: #101010;
+    out property <color> grey-15: #151515;
+    out property <color> grey-1b: #1B1B1B;
+    out property <color> grey-1f: #1F1F1F;
+    out property <color> grey-22: #222222;
+    out property <color> grey-24: #242424;
+    out property <color> grey-2a: #2A2A2A;
+    out property <color> grey-33: #333333;
+    out property <color> grey-3a: #3A3A3A;
+    out property <color> grey-5a: #5A5A5A;
+    out property <color> grey-8c: #8C8C8C;
+    out property <color> grey-b8: #B8B8B8;
+    out property <color> grey-ed: #EDEDED;
+    out property <color> white: #FFFFFF;
+    // Pure black: the dark contour of a floating surface.
     out property <color> black: #000000;
 
     // Accent ramp (orange) -- matching assets/logo.svg.
     out property <color> orange-400: #F08A55;
-    out property <color> orange-500: #E8763A;
+    out property <color> orange-500: #EA7A40;
     out property <color> orange-600: #C85F28;
     out property <color> orange-900: #2A1810;
+    // The text on an accent fill.
+    out property <color> orange-950: #120A05;
 
     // Status colours -- a recorded exception to the one-accent rule.
-    out property <color> red-500: #D9544D;
+    out property <color> red-500: #E5534B;
+    out property <color> amber-400: #E3AB3C;
+    out property <color> green-500: #5BB974;
+
+    // The warning pill: its own amber, and the lighter one for its text.
+    out property <color> amber-300: #E9B15A;
     out property <color> amber-500: #D9A441;
-    out property <color> green-500: #5AA469;
 }
 
 // No field sizes a control to fit an English string; `EnumVariant.label`
@@ -54,27 +64,35 @@ export struct TypeRole {
 // `get_text_on_accent()` on the Rust side.
 export global Theme {
     // Surfaces
-    out property <color> surface-canvas: Primitives.neutral-950;
-    out property <color> surface-base: Primitives.neutral-850;
-    out property <color> surface-raised: Primitives.neutral-800;
-    out property <color> surface-overlay: Primitives.neutral-700;
-    out property <color> surface-hover: Primitives.neutral-700;
-    out property <color> surface-disabled: Primitives.neutral-500;
+    out property <color> surface-canvas: Primitives.grey-0a;
+    out property <color> surface-window: Primitives.grey-10;
+    out property <color> surface-base: Primitives.grey-15;
+    out property <color> surface-raised: Primitives.grey-1b;
+    out property <color> surface-overlay: Primitives.grey-24;
+    out property <color> surface-thumb: Primitives.grey-33;
+    out property <color> surface-hover: Primitives.grey-2a;
+    out property <color> surface-disabled: Primitives.grey-3a;
+    // The tint of a selected or highlighted row that has no colour of its own.
+    out property <color> row-tint-neutral: Primitives.white.with-alpha(0.26);
+
+    // Input fields and selects
+    out property <color> field-fill: Primitives.grey-1f;
+    out property <color> field-border: Primitives.white.with-alpha(0.08);
 
     // Borders
-    out property <color> border-default: Primitives.neutral-600;
-    out property <color> border-strong: Primitives.neutral-500;
+    out property <color> border-default: Primitives.white.with-alpha(0.07);
+    out property <color> border-strong: Primitives.grey-3a;
     // The edge of a key cap.
-    out property <color> key-cap-edge: Primitives.neutral-400;
+    out property <color> key-cap-edge: Primitives.grey-33;
 
     // Text
-    out property <color> text-primary: Primitives.neutral-50;
-    out property <color> text-secondary: Primitives.neutral-100;
-    out property <color> text-muted: Primitives.neutral-200;
-    out property <color> text-disabled: Primitives.neutral-400;
-    out property <color> text-on-accent: Primitives.neutral-950;
+    out property <color> text-primary: Primitives.grey-ed;
+    out property <color> text-secondary: Primitives.grey-b8;
+    out property <color> text-muted: Primitives.grey-8c;
+    out property <color> text-disabled: Primitives.grey-5a;
+    out property <color> text-on-accent: Primitives.orange-950;
     // The brush cursor's ink, independent of `text-on-accent`'s meaning.
-    out property <color> cursor-ink: Primitives.neutral-950;
+    out property <color> cursor-ink: Primitives.grey-08;
 
     // Accent, with its interaction states
     out property <color> accent-default: Primitives.orange-500;
@@ -84,13 +102,47 @@ export global Theme {
 
     // Status -- the three recorded exceptions
     out property <color> status-failure: Primitives.red-500;
-    out property <color> status-warning: Primitives.amber-500;
+    out property <color> status-warning: Primitives.amber-400;
     out property <color> status-success: Primitives.green-500;
+
+    // The warning pill
+    out property <color> pill-warning-text: Primitives.amber-300;
+    out property <color> pill-warning-fill: Primitives.amber-500.with-alpha(0.12);
+    out property <color> pill-warning-border: Primitives.amber-500.with-alpha(0.25);
+
+    // Keyboard focus: an outline `focus-width` wide, `focus-offset` away from
+    // the element.
+    out property <color> focus-outline: Primitives.orange-500.with-alpha(0.85);
+    out property <length> focus-width: 2px;
+    out property <length> focus-offset: 2px;
+    // The focus-gap box on the live running view.
+    out property <color> focus-gap-outline: Primitives.amber-300.with-alpha(0.9);
+    out property <length> focus-gap-width: 1.5px;
+
+    // A floating surface: a light edge 1 px inside its box, a dark contour
+    // 1 px outside it.
+    out property <color> elevation-edge-light: Primitives.white.with-alpha(0.12);
+    out property <color> elevation-edge-dark: Primitives.black.with-alpha(0.65);
+
+    // The step calculator's accent tints.
+    out property <color> calc-tint-low: Primitives.orange-500.with-alpha(0.07);
+    out property <color> calc-tint-high: Primitives.orange-500.with-alpha(0.16);
+    // The jog bar's chosen chip and its buttons.
+    out property <color> jog-chip-fill: Primitives.grey-2a;
+    out property <color> jog-chip-ring: Primitives.white.with-alpha(0.12);
+    // The flagged frame row.
+    out property <color> row-flagged-fill: Primitives.grey-22;
+    // The border of the current project card.
+    out property <color> card-current-border: Primitives.white.with-alpha(0.38);
+    // The knob of an on toggle.
+    out property <color> toggle-knob-on: Primitives.white;
+    // The pill behind a pane label and the pane expand button.
+    out property <color> pane-label-fill: Primitives.grey-0a.with-alpha(0.62);
 
     // Type
     out property <string> font-family: "Inter";
-    out property <TypeRole> text-section: {
-        size: 10px, weight: 600, line-height: 1.2, letter-spacing: 0.6px, uppercase: true,
+    out property <TypeRole> text-section-title: {
+        size: 12px, weight: 600, line-height: 1.45, letter-spacing: 0px, uppercase: false,
     };
     out property <TypeRole> text-body: {
         size: 12px, weight: 400, line-height: 1.45, letter-spacing: 0px, uppercase: false,
@@ -98,17 +150,29 @@ export global Theme {
     out property <TypeRole> text-value: {
         size: 12px, weight: 500, line-height: 1.45, letter-spacing: 0px, uppercase: false,
     };
-    out property <TypeRole> text-value-strong: {
-        size: 12px, weight: 600, line-height: 1.45, letter-spacing: 0px, uppercase: false,
-    };
-    out property <TypeRole> text-key-cap: {
-        size: 10px, weight: 600, line-height: 1.2, letter-spacing: 0px, uppercase: false,
-    };
-    out property <TypeRole> text-flyout-title: {
+    out property <TypeRole> text-emphasis-strong: {
         size: 13px, weight: 600, line-height: 1.4, letter-spacing: 0px, uppercase: false,
+    };
+    out property <TypeRole> text-emphasis-medium: {
+        size: 13px, weight: 500, line-height: 1.4, letter-spacing: 0px, uppercase: false,
     };
     out property <TypeRole> text-emphasis: {
         size: 13px, weight: 400, line-height: 1.4, letter-spacing: 0px, uppercase: false,
+    };
+    out property <TypeRole> text-pill: {
+        size: 10px, weight: 600, line-height: 1.45, letter-spacing: 0px, uppercase: false,
+    };
+    out property <TypeRole> text-caption: {
+        size: 11px, weight: 400, line-height: 1.45, letter-spacing: 0px, uppercase: false,
+    };
+    out property <TypeRole> text-caption-strong: {
+        size: 11px, weight: 600, line-height: 1.45, letter-spacing: 0px, uppercase: false,
+    };
+    out property <TypeRole> text-drawing: {
+        size: 12.9px, weight: 400, line-height: 1.45, letter-spacing: 0px, uppercase: false,
+    };
+    out property <TypeRole> text-drawing-strong: {
+        size: 12.9px, weight: 600, line-height: 1.45, letter-spacing: 0px, uppercase: false,
     };
     out property <TypeRole> text-title: {
         size: 15px, weight: 600, line-height: 1.3, letter-spacing: 0px, uppercase: false,
@@ -126,19 +190,20 @@ export global Theme {
     out property <length> space-8: 32px;
     out property <length> space-12: 48px;
 
-    // Floating surfaces (a flyout, a palette): the shadow they cast.
-    out property <color> shadow-floating-color: Primitives.black.with-alpha(0.6);
-    out property <length> shadow-floating-offset-y: 12px;
-    out property <length> shadow-floating-blur: 30px;
-    // The dimming over the canvas behind the function search palette.
-    out property <color> scrim-palette: Primitives.neutral-950.with-alpha(0.55);
+    // The dimming over the canvas behind a modal dialog and the function
+    // search palette.
+    out property <color> scrim-palette: Primitives.grey-08.with-alpha(0.55);
 
-    // Radii -- a flat scale, deliberately not the brand's 22% corner.
-    out property <length> radius-xs: 2px;
-    out property <length> radius-sm: 3px;
-    out property <length> radius-md: 5px;
-    out property <length> radius-lg: 8px;
-    out property <length> radius-full: 999px;
+    // Radii -- a flat scale, deliberately not the brand's 22% corner, plus
+    // the two off-scale radii.
+    out property <length> radius-small: 6px;
+    out property <length> radius-field: 8px;
+    out property <length> radius-row: 10px;
+    out property <length> radius-card: 12px;
+    out property <length> radius-dialog: 14px;
+    out property <length> radius-pill: 999px;
+    out property <length> radius-chip: 4px;
+    out property <length> radius-focus-gap: 4px;
 
     // Icon size ladder -- 20 / 16 / 14. 24 is the construction grid, not
     // a ladder size.
@@ -174,8 +239,11 @@ export global Theme {
     out property <duration> entry-fill: reduce-motion ? 0ms : 350ms;
     out property <duration> entry-fill-stagger: reduce-motion ? 0ms : 30ms;
     out property <duration> entry-fill-span: reduce-motion ? 0ms : 500ms;
-    // The alpha of an overlap segment whose pair has too few sharp areas to
-    // be sure.
+    // The alpha of an overlap segment away from the selected frame, and of
+    // one whose pair has too few sharp areas to be sure.
+    out property <float> overlap-tinted-opacity: 0.32;
+    // A selected row's fill: its own colour at this alpha.
+    out property <float> row-tint-opacity: 0.30;
     out property <float> overlap-dimmed-opacity: 0.45;
     // The loading band: one pass across its field at a constant speed, how
     // far each further row trails the one above, and its fade when the work

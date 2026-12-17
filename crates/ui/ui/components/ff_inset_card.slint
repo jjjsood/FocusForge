@@ -15,12 +15,14 @@ import { FFButton } from "ff_button.slint";
 export component FFInsetCard inherits Rectangle {
     in property <string> title: "";
     // The accessible name of the ×.
-    in property <string> close-name: "Close";
+    in property <string> close-name: @tr("Inset card, close button" => "Close");
     in property <bool> open: true;
     in property <string> opener-text: "";
     in property <image> opener-icon;
     in property <bool> opener-enabled: true;
     in property <length> opener-width: 0px;
+    // The opener's tooltip; empty shows nothing.
+    in property <string> opener-tooltip: "";
     // A note that points at settings kept elsewhere; it shows `note` and nothing else.
     in property <bool> linked: false;
     in property <string> note: "";
@@ -28,6 +30,8 @@ export component FFInsetCard inherits Rectangle {
     callback closed();
 
     property <length> opener-height: ShellGeometry.field-height;
+    // The closed card is as wide as the opener asks and its label needs.
+    property <length> closed-width: max(root.opener-width, opener-button.preferred-width);
 
     height: root.linked ? linked-note.height : frame.height;
 
@@ -37,10 +41,10 @@ export component FFInsetCard inherits Rectangle {
         height: note-text.preferred-height + 2 * Theme.space-3;
         border-width: 1px;
         border-color: Theme.border-strong;
-        border-radius: Theme.radius-md;
+        border-radius: Theme.radius-field;
         accessible-role: text;
         accessible-label: root.note;
-        accessible-description: "linked";
+        accessible-description: @tr("Inset card, accessibility description" => "linked");
 
         Image {
             x: Theme.space-3;
@@ -66,12 +70,12 @@ export component FFInsetCard inherits Rectangle {
         visible: !root.linked && (root.open || self.height > root.opener-height);
         x: 0px;
         y: 0px;
-        width: root.open ? root.width : root.opener-width;
+        width: root.open ? root.width : root.closed-width;
         height: root.open ? content.preferred-height : root.opener-height;
         background: Theme.surface-overlay;
         border-width: 1px;
         border-color: root.open ? transparent : Theme.border-strong;
-        border-radius: root.open ? Theme.radius-md : Theme.radius-sm;
+        border-radius: root.open ? Theme.radius-field : Theme.radius-small;
         animate width, height, border-radius, border-color { duration: Theme.motion-fast; easing: ease-out; }
 
         // Cuts the content to the growing frame; a clip on the rounded frame
@@ -107,6 +111,7 @@ export component FFInsetCard inherits Rectangle {
                         pad: Theme.space-1;
                         quiet: true;
                         name: root.close-name;
+                        tooltip: root.close-name;
                         triggered => { root.closed(); }
                     }
                 }
@@ -118,16 +123,18 @@ export component FFInsetCard inherits Rectangle {
         }
     }
 
-    if !root.linked && !root.open && frame.height <= root.opener-height: FFButton {
+    opener-button := FFButton {
+        visible: !root.linked && !root.open && frame.height <= root.opener-height;
         x: 0px;
         y: 0px;
-        width: root.opener-width;
+        width: root.closed-width;
         height: root.opener-height;
         bordered: true;
         enabled: root.opener-enabled;
         text: root.opener-text;
         has-icon: true;
         icon-source: root.opener-icon;
+        tooltip: root.opener-tooltip;
         clicked => { root.opened(); }
     }
 }

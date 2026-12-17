@@ -1,12 +1,13 @@
 # Stacking settings (docs/guide/stacking.md) and Alignment (docs/guide/alignment.md).
 # The Settings panel has no scroll wheel under MCP, so shots that need the whole
-# panel use a taller window instead of scrolling.
+# panel use a taller window instead of scrolling. A click on the bottom bar
+# moves the pointer off a More bar so its tooltip is not in the picture.
 
 [[shot]]
 name  = "stacking-tab-launch"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 size  = "1280x880"
-steps = [["wait-text", "DEFAULT", "120"], ["wait-id", "FFResetAll::area"], ["pause", "800"]]
+steps = [["wait-text", "Default", "120"], ["wait-id", "FFResetAll::area"], ["pause", "800"]]
 out   = "assets/manual/stacking/stacking-tab-launch.png"
 crop  = "AppWindow::dock"
 
@@ -14,7 +15,7 @@ crop  = "AppWindow::dock"
 name  = "stacking-fuse-picker"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 steps = [
-  ["wait-text", "DEFAULT", "120"],
+  ["wait-text", "Default", "120"],
   ["click-id", "FFMenu::root", "1"],
   ["wait-id", "FFMenuList::option-area"],
   ["pause", "500"],
@@ -28,12 +29,14 @@ name  = "stacking-soft-transitions"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 size  = "1280x1000"
 steps = [
-  ["wait-text", "DEFAULT", "120"],
+  ["wait-text", "Default", "120"],
   ["click-id", "FFMenu::root", "1"],
   ["click-id", "FFMenuList::option-area", "1"],
-  ["wait-text", "Sharp-source preference"],
+  ["wait-text", "Prefer sharpest frame"],
   ["click-id", "FFMoreToggle::header-area", "2"],
-  ["wait-text", "Radius"],
+  ["wait-text", "radius"],
+  ["pause", "500"],
+  ["click-id", "FFBottomBar::status-text"],
   ["pause", "500"],
 ]
 out   = "assets/manual/stacking/stacking-soft-transitions.png"
@@ -45,11 +48,13 @@ name  = "stacking-focus-map"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 size  = "1280x1000"
 steps = [
-  ["wait-text", "DEFAULT", "120"],
+  ["wait-text", "Default", "120"],
   ["click-id", "FFMenu::root", "1"],
   ["click-id", "FFMenuList::option-area", "2"],
   ["click-id", "FFMoreToggle::header-area", "2"],
-  ["wait-text", "Smoothing Radius"],
+  ["wait-text", "Smoothing (px)"],
+  ["pause", "500"],
+  ["click-id", "FFBottomBar::status-text"],
   ["pause", "500"],
 ]
 out   = "assets/manual/stacking/stacking-focus-map.png"
@@ -59,10 +64,13 @@ pad   = 8
 [[shot]]
 name  = "stacking-details-levels"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
+size  = "1280x1100"
 steps = [
-  ["wait-text", "DEFAULT", "120"],
+  ["wait-text", "Default", "120"],
   ["click-id", "FFMoreToggle::header-area", "2"],
-  ["wait-text", "Levels"],
+  ["wait-text", "Detail levels"],
+  ["pause", "500"],
+  ["click-id", "FFBottomBar::status-text"],
   ["pause", "500"],
 ]
 out   = "assets/manual/stacking/stacking-details-levels.png"
@@ -74,9 +82,11 @@ name  = "stacking-prepare"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 size  = "1280x1000"
 steps = [
-  ["wait-text", "DEFAULT", "120"],
+  ["wait-text", "Default", "120"],
   ["click-id", "FFMoreToggle::header-area", "0"],
   ["wait-text", "Target brightness (stops)"],
+  ["pause", "500"],
+  ["click-id", "FFBottomBar::status-text"],
   ["pause", "500"],
 ]
 out   = "assets/manual/stacking/stacking-prepare.png"
@@ -88,7 +98,7 @@ name  = "stacking-prepare-on"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 size  = "1280x1000"
 steps = [
-  ["wait-text", "DEFAULT", "120"],
+  ["wait-text", "Default", "120"],
   ["click-id", "FFMoreToggle::header-area", "0"],
   ["wait-text", "Target brightness (stops)"],
   ["click-id", "FFToggle::area", "0"],
@@ -107,9 +117,11 @@ name  = "stacking-align-more"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 size  = "1280x1300"
 steps = [
-  ["wait-text", "DEFAULT", "120"],
+  ["wait-text", "Default", "120"],
   ["click-id", "FFMoreToggle::header-area", "1"],
-  ["wait-text", "Reference Frame"],
+  ["wait-text", "Reference frame"],
+  ["pause", "500"],
+  ["click-id", "FFBottomBar::status-text"],
   ["pause", "500"],
 ]
 out   = "assets/manual/alignment/align-more.png"
@@ -121,7 +133,7 @@ name  = "stacking-align-off"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 size  = "1280x880"
 steps = [
-  ["wait-text", "DEFAULT", "120"],
+  ["wait-text", "Default", "120"],
   ["click-id", "FFToggle::area", "0"],
   ["pause", "800"],
 ]
@@ -133,7 +145,7 @@ pad   = 8
 name  = "stacking-locked-during-run"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings", "--slow-run", "1"]
 steps = [
-  ["wait-text", "DEFAULT", "120"],
+  ["wait-text", "Default", "120"],
   ["click-id", "FFToolbar::fuse-button"],
   ["wait-id", "FFToolbar::pause-button", "120"],
   ["wait-text", " of 8", "60"],
@@ -145,7 +157,7 @@ out   = "assets/manual/stacking/stacking-locked-during-run.png"
 name  = "stacking-keep-dialog"
 args  = ["--open", "fixtures/mantis-512/frames", "--dock-tab", "settings"]
 steps = [
-  ["wait-text", "DEFAULT", "120"],
+  ["wait-text", "Default", "120"],
   ["click-id", "FFToolbar::fuse-button"],
   ["wait-id", "AppWindow::divergence-warning", "900"],
   ["pause", "800"],

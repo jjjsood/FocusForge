@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Generated from the parameter schemas; do not edit. Regenerate with
+// FOCUSFORGE_REGENERATE_PARAM_TEXTS=1 cargo test -p focusforge-gui --lib param_texts_lookup_file_matches_the_schemas
+
+export global ParamTexts {
+    public pure function label(schema: string, id: string, english: string) -> string {
+        if schema == "stacking/depth-map" { return label-0(id, english); }
+        if schema == "stacking/laplacian" { return label-1(id, english); }
+        if schema == "align/pyramidal-ecc" { return label-2(id, english); }
+        if schema == "stacking/weighted-average" { return label-3(id, english); }
+        if schema == "project/prepare" { return label-4(id, english); }
+        if schema == "project/align" { return label-5(id, english); }
+        if schema == "project/finish" { return label-6(id, english); }
+        if schema == "export/tiff" { return label-7(id, english); }
+        if schema == "export/png" { return label-8(id, english); }
+        if schema == "export/jpeg" { return label-9(id, english); }
+        if schema == "step-plan" { return label-11(id, english); }
+        if schema == "sharp-areas" { return label-12(id, english); }
+        if schema == "function/brush" { return label-13(id, english); }
+        if schema == "capture/sequencer" { return label-15(id, english); }
+        if schema == "capture/jog" { return label-16(id, english); }
+        if schema == "capture/mechanics" { return label-17(id, english); }
+        if schema == "capture/second-axis" { return label-18(id, english); }
+        if schema == "capture/reshoot" { return label-19(id, english); }
+        if schema == "capture-backend/wemacro" { return label-20(id, english); }
+        if schema == "capture-backend/grbl" { return label-21(id, english); }
+        if schema == "capture-backend/process" { return label-22(id, english); }
+        if schema == "capture-backend/ccapi" { return label-23(id, english); }
+        if schema == "capture-backend/folder" { return label-24(id, english); }
+        return english;
+    }
+    public pure function help(schema: string, id: string, english: string) -> string {
+        if schema == "stacking/depth-map" { return help-0(id, english); }
+        if schema == "stacking/laplacian" { return help-1(id, english); }
+        if schema == "align/pyramidal-ecc" { return help-2(id, english); }
+        if schema == "stacking/weighted-average" { return help-3(id, english); }
+        if schema == "project/prepare" { return help-4(id, english); }
+        if schema == "project/align" { return help-5(id, english); }
+        if schema == "project/finish" { return help-6(id, english); }
+        if schema == "export/tiff" { return help-7(id, english); }
+        if schema == "export/png" { return help-8(id, english); }
+        if schema == "export/jpeg" { return help-9(id, english); }
+        if schema == "step-plan" { return help-11(id, english); }
+        if schema == "function/brush" { return help-13(id, english); }
+        return english;
+    }
+    public pure function choice(schema: string, id: string, variant: string, english: string) -> string {
+        if schema == "align/pyramidal-ecc" { return choice-2(id, variant, english); }
+        if schema == "export/tiff" { return choice-7(id, variant, english); }
+        if schema == "export/png" { return choice-8(id, variant, english); }
+        if schema == "export/jpeg" { return choice-9(id, variant, english); }
+        if schema == "step-plan" { return choice-11(id, variant, english); }
+        if schema == "function/brush" { return choice-13(id, variant, english); }
+        if schema == "capture-backend/wemacro" { return choice-20(id, variant, english); }
+        if schema == "capture-backend/grbl" { return choice-21(id, variant, english); }
+        return english;
+    }
+    public pure function method(id: string, english: string) -> string {
+        if id == "depth-map" { return @tr("Method name, depth-map" => "Focus map"); }
+        if id == "laplacian" { return @tr("Method name, laplacian" => "Details"); }
+        if id == "pyramidal-ecc" { return @tr("Method name, pyramidal-ecc" => "Pyramidal ECC"); }
+        if id == "weighted-average" { return @tr("Method name, weighted-average" => "Soft transitions"); }
+        return english;
+    }
+    pure function label-0(id: string, english: string) -> string {
+        if id == "score-radius" { return @tr("Setting name, stacking/depth-map score-radius; the part in parentheses is the unit and stays last" => "Sharpness radius (px)"); }
+        if id == "smoothing-radius" { return @tr("Setting name, stacking/depth-map smoothing-radius; the part in parentheses is the unit and stays last" => "Smoothing (px)"); }
+        if id == "featureless-smoothing" { return @tr("Setting name, stacking/depth-map featureless-smoothing" => "Smooth featureless areas"); }
+        return english;
+    }
+    pure function help-0(id: string, english: string) -> string {
+        if id == "score-radius" { return @tr("Setting help, stacking/depth-map score-radius" => "How far, in pixels, each pixel looks around itself to judge how sharp it is."); }
+        if id == "smoothing-radius" { return @tr("Setting help, stacking/depth-map smoothing-radius" => "How far, in pixels, the sharpness map is smoothed so that neighbouring pixels agree on which frame is in focus."); }
+        if id == "featureless-smoothing" { return @tr("Setting help, stacking/depth-map featureless-smoothing" => "Blends the frames where none is clearly sharper than the others, such as clear sky, out-of-focus background or smooth surfaces, instead of keeping the noisiest one; 0 turns it off (the default), 0.3 is a sensible value and higher values blend more areas but can soften real detail."); }
+        return english;
+    }
+    pure function label-1(id: string, english: string) -> string {
+        if id == "levels" { return @tr("Setting name, stacking/laplacian levels" => "Detail levels"); }
+        if id == "featureless-smoothing" { return @tr("Setting name, stacking/laplacian featureless-smoothing" => "Smooth featureless areas"); }
+        if id == "range-projection" { return @tr("Setting name, stacking/laplacian range-projection" => "Range projection"); }
+        if id == "range-projection-radius" { return @tr("Setting name, stacking/laplacian range-projection-radius" => "Range projection radius"); }
+        return english;
+    }
+    pure function help-1(id: string, english: string) -> string {
+        if id == "levels" { return @tr("Setting help, stacking/laplacian levels" => "How many layers of detail are compared and blended; the automatic value suits the image size."); }
+        if id == "featureless-smoothing" { return @tr("Setting help, stacking/laplacian featureless-smoothing" => "Blends the frames where none is clearly sharper than the others, such as clear sky, out-of-focus background or smooth surfaces, instead of keeping the noisiest one; 0 turns it off (the default), 0.3 is a sensible value and higher values blend more areas but can soften real detail."); }
+        if id == "range-projection" { return @tr("Setting help, stacking/laplacian range-projection" => "Pulls the result back into the brightness range of the source frames where it falls outside it over a wide area, such as the dark ring around a bright subject, at the cost of a slower fusion that uses more memory."); }
+        if id == "range-projection-radius" { return @tr("Setting help, stacking/laplacian range-projection-radius" => "Radius in pixels of the smallest area outside the source brightness range that range projection corrects; smaller values also correct thinner rims but change more pixels in noisy images."); }
+        return english;
+    }
+    pure function label-2(id: string, english: string) -> string {
+        if id == "mode" { return @tr("Setting name, align/pyramidal-ecc mode" => "Corrects"); }
+        if id == "max-iterations" { return @tr("Setting name, align/pyramidal-ecc max-iterations" => "Max iterations"); }
+        if id == "epsilon-px" { return @tr("Setting name, align/pyramidal-ecc epsilon-px; the part in parentheses is the unit and stays last" => "Epsilon (px)"); }
+        if id == "pyramid-depth" { return @tr("Setting name, align/pyramidal-ecc pyramid-depth" => "Pyramid depth"); }
+        if id == "reference-policy" { return @tr("Setting name, align/pyramidal-ecc reference-policy" => "Align each frame to"); }
+        if id == "reference-frame" { return @tr("Setting name, align/pyramidal-ecc reference-frame" => "Reference frame"); }
+        return english;
+    }
+    pure function help-2(id: string, english: string) -> string {
+        if id == "mode" { return @tr("Setting help, align/pyramidal-ecc mode" => "Shift only follows a camera that moves between shots, while Shift, rotation and scale also follows the slight turn and change of size that refocusing causes (focus breathing)."); }
+        if id == "max-iterations" { return @tr("Setting help, align/pyramidal-ecc max-iterations" => "The most correction steps alignment spends on each pyramid level of a frame, after which it keeps the best match found so far instead of failing, so raising it only costs time on frames that are hard to align."); }
+        if id == "epsilon-px" { return @tr("Setting help, align/pyramidal-ecc epsilon-px" => "How small, in pixels at full size, a correction step has to get before alignment treats a frame as settled, so a smaller value aligns more precisely and takes longer."); }
+        if id == "pyramid-depth" { return @tr("Setting help, align/pyramidal-ecc pyramid-depth" => "How many reduced copies of each frame alignment works through before the full-size pass, where automatic picks the deepest that keeps the smallest copy at least 64 px on its shorter side, so frames under 127 px align at full size only and a 512 px frame gets 3."); }
+        if id == "reference-policy" { return @tr("Setting help, align/pyramidal-ecc reference-policy" => "Whether every frame registers against one anchor frame, or chains hop-by-hop through its neighbours toward the reference."); }
+        if id == "reference-frame" { return @tr("Setting help, align/pyramidal-ecc reference-frame" => "Which frame the stack registers against: the first, the middle, or the last."); }
+        return english;
+    }
+    pure function choice-2(id: string, variant: string, english: string) -> string {
+        if id == "mode" && variant == "translation" { return @tr("Setting choice, align/pyramidal-ecc mode translation" => "Shift only"); }
+        if id == "mode" && variant == "rotation-scale" { return @tr("Setting choice, align/pyramidal-ecc mode rotation-scale" => "Shift, rotation and scale"); }
+        if id == "reference-policy" && variant == "anchor" { return @tr("Setting choice, align/pyramidal-ecc reference-policy anchor" => "The reference frame"); }
+        if id == "reference-policy" && variant == "chain" { return @tr("Setting choice, align/pyramidal-ecc reference-policy chain" => "Its neighbour"); }
+        if id == "reference-frame" && variant == "first" { return @tr("Setting choice, align/pyramidal-ecc reference-frame first" => "First"); }
+        if id == "reference-frame" && variant == "middle" { return @tr("Setting choice, align/pyramidal-ecc reference-frame middle" => "Middle"); }
+        if id == "reference-frame" && variant == "last" { return @tr("Setting choice, align/pyramidal-ecc reference-frame last" => "Last"); }
+        return english;
+    }
+    pure function label-3(id: string, english: string) -> string {
+        if id == "radius" { return @tr("Setting name, stacking/weighted-average radius; the part in parentheses is the unit and stays last" => "Sharpness radius (px)"); }
+        if id == "weight-exponent" { return @tr("Setting name, stacking/weighted-average weight-exponent" => "Prefer sharpest frame"); }
+        return english;
+    }
+    pure function help-3(id: string, english: string) -> string {
+        if id == "radius" { return @tr("Setting help, stacking/weighted-average radius" => "How far, in pixels, each pixel looks around itself to judge how sharp it is."); }
+        if id == "weight-exponent" { return @tr("Setting help, stacking/weighted-average weight-exponent" => "How strongly the sharpest frame is preferred where frames overlap: low values blend smoothly, high values lean toward picking the sharpest source."); }
+        return english;
+    }
+    pure function label-4(id: string, english: string) -> string {
+        if id == "equalize" { return @tr("Setting name, project/prepare equalize" => "Equalize brightness"); }
+        if id == "equalize-max-gain" { return @tr("Setting name, project/prepare equalize-max-gain; the part in parentheses is the unit and stays last" => "Max brightness boost (×)"); }
+        if id == "equalize-target" { return @tr("Setting name, project/prepare equalize-target; the part in parentheses is the unit and stays last" => "Target brightness (stops)"); }
+        if id == "defect-removal" { return @tr("Setting name, project/prepare defect-removal" => "Remove sensor defects"); }
+        if id == "hot-pixels" { return @tr("Setting name, project/prepare hot-pixels" => "Find hot pixels"); }
+        if id == "hot-pixel-threshold" { return @tr("Setting name, project/prepare hot-pixel-threshold" => "Hot pixel threshold"); }
+        if id == "defect-grow-radius" { return @tr("Setting name, project/prepare defect-grow-radius" => "Grow defect mask"); }
+        return english;
+    }
+    pure function help-4(id: string, english: string) -> string {
+        if id == "equalize" { return @tr("Setting help, project/prepare equalize" => "Evens out brightness between frames before they are aligned by giving each frame one gain, the same on every channel, that brings its average brightness to a target shared by all frames, leaving the source files unchanged."); }
+        if id == "equalize-max-gain" { return @tr("Setting help, project/prepare equalize-max-gain" => "Only used when brightness equalization is on: the largest change in brightness a frame may get in either direction, so 1.25 allows gains from 0.8 to 1.25."); }
+        if id == "equalize-target" { return @tr("Setting help, project/prepare equalize-target" => "Only used when brightness equalization is on: 0.0 keeps the average brightness of the stacked sources, and each stop up or down doubles or halves that shared target for every frame, leaving the source files unchanged."); }
+        if id == "defect-removal" { return @tr("Setting help, project/prepare defect-removal" => "Replaces stuck, hot and dead sensor pixels from their neighbours before the frames are aligned, leaving the source files unchanged."); }
+        if id == "hot-pixels" { return @tr("Setting help, project/prepare hot-pixels" => "Only used when defect removal is on: finds pixels that differ from their neighbours at the same position in more than half the frames."); }
+        if id == "hot-pixel-threshold" { return @tr("Setting help, project/prepare hot-pixel-threshold" => "Only used when hot pixels are found automatically: how many times its neighbourhood's spread a pixel must differ from the neighbourhood's median to count as a hot pixel; higher finds fewer."); }
+        if id == "defect-grow-radius" { return @tr("Setting help, project/prepare defect-grow-radius" => "Only used with a defect mask file: widens every painted defect by this many pixels; 0 keeps the mask as painted."); }
+        return english;
+    }
+    pure function label-5(id: string, english: string) -> string {
+        if id == "align" { return @tr("Setting name, project/align align" => "Enabled"); }
+        return english;
+    }
+    pure function help-5(id: string, english: string) -> string {
+        if id == "align" { return @tr("Setting help, project/align align" => "Registers every frame onto the reference before fusing; off fuses the frames as read."); }
+        return english;
+    }
+    pure function label-6(id: string, english: string) -> string {
+        if id == "auto-crop" { return @tr("Setting name, project/finish auto-crop" => "Auto-crop"); }
+        return english;
+    }
+    pure function help-6(id: string, english: string) -> string {
+        if id == "auto-crop" { return @tr("Setting help, project/finish auto-crop" => "Trims the result to the area every aligned frame covers; turn it off to keep the full frame."); }
+        return english;
+    }
+    pure function label-7(id: string, english: string) -> string {
+        if id == "tiff-bits" { return @tr("Setting name, export/tiff tiff-bits" => "Bit depth"); }
+        if id == "tiff-compression" { return @tr("Setting name, export/tiff tiff-compression" => "Compression"); }
+        return english;
+    }
+    pure function help-7(id: string, english: string) -> string {
+        if id == "tiff-bits" { return @tr("Setting help, export/tiff tiff-bits" => "16-bit keeps every sample of the result image; 8-bit rounds each sample through the same conversion JPEG uses."); }
+        if id == "tiff-compression" { return @tr("Setting help, export/tiff tiff-compression" => "None keeps every strip uncompressed; LZW and ZIP are both lossless."); }
+        return english;
+    }
+    pure function choice-7(id: string, variant: string, english: string) -> string {
+        if id == "tiff-bits" && variant == "16" { return @tr("Setting choice, export/tiff tiff-bits 16" => "16-bit"); }
+        if id == "tiff-bits" && variant == "8" { return @tr("Setting choice, export/tiff tiff-bits 8" => "8-bit"); }
+        if id == "tiff-compression" && variant == "none" { return @tr("Setting choice, export/tiff tiff-compression none" => "None"); }
+        if id == "tiff-compression" && variant == "lzw" { return @tr("Setting choice, export/tiff tiff-compression lzw" => "LZW"); }
+        if id == "tiff-compression" && variant == "deflate" { return @tr("Setting choice, export/tiff tiff-compression deflate" => "ZIP"); }
+        return english;
+    }
+    pure function label-8(id: string, english: string) -> string {
+        if id == "png-bits" { return @tr("Setting name, export/png png-bits" => "Bit depth"); }
+        if id == "png-compression" { return @tr("Setting name, export/png png-compression" => "Compression"); }
+        return english;
+    }
+    pure function help-8(id: string, english: string) -> string {
+        if id == "png-bits" { return @tr("Setting help, export/png png-bits" => "16-bit keeps every sample of the result image; 8-bit rounds each sample through the same conversion JPEG uses."); }
+        if id == "png-compression" { return @tr("Setting help, export/png png-compression" => "PNG is always lossless; this only trades encode time for file size."); }
+        return english;
+    }
+    pure function choice-8(id: string, variant: string, english: string) -> string {
+        if id == "png-bits" && variant == "16" { return @tr("Setting choice, export/png png-bits 16" => "16-bit"); }
+        if id == "png-bits" && variant == "8" { return @tr("Setting choice, export/png png-bits 8" => "8-bit"); }
+        if id == "png-compression" && variant == "fast" { return @tr("Setting choice, export/png png-compression fast" => "Fast"); }
+        if id == "png-compression" && variant == "default" { return @tr("Setting choice, export/png png-compression default" => "Normal"); }
+        if id == "png-compression" && variant == "best" { return @tr("Setting choice, export/png png-compression best" => "Best"); }
+        return english;
+    }
+    pure function label-9(id: string, english: string) -> string {
+        if id == "jpeg-quality" { return @tr("Setting name, export/jpeg jpeg-quality" => "Quality"); }
+        if id == "jpeg-subsampling" { return @tr("Setting name, export/jpeg jpeg-subsampling" => "Chroma subsampling"); }
+        return english;
+    }
+    pure function help-9(id: string, english: string) -> string {
+        if id == "jpeg-quality" { return @tr("Setting help, export/jpeg jpeg-quality" => "1 gives the smallest file at the lowest quality and 100 the largest at the best, always in 8-bit."); }
+        if id == "jpeg-subsampling" { return @tr("Setting help, export/jpeg jpeg-subsampling" => "4:4:4 keeps full-resolution colour; 4:2:0 halves it in both axes for a smaller file."); }
+        return english;
+    }
+    pure function choice-9(id: string, variant: string, english: string) -> string {
+        if id == "jpeg-subsampling" && variant == "444" { return @tr("Setting choice, export/jpeg jpeg-subsampling 444" => "4:4:4"); }
+        if id == "jpeg-subsampling" && variant == "420" { return @tr("Setting choice, export/jpeg jpeg-subsampling 420" => "4:2:0"); }
+        return english;
+    }
+    pure function label-11(id: string, english: string) -> string {
+        if id == "magnification" { return @tr("Setting name, step-plan magnification; the part in parentheses is the unit and stays last" => "Magnification (×)"); }
+        if id == "optics" { return @tr("Setting name, step-plan optics" => "Optics"); }
+        if id == "aperture" { return @tr("Setting name, step-plan aperture" => "f-stop"); }
+        if id == "na" { return @tr("Setting name, step-plan na; the part in parentheses is the unit and stays last" => "Numerical aperture (NA)"); }
+        if id == "overlap" { return @tr("Setting name, step-plan overlap; the part in parentheses is the unit and stays last" => "Overlap (%)"); }
+        if id == "range_mm" { return @tr("Setting name, step-plan range_mm; the part in parentheses is the unit and stays last" => "Depth range (mm)"); }
+        if id == "frame_seconds" { return @tr("Setting name, step-plan frame_seconds; the part in parentheses is the unit and stays last" => "Time per frame (s)"); }
+        if id == "frame_mb" { return @tr("Setting name, step-plan frame_mb; the part in parentheses is the unit and stays last" => "Size per frame (MB)"); }
+        return english;
+    }
+    pure function help-11(id: string, english: string) -> string {
+        if id == "magnification" { return @tr("Setting help, step-plan magnification" => "Reproduction ratio of the lens; 1 is life size."); }
+        if id == "optics" { return @tr("Setting help, step-plan optics" => "A lens is described by its marked f-stop, an objective by its numerical aperture."); }
+        if id == "aperture" { return @tr("Setting help, step-plan aperture" => "The f-stop set on the lens, used only when the optics are a lens."); }
+        if id == "na" { return @tr("Setting help, step-plan na" => "The numerical aperture of a dry objective, used only when the optics are an objective."); }
+        if id == "overlap" { return @tr("Setting help, step-plan overlap" => "Percentage of one frame's depth of field that the next frame repeats; 0 places frames edge to edge."); }
+        if id == "range_mm" { return @tr("Setting help, step-plan range_mm" => "Distance from the nearest to the farthest point to keep sharp; 0 plans one frame."); }
+        if id == "frame_seconds" { return @tr("Setting help, step-plan frame_seconds" => "Seconds from one frame to the next, including move, settle and exposure."); }
+        if id == "frame_mb" { return @tr("Setting help, step-plan frame_mb" => "Size of one captured frame on disk."); }
+        return english;
+    }
+    pure function choice-11(id: string, variant: string, english: string) -> string {
+        if id == "optics" && variant == "lens" { return @tr("Setting choice, step-plan optics lens" => "Lens (f-stop)"); }
+        if id == "optics" && variant == "objective" { return @tr("Setting choice, step-plan optics objective" => "Objective (NA)"); }
+        return english;
+    }
+    pure function label-12(id: string, english: string) -> string {
+        if id == "cell-size" { return @tr("Setting name, sharp-areas cell-size; the part in parentheses is the unit and stays last" => "Area size (px)"); }
+        if id == "contrast" { return @tr("Setting name, sharp-areas contrast" => "Peak-to-floor contrast"); }
+        if id == "overlap-threshold" { return @tr("Setting name, sharp-areas overlap-threshold" => "Sharp share of the cell peak"); }
+        return english;
+    }
+    pure function label-13(id: string, english: string) -> string {
+        if id == "size" { return @tr("Setting name, function/brush size" => "Size"); }
+        if id == "softness" { return @tr("Setting name, function/brush softness" => "Softness"); }
+        if id == "opacity" { return @tr("Setting name, function/brush opacity" => "Opacity"); }
+        if id == "mode" { return @tr("Setting name, function/brush mode" => "Mode"); }
+        if id == "preview" { return @tr("Setting name, function/brush preview" => "Preview"); }
+        return english;
+    }
+    pure function help-13(id: string, english: string) -> string {
+        if id == "size" { return @tr("Setting help, function/brush size" => "Brush diameter in pixels."); }
+        if id == "softness" { return @tr("Setting help, function/brush softness" => "Width of the soft edge, in percent of the radius."); }
+        if id == "opacity" { return @tr("Setting help, function/brush opacity" => "How strongly a stroke covers the result, in percent."); }
+        if id == "mode" { return @tr("Setting help, function/brush mode" => "How a stroke blends into the result."); }
+        if id == "preview" { return @tr("Setting help, function/brush preview" => "Show the stroke's result inside the brush circle before painting."); }
+        return english;
+    }
+    pure function choice-13(id: string, variant: string, english: string) -> string {
+        if id == "mode" && variant == "normal" { return @tr("Setting choice, function/brush mode normal" => "Normal"); }
+        if id == "mode" && variant == "lighten" { return @tr("Setting choice, function/brush mode lighten" => "Lighten"); }
+        if id == "mode" && variant == "darken" { return @tr("Setting choice, function/brush mode darken" => "Darken"); }
+        if id == "mode" && variant == "detail" { return @tr("Setting choice, function/brush mode detail" => "Detail"); }
+        return english;
+    }
+    pure function label-15(id: string, english: string) -> string {
+        if id == "settle_s" { return @tr("Setting name, capture/sequencer settle_s; the part in parentheses is the unit and stays last" => "Wait before shot (s)"); }
+        if id == "prerun_mm" { return @tr("Setting name, capture/sequencer prerun_mm; the part in parentheses is the unit and stays last" => "Backlash prerun (mm)"); }
+        if id == "post_shot_s" { return @tr("Setting name, capture/sequencer post_shot_s; the part in parentheses is the unit and stays last" => "Wait after shot (s)"); }
+        if id == "frame_timeout_s" { return @tr("Setting name, capture/sequencer frame_timeout_s; the part in parentheses is the unit and stays last" => "Max wait for frame (s)"); }
+        return english;
+    }
+    pure function label-16(id: string, english: string) -> string {
+        if id == "jog_step_um" { return @tr("Setting name, capture/jog jog_step_um; the part in parentheses is the unit and stays last" => "Coarse step (µm)"); }
+        if id == "fine_jog_step_um" { return @tr("Setting name, capture/jog fine_jog_step_um; the part in parentheses is the unit and stays last" => "Fine step (µm)"); }
+        return english;
+    }
+    pure function label-17(id: string, english: string) -> string {
+        if id == "settle_s" { return @tr("Setting name, capture/mechanics settle_s; the part in parentheses is the unit and stays last" => "Wait before shot (s)"); }
+        if id == "prerun_mm" { return @tr("Setting name, capture/mechanics prerun_mm; the part in parentheses is the unit and stays last" => "Backlash prerun (mm)"); }
+        if id == "post_shot_s" { return @tr("Setting name, capture/mechanics post_shot_s; the part in parentheses is the unit and stays last" => "Wait after shot (s)"); }
+        if id == "frame_timeout_s" { return @tr("Setting name, capture/mechanics frame_timeout_s; the part in parentheses is the unit and stays last" => "Max wait for frame (s)"); }
+        if id == "jog_step_um" { return @tr("Setting name, capture/mechanics jog_step_um; the part in parentheses is the unit and stays last" => "Coarse step (µm)"); }
+        if id == "fine_jog_step_um" { return @tr("Setting name, capture/mechanics fine_jog_step_um; the part in parentheses is the unit and stays last" => "Fine step (µm)"); }
+        return english;
+    }
+    pure function label-18(id: string, english: string) -> string {
+        if id == "second_axis_start" { return @tr("Setting name, capture/second-axis second_axis_start" => "Start"); }
+        if id == "second_axis_step" { return @tr("Setting name, capture/second-axis second_axis_step" => "Step"); }
+        if id == "second_axis_count" { return @tr("Setting name, capture/second-axis second_axis_count" => "Stacks"); }
+        return english;
+    }
+    pure function label-19(id: string, english: string) -> string {
+        if id == "reshoot_passes" { return @tr("Setting name, capture/reshoot reshoot_passes" => "Re-shoot passes"); }
+        return english;
+    }
+    pure function label-20(id: string, english: string) -> string {
+        if id == "transport" { return @tr("Setting name, capture-backend/wemacro transport" => "Connection"); }
+        if id == "port" { return @tr("Setting name, capture-backend/wemacro port" => "Port"); }
+        if id == "pulses_per_mm" { return @tr("Setting name, capture-backend/wemacro pulses_per_mm" => "Motor steps per mm"); }
+        if id == "speed_mm_s" { return @tr("Setting name, capture-backend/wemacro speed_mm_s; the part in parentheses is the unit and stays last" => "Speed (mm/s)"); }
+        if id == "device" { return @tr("Setting name, capture-backend/wemacro device" => "Device"); }
+        return english;
+    }
+    pure function choice-20(id: string, variant: string, english: string) -> string {
+        if id == "transport" && variant == "usb" { return @tr("Setting choice, capture-backend/wemacro transport usb" => "USB"); }
+        if id == "transport" && variant == "bluetooth" { return @tr("Setting choice, capture-backend/wemacro transport bluetooth" => "Bluetooth"); }
+        return english;
+    }
+    pure function label-21(id: string, english: string) -> string {
+        if id == "port" { return @tr("Setting name, capture-backend/grbl port" => "Port"); }
+        if id == "baud" { return @tr("Setting name, capture-backend/grbl baud" => "Baud rate"); }
+        if id == "axis" { return @tr("Setting name, capture-backend/grbl axis" => "Axis"); }
+        if id == "banner_timeout_s" { return @tr("Setting name, capture-backend/grbl banner_timeout_s; the part in parentheses is the unit and stays last" => "Max wait for reply (s)"); }
+        if id == "motion_timeout_s" { return @tr("Setting name, capture-backend/grbl motion_timeout_s; the part in parentheses is the unit and stays last" => "Max wait for move (s)"); }
+        if id == "home_on_connect" { return @tr("Setting name, capture-backend/grbl home_on_connect" => "Home when connecting"); }
+        if id == "trigger_output" { return @tr("Setting name, capture-backend/grbl trigger_output" => "Shutter output"); }
+        if id == "pulse_ms" { return @tr("Setting name, capture-backend/grbl pulse_ms; the part in parentheses is the unit and stays last" => "Shutter pulse (ms)"); }
+        return english;
+    }
+    pure function choice-21(id: string, variant: string, english: string) -> string {
+        if id == "axis" && variant == "X" { return @tr("Setting choice, capture-backend/grbl axis X" => "X"); }
+        if id == "axis" && variant == "Y" { return @tr("Setting choice, capture-backend/grbl axis Y" => "Y"); }
+        if id == "axis" && variant == "Z" { return @tr("Setting choice, capture-backend/grbl axis Z" => "Z"); }
+        if id == "trigger_output" && variant == "none" { return @tr("Setting choice, capture-backend/grbl trigger_output none" => "None"); }
+        if id == "trigger_output" && variant == "coolant" { return @tr("Setting choice, capture-backend/grbl trigger_output coolant" => "Coolant"); }
+        if id == "trigger_output" && variant == "spindle" { return @tr("Setting choice, capture-backend/grbl trigger_output spindle" => "Spindle"); }
+        return english;
+    }
+    pure function label-22(id: string, english: string) -> string {
+        if id == "command" { return @tr("Setting name, capture-backend/process command" => "Driver program"); }
+        if id == "working_dir" { return @tr("Setting name, capture-backend/process working_dir" => "Working folder"); }
+        if id == "handshake_timeout_s" { return @tr("Setting name, capture-backend/process handshake_timeout_s; the part in parentheses is the unit and stays last" => "Max wait for start (s)"); }
+        if id == "reply_timeout_s" { return @tr("Setting name, capture-backend/process reply_timeout_s; the part in parentheses is the unit and stays last" => "Max wait for reply (s)"); }
+        if id == "move_timeout_s" { return @tr("Setting name, capture-backend/process move_timeout_s; the part in parentheses is the unit and stays last" => "Max wait for move (s)"); }
+        if id == "stop_timeout_s" { return @tr("Setting name, capture-backend/process stop_timeout_s; the part in parentheses is the unit and stays last" => "Max wait for stop (s)"); }
+        if id == "quit_grace_s" { return @tr("Setting name, capture-backend/process quit_grace_s; the part in parentheses is the unit and stays last" => "Max wait to quit (s)"); }
+        if id == "fire_timeout_s" { return @tr("Setting name, capture-backend/process fire_timeout_s; the part in parentheses is the unit and stays last" => "Max wait for shot (s)"); }
+        return english;
+    }
+    pure function label-23(id: string, english: string) -> string {
+        if id == "fire_timeout_s" { return @tr("Setting name, capture-backend/ccapi fire_timeout_s; the part in parentheses is the unit and stays last" => "Max wait for shot (s)"); }
+        if id == "host" { return @tr("Setting name, capture-backend/ccapi host" => "Camera address"); }
+        if id == "https" { return @tr("Setting name, capture-backend/ccapi https" => "HTTPS"); }
+        if id == "port" { return @tr("Setting name, capture-backend/ccapi port" => "Port"); }
+        if id == "certificate" { return @tr("Setting name, capture-backend/ccapi certificate" => "Certificate fingerprint"); }
+        return english;
+    }
+    pure function label-24(id: string, english: string) -> string {
+        if id == "dir" { return @tr("Setting name, capture-backend/folder dir" => "Upload folder"); }
+        if id == "match_by_time" { return @tr("Setting name, capture-backend/folder match_by_time" => "Match frames by capture time"); }
+        if id == "clock_offset_s" { return @tr("Setting name, capture-backend/folder clock_offset_s; the part in parentheses is the unit and stays last" => "Camera clock offset (s)"); }
+        if id == "tolerance_s" { return @tr("Setting name, capture-backend/folder tolerance_s; the part in parentheses is the unit and stays last" => "Time tolerance (s)"); }
+        if id == "poll_s" { return @tr("Setting name, capture-backend/folder poll_s; the part in parentheses is the unit and stays last" => "Check folder every (s)"); }
+        if id == "settle_s" { return @tr("Setting name, capture-backend/folder settle_s; the part in parentheses is the unit and stays last" => "Max wait for a locked file (s)"); }
+        return english;
+    }
+}

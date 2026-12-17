@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// A labelled button with an optional leading glyph or icon, in two heights
-// and six tones.
+// A labelled pill button with an optional leading glyph or icon, in seven
+// tones; optionally a place in the keyboard focus order.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFFocusOutline } from "ff_focus_outline.slint";
 import { FFPressRipple } from "ff_press_ripple.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFButton inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
+    // The keys of the control's shortcut, one cap each in the tooltip.
+    in property <[string]> tooltip-detail: [];
     // "primary" | "default" | "quiet" | "danger" | "outlined" | "secondary" (the
-    // default fill, label in `Theme.text-secondary`). Disabled, every kind draws
+    // default fill, label in `Theme.text-secondary`) | "on-overlay" (the
+    // default look one step lighter, for an overlay ground). Disabled, every kind draws
     // its fill at half alpha and its label in `Theme.text-disabled`.
     in property <string> kind: "default";
-    // The bar height (`ShellGeometry.toolbar-button-height`); the taller,
-    // 34 px default otherwise.
-    in property <bool> compact: false;
     in property <string> text;
     // A single leading glyph, 16 px wide; no glyph column when empty.
     in property <string> glyph: "";
@@ -31,6 +35,18 @@ export component FFButton inherits Rectangle {
     in property <bool> current: false;
     // A 1 px strong border over the kind's own fill.
     in property <bool> bordered: false;
+    // A button inside a floating bar: `radius-small` corners and no edge, the
+    // kind's own fill.
+    in property <bool> bar: false;
+    // The label in the medium weight.
+    in property <bool> medium-label: false;
+    // Takes keyboard focus; Return and Space click.
+    in property <bool> focusable: false;
+    // Drawn focused without the keyboard being there, as `FFField`'s own
+    // `focused` is.
+    in property <bool> focused: false;
+    out property <bool> has-focus: key.has-focus;
+    out property <bool> has-hover: area.has-hover;
     callback clicked();
 
     // 0 enabled, 1 disabled: the colours that differ fade along it.
@@ -47,25 +63,43 @@ export component FFButton inherits Rectangle {
     property <color> label-color: Theme.text-disabled.mix(
         Theme.accent-default.mix(root.kind-ink, root.current-mix), root.disabled-mix);
 
+    forward-focus: key;
     accessible-role: button;
     accessible-enabled: root.enabled;
     accessible-label: root.text;
 
-    height: root.compact ? ShellGeometry.toolbar-button-height : 34px;
+    height: ShellGeometry.button-height;
+    preferred-width: content.preferred-width;
+    @testable out property <length> text-overflow: max(0px, content.preferred-width - root.width);
 
     property <color> kind-fill: root.kind == "primary" ? Theme.accent-default
         : root.kind == "danger" ? Theme.status-failure
         : root.kind == "quiet" ? transparent
         : root.kind == "outlined" ? Theme.surface-raised
+        : root.kind == "on-overlay" ? Theme.surface-thumb
         : Theme.surface-overlay;
     property <color> fill: Theme.accent-subtle.mix(root.kind-fill, root.current-mix);
 
     Rectangle {
-        border-radius: Theme.radius-sm;
+        border-radius: root.bar ? Theme.radius-small : Theme.radius-pill;
         // `transparentize` keeps the quiet kind's transparent fill transparent.
         background: root.fill.transparentize(root.dim-label-only ? 0.0 : 0.5 * root.disabled-mix);
-        border-width: root.bordered || root.kind == "outlined" ? 1px : 0px;
-        border-color: Theme.border-strong;
+        border-width: !root.bar && (root.bordered || root.kind == "outlined" || root.kind == "default" || root.kind == "on-overlay") ? 1px : 0px;
+        border-color: (root.bordered || root.kind == "outlined" ? Theme.border-strong : Theme.border-default)
+            .transparentize(root.dim-label-only ? 0.0 : 0.5 * root.disabled-mix);
+
+        key := FocusScope {
+            enabled: root.enabled && root.focusable;
+            focus-on-click: false;
+            KeyBinding {
+                keys: @keys(Return);
+                activated => { root.clicked(); }
+            }
+            KeyBinding {
+                keys: @keys(Space);
+                activated => { root.clicked(); }
+            }
+        }
 
         area := TouchArea {
             enabled: root.enabled;
@@ -82,13 +116,13 @@ export component FFButton inherits Rectangle {
             pressed-x: area.pressed-x;
             pressed-y: area.pressed-y;
             enabled: root.enabled;
-            radius: Theme.radius-sm;
+            radius: root.bar ? Theme.radius-small : Theme.radius-pill;
         }
 
-        HorizontalLayout {
+        content := HorizontalLayout {
             height: 100%;
-            padding-left: Theme.space-3;
-            padding-right: Theme.space-3;
+            padding-left: root.bar ? ShellGeometry.bar-button-padding : ShellGeometry.button-padding;
+            padding-right: root.bar ? ShellGeometry.bar-button-padding : ShellGeometry.button-padding;
             alignment: center;
             spacing: Theme.space-1;
 
@@ -113,9 +147,17 @@ export component FFButton inherits Rectangle {
                 text: root.text;
                 color: root.label-color;
                 font-size: Theme.text-body.size;
-                font-weight: Theme.text-body.weight;
+                font-weight: root.medium-label ? Theme.text-value.weight : Theme.text-body.weight;
                 vertical-alignment: center;
             }
         }
+    }
+
+    if root.focused || key.has-focus: FFFocusOutline {
+        radius: root.bar ? Theme.radius-small : Theme.radius-pill;
+    }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; keys: root.tooltip-detail; }
     }
 }

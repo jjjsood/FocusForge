@@ -2,12 +2,18 @@
 //
 // A value slider with a plain-text numeric readout. `scale: "logarithmic"`
 // adds a decade-tick line below the track and is 14 px taller than the
-// default linear scale. `compact` is the bar form: a track 2 px high
-// (`track-width` wide, 72 px by default) and a 10 px thumb.
+// default linear scale. `compact` is the bar form: a track 3 px high
+// (`track-width` wide, 72 px by default), a 12 px thumb and a muted readout.
+// Keyboard focus draws the focus outline around the thumb.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFFocusOutline } from "ff_focus_outline.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFSlider inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
     in property <string> scale: "linear"; // "linear" | "logarithmic"
     in property <float> fraction: 0.0;
     in property <string> value-text: "";
@@ -18,7 +24,7 @@ export component FFSlider inherits Rectangle {
     in property <bool> recessed: false;
     // `compact`'s own track width; ignored outside `compact`.
     in property <length> track-width: 72px;
-    // Draws the compact thumb's ring without the keyboard being there.
+    // Draws the thumb's focus outline without the keyboard being there.
     in property <bool> focused: false;
     callback fraction-changed(float);
     // The press that moved the slider has ended: click, drag release or cancel.
@@ -35,7 +41,9 @@ export component FFSlider inherits Rectangle {
     property <float> disabled-mix: root.disabled ? 1.0 : 0.0;
     animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
     property <color> value-fill: Theme.text-disabled.mix(
-        root.invalid ? Theme.status-failure : Theme.accent-default, root.disabled-mix);
+        root.invalid ? Theme.status-failure : Theme.text-secondary, root.disabled-mix);
+    property <color> thumb-fill: Theme.text-disabled.mix(
+        root.invalid ? Theme.status-failure : Theme.text-primary, root.disabled-mix);
 
     // Focus arrived by Tab; a press gives focus too (`Programmatic`) and shows no ring.
     property <bool> tab-focused: false;
@@ -49,7 +57,7 @@ export component FFSlider inherits Rectangle {
             x: 0px;
             y: parent.height / 2 - self.height / 2;
             width: root.compact ? root.track-width : parent.width - 70px;
-            height: root.compact ? 2px : 4px;
+            height: root.compact ? 3px : 4px;
             border-radius: self.height / 2;
             background: root.recessed ? Theme.border-strong : Theme.surface-overlay;
 
@@ -63,22 +71,16 @@ export component FFSlider inherits Rectangle {
             }
 
             thumb := Rectangle {
-                width: root.compact ? 10px : 12px;
+                width: 12px;
                 height: self.width;
                 y: parent.height / 2 - self.height / 2;
                 x: parent.width * root.fraction - self.width / 2;
                 border-radius: self.height / 2;
-                background: root.value-fill;
-            }
+                background: root.thumb-fill;
 
-            if root.compact && !root.disabled && (root.focused || (key.has-focus && root.tab-focused)): Rectangle {
-                width: thumb.width + 8px;
-                height: self.width;
-                x: thumb.x + thumb.width / 2 - self.width / 2;
-                y: parent.height / 2 - self.height / 2;
-                border-radius: self.height / 2;
-                border-width: 2px;
-                border-color: Theme.accent-default;
+                if !root.disabled && (root.focused || (key.has-focus && root.tab-focused)): FFFocusOutline {
+                    radius: parent.width / 2;
+                }
             }
 
             drag-area := TouchArea {
@@ -113,7 +115,7 @@ export component FFSlider inherits Rectangle {
             height: 26px;
             text: root.value-text;
             color: Theme.text-disabled.mix(
-                root.invalid ? Theme.status-failure : key.has-focus ? Theme.accent-default : Theme.text-primary,
+                root.invalid ? Theme.status-failure : Theme.text-primary,
                 root.disabled-mix);
             font-size: Theme.text-value.size;
             font-weight: Theme.text-value.weight;
@@ -121,11 +123,11 @@ export component FFSlider inherits Rectangle {
             vertical-alignment: center;
         }
         if root.compact: Text {
-            x: track.width + Theme.space-2;
+            x: track.width + ShellGeometry.slider-readout-gap;
             width: parent.width - self.x;
             height: parent.height;
             text: root.value-text;
-            color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
+            color: Theme.text-disabled.mix(Theme.text-muted, root.disabled-mix);
             font-size: Theme.text-value.size;
             font-weight: Theme.text-value.weight;
             vertical-alignment: center;
@@ -159,31 +161,35 @@ export component FFSlider inherits Rectangle {
         x: 0px;
         y: 28px;
         width: track.width;
-        height: Theme.text-section.size * Theme.text-section.line-height;
+        height: Theme.text-pill.size * Theme.text-pill.line-height;
 
         Text {
             x: 0px;
             text: "1e-9";
             color: Theme.text-disabled;
-            font-size: Theme.text-section.size;
+            font-size: Theme.text-pill.size;
         }
         tick1 := Text {
             x: parent.width / 3 - self.width / 2;
             text: "1e-6";
             color: Theme.text-disabled;
-            font-size: Theme.text-section.size;
+            font-size: Theme.text-pill.size;
         }
         tick2 := Text {
             x: parent.width * 2 / 3 - self.width / 2;
             text: "1e-3";
             color: Theme.text-disabled;
-            font-size: Theme.text-section.size;
+            font-size: Theme.text-pill.size;
         }
         tick3 := Text {
             x: parent.width - self.width;
             text: "1";
             color: Theme.text-disabled;
-            font-size: Theme.text-section.size;
+            font-size: Theme.text-pill.size;
         }
+    }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

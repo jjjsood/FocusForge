@@ -30,6 +30,7 @@ pub use plan::{PlannedTile, TilePlan};
 pub use sample::{Sample, SampleFormat};
 pub use scheduler::{
     ControlledRun, InFlightBound, TileRunReport, TileScheduler, TileSchedulerOptions,
+    TileSizeSource,
 };
 pub use scratch::ScratchDir;
 

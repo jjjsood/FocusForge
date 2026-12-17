@@ -25,17 +25,18 @@ use crate::algorithm::{
     AlgorithmError, AlignAlgorithm, ReadBuf, ReadReq, StackAlgorithm, TileReader, derived_read,
 };
 use crate::align::{
-    AlignDriverOptions, FailurePolicy, FrameAlignment, ReferencePolicy, Registration,
-    StackAlignment, Transform, WarpingReader, align_stack_with, auto_crop,
+    AlignDriverOptions, AlignRun, FailurePolicy, FrameAlignment, ReferencePolicy, Registration,
+    StackAlignment, Transform, TransformSlots, WarpingReader, align_overlap_bytes,
+    align_stack_with, auto_crop,
 };
 use crate::defect_mask::{self, DefectMask, DefectMaskError};
 use crate::defect_repair::{self, DEMOSAIC_REACH, DefectReport, DefectSettings, RepairReader};
 use crate::display::{PreviewCost, PreviewFeed, PreviewKinds, StagePreview};
-use crate::equalize::{self, EqualizationReport, EqualizeSettings, GainReader};
+use crate::equalize::{self, Equalization, EqualizationReport, EqualizeSettings, GainReader};
 use crate::fuse::consumer::written_rect;
 use crate::fuse::description::format_composite_description;
 use crate::fuse::{BackendFusionConsumer, FusionConsumer, FusionGeometry};
-use crate::gpu::{AlignBackend, TileBackend};
+use crate::gpu::{AlignBackend, DeviceQuery, FuseMethod, RunRate, TileBackend};
 use crate::host::HostProbe;
 use crate::hot_pixels;
 use crate::io::raw::document_clip;
@@ -46,17 +47,18 @@ use crate::io::{
 };
 use crate::job::{
     AlignIdentity, ControlState, EqualizeKey, FrameFingerprint, Job, JobControl, JobOutcome,
-    JobProgress, JobRecord, JobStage, RecordingConsumer, Resumable, ResumeStore, StackFingerprint,
-    StageCache, StageKey, TimingConsumer, read_alignment,
+    JobProgress, JobRecord, JobStage, Ledger, Resumable, ResumeStore, StackFingerprint, StageCache,
+    StageKey, TimingConsumer, read_alignment,
 };
 use crate::params::{self, ParamValue, ParamValues, Provenance, ResolvedParams};
 use crate::project::{
     self, AlignRecord, AppendRequest, HeldCheckpoint, Metrics, SealRequest, SealedProject,
 };
+use crate::tile::TileJob;
 use crate::tile::scheduler::pool_threads;
 use crate::tile::{
     HostBudget, InFlightBound, SampleFormat, TileConsumer, TileError, TilePlan, TileScheduler,
-    TileSchedulerOptions,
+    TileSchedulerOptions, TileSizeSource,
 };
 use crate::timing::{Stage, StageTimer, StageTimings, equalize_scope, timing_enabled};
 
@@ -130,6 +132,9 @@ pub struct VolumeSpace {
 pub struct VolumeShortfall {
     /// The first destination directory measured on the volume.
     pub path: PathBuf,
+    /// Every absolute destination directory summed on the volume, in the
+    /// order they were asked.
+    pub dirs: Vec<PathBuf>,
     pub needed: u64,
     pub free: u64,
 }
@@ -202,6 +207,8 @@ pub struct FuseReport {
     pub working_space: &'static str,
     pub stack_params: ResolvedParams,
     pub tile_size: u32,
+    /// Where `tile_size` came from.
+    pub tile_size_source: TileSizeSource,
     pub levels: u32,
     pub margin: u32,
     pub tiles: usize,
@@ -217,6 +224,9 @@ pub struct FuseReport {
     /// which sized `band_columns`; `None` when the reader reported none.
     pub page_cache_bytes_per_tile: Option<u64>,
     pub max_bytes_in_flight: u64,
+    /// The device budget the backend's claim held during fusion, in bytes, and
+    /// where it came from; `None` when the backend took no claim.
+    pub device_budget: Option<(u64, Provenance)>,
     /// Where the developed frames were kept; `None` for a reader that
     /// develops nothing.
     pub developed_store: Option<DevelopStore>,
@@ -234,6 +244,9 @@ pub struct FuseReport {
     /// carried none. `device_tiles > 0` marks a run that fused on the device
     /// before the loss.
     pub gpu_fallback: Option<String>,
+    /// The line a backend's [`TileBackend::device_verdict`] gave for this run, whichever
+    /// side it chose; `None` when the backend gave no verdict.
+    pub device_choice: Option<String>,
     /// The tiles the backend fused; `0` for a run without a backend, with a
     /// pre-run fallback or with a device lost before fusion.
     pub device_tiles: usize,
@@ -463,14 +476,18 @@ pub trait StageObserver: Sync {
     /// per pause held at an align-stage frame boundary; blocks until the
     /// front end resumes (`control.clear()`) or cancels (`control.cancel()`)
     /// -- `focusforge-cli`'s own signal wait and the GUI's condvar park are
-    /// both implementations of this one method. Always called from the
-    /// thread that called [`run`], never concurrently with itself.
+    /// both implementations of this one method. Never concurrently with
+    /// itself; during an overlapped alignment it may run on the fuse
+    /// thread instead of the thread that called [`run`].
     fn paused(&self, _control: &JobControl) {}
     /// A human-readable warning raised mid-run that a front end may surface
     /// however it sees fit -- `focusforge-cli`'s own implementation mirrors
     /// it into the diagnostics log; `core` itself never depends on that
     /// crate and never decides how (or whether) a message is displayed.
     fn notice(&self, _message: &str) {}
+    /// Called once, where the run is planned, with a backend's verdict for
+    /// fusing on its device (`device`) or on the host, and the line saying why.
+    fn device_choice(&self, _device: bool, _line: &str) {}
     /// A [`Self::notice`] about one source frame, `frame` being its position
     /// in the request's frame list. Defaults to the plain notice, so an
     /// observer that ignores the index prints the same text.
@@ -525,8 +542,14 @@ pub enum PipelineError {
     ResumeMismatch(String),
     #[error(transparent)]
     Project(#[from] project::ProjectError),
-    #[error("{0}")]
-    Io(String),
+    /// A failed file operation; `source` keeps the error's kind (a full disk
+    /// is `StorageFull`).
+    #[error("{text}")]
+    Io {
+        text: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("{}", join_shortfalls(.0))]
     DiskSpace(Vec<VolumeShortfall>),
     #[error("cannot measure the free space at {}: {source}", path.display())]
@@ -534,6 +557,23 @@ pub enum PipelineError {
         path: PathBuf,
         source: std::io::Error,
     },
+}
+
+impl PipelineError {
+    fn io(source: std::io::Error) -> Self {
+        Self::Io {
+            text: source.to_string(),
+            source,
+        }
+    }
+
+    /// `what` names the operation or path in front of the error's text.
+    fn io_at(what: impl std::fmt::Display, source: std::io::Error) -> Self {
+        Self::Io {
+            text: format!("{what}: {source}"),
+            source,
+        }
+    }
 }
 
 fn join_shortfalls(shortfalls: &[VolumeShortfall]) -> String {
@@ -572,6 +612,35 @@ fn volume_id(path: &Path) -> std::io::Result<OsString> {
     })
 }
 
+/// The volume `dir` lands on, asked at its nearest existing ancestor (the
+/// directory may not exist yet), with the absolute `dir` and that ancestor.
+/// The error carries the path the query failed on.
+fn measure_volume(
+    probe: Option<&FreeSpaceProbe>,
+    dir: &Path,
+) -> Result<(PathBuf, PathBuf, VolumeSpace), (PathBuf, std::io::Error)> {
+    let dir = std::path::absolute(dir).map_err(|source| (dir.to_path_buf(), source))?;
+    let measured = dir
+        .ancestors()
+        .find(|path| path.exists())
+        .unwrap_or(&dir)
+        .to_path_buf();
+    let space = match probe {
+        Some(probe) => probe(&measured),
+        None => os_volume_space(&measured),
+    }
+    .map_err(|source| (measured.clone(), source))?;
+    Ok((dir, measured, space))
+}
+
+/// The bytes free on the volume `dir` lands on, also when `dir` does not
+/// exist yet. `probe` answers the query, `None` asks the operating system.
+pub fn free_space(probe: Option<&FreeSpaceProbe>, dir: &Path) -> std::io::Result<u64> {
+    measure_volume(probe, dir)
+        .map(|(_, _, space)| space.free)
+        .map_err(|(_, source)| source)
+}
+
 /// Refuses a run that cannot write `destinations` (directory, bytes) to
 /// their volumes: bytes are summed per volume, each directory is asked once,
 /// and every volume with less free than its sum is reported. `probe` answers
@@ -582,32 +651,21 @@ pub fn check_free_space(
 ) -> Result<(), PipelineError> {
     let mut volumes: Vec<(OsString, VolumeShortfall)> = Vec::new();
     for &(dir, needed) in destinations {
-        let dir = std::path::absolute(dir).map_err(|source| PipelineError::DiskSpaceQuery {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        // The directory may not exist yet; its nearest existing ancestor
-        // names the volume the new directories land on.
-        let measured = dir.ancestors().find(|path| path.exists()).unwrap_or(&dir);
-        let space = match probe {
-            Some(probe) => probe(measured),
-            None => os_volume_space(measured),
-        }
-        .map_err(|source| PipelineError::DiskSpaceQuery {
-            path: measured.to_path_buf(),
-            source,
-        })?;
+        let (absolute, measured, space) = measure_volume(probe, dir)
+            .map_err(|(path, source)| PipelineError::DiskSpaceQuery { path, source })?;
         match volumes
             .iter_mut()
             .find(|(volume, _)| *volume == space.volume)
         {
             Some((_, entry)) => {
                 entry.needed = entry.needed.checked_add(needed).ok_or_else(size_overflow)?;
+                entry.dirs.push(absolute);
             }
             None => volumes.push((
                 space.volume,
                 VolumeShortfall {
-                    path: measured.to_path_buf(),
+                    path: measured,
+                    dirs: vec![absolute],
                     needed,
                     free: space.free,
                 },
@@ -689,12 +747,27 @@ pub fn develop_tile_share(
         .saturating_mul(pool_threads() as u64)
 }
 
+/// A planned tile size and where it came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedTileSize {
+    pub size: u32,
+    pub source: TileSizeSource,
+}
+
 /// The tile size a run plans over `frame`-sized frames read through `reader`:
-/// the `stated` size, else the size [`TileSchedulerOptions::derived_tile_size`]
-/// derives from `options`' budget and, on a `backend`, from its device. A
+/// the `stated` size, else the size derived from `options`' budget and, on a
+/// `backend` (paired with the [`FuseMethod`] the run fuses with, which the
+/// device's byte model is asked about), from its device:
+/// [`TileSchedulerOptions::device_derived_tile_size`] when the backend reports
+/// the tiles its device holds (keeping the default size's tile concurrency on
+/// the host's threads when
+/// [`TileBackend::derived_tiles_keep_host_workers`] holds for the run), else
+/// [`TileSchedulerOptions::derived_tile_size`] from the host's threads. A
 /// backend cap lowers either; a cap below the method's minimum tile sends the
-/// run to the host, which neither caps nor checks the device. An `aligned` run
-/// is checked against the warped device model before its transforms exist.
+/// run to the host, which neither caps nor checks the device. A stated size
+/// whose read rect over `frame` exceeds the cap plans the cap, reported as
+/// [`TileSizeSource::DeviceCap`]. An `aligned` run is checked against the
+/// warped device model before its transforms exist.
 pub fn plan_tile_size(
     options: &TileSchedulerOptions,
     stated: Option<u32>,
@@ -702,48 +775,93 @@ pub fn plan_tile_size(
     frame: (u32, u32),
     samples_per_pixel: u32,
     aligned: bool,
-    backend: Option<&dyn TileBackend>,
-) -> u32 {
+    backend: Option<(&dyn TileBackend, FuseMethod)>,
+) -> PlannedTileSize {
     let support = options.support();
     let device = backend
-        .map(|backend| (backend, backend.max_tile_size(samples_per_pixel)))
-        .filter(|&(_, cap)| cap >= support.min_tile_size());
-    let size = stated.unwrap_or_else(|| {
-        let hint = [Transform::translation(1.0, 0.0)];
-        let transforms: &[Transform] = if aligned { &hint } else { &[] };
-        options.derived_tile_size(
+        .map(|(backend, method)| {
+            (
+                backend,
+                method,
+                backend.max_tile_size(samples_per_pixel, method),
+            )
+        })
+        .filter(|&(_, _, cap)| cap >= support.min_tile_size());
+    let cap = device.map_or(u32::MAX, |(_, _, cap)| cap);
+    if let Some(stated) = stated {
+        let source = if stated.min(frame.0.max(frame.1)) > cap {
+            TileSizeSource::DeviceCap
+        } else {
+            TileSizeSource::Stated
+        };
+        return PlannedTileSize {
+            size: stated.min(cap),
+            source,
+        };
+    }
+
+    let hint = [Transform::translation(1.0, 0.0)];
+    let transforms: &[Transform] = if aligned { &hint } else { &[] };
+    let tile_bytes = |size: u32| {
+        let mut at = options.clone();
+        at.tile_size = size;
+        accounted_tile_bytes(
+            &at,
+            reader,
             frame,
-            pool_threads(),
-            device.map_or(u32::MAX, |(_, cap)| cap),
-            |size| {
-                let mut at = options.clone();
-                at.tile_size = size;
-                accounted_tile_bytes(
-                    &at,
-                    reader,
-                    frame,
-                    samples_per_pixel,
-                    aligned,
-                    device.is_some(),
-                )
-            },
-            |size| {
-                device.is_none_or(|(backend, _)| {
+            samples_per_pixel,
+            aligned,
+            device.is_some(),
+        )
+    };
+    let device_tiles = |backend: &dyn TileBackend, method: FuseMethod, size: u32| {
+        backend.device_tiles_in_flight(
+            size.min(frame.0),
+            size.min(frame.1),
+            samples_per_pixel,
+            method,
+            transforms,
+            reader.sample_format(),
+        )
+    };
+    let reporting = device.filter(|&(backend, method, _)| {
+        device_tiles(backend, method, support.default_tile_size()).is_some()
+    });
+    let (size, source) = match reporting {
+        Some((backend, method, cap)) => (
+            options.device_derived_tile_size(
+                frame,
+                cap,
+                backend
+                    .derived_tiles_keep_host_workers(method, transforms)
+                    .then(pool_threads),
+                tile_bytes,
+                |size| device_tiles(backend, method, size).unwrap_or(0),
+            ),
+            TileSizeSource::DeviceBudget,
+        ),
+        None => (
+            options.derived_tile_size(frame, pool_threads(), cap, tile_bytes, |size| {
+                device.is_none_or(|(backend, method, _)| {
                     backend
                         .tile_budget_shortfall(
                             size.min(frame.0),
                             size.min(frame.1),
                             samples_per_pixel,
-                            support.decimation_levels,
+                            method,
                             transforms,
                             reader.sample_format(),
                         )
                         .is_none()
                 })
-            },
-        )
-    });
-    device.map_or(size, |(_, cap)| size.min(cap))
+            }),
+            TileSizeSource::ThreadBudget,
+        ),
+    };
+    PlannedTileSize {
+        size: size.min(cap),
+        source,
+    }
 }
 
 /// The bytes a run writes, split by where they land. `output` is `Some` when
@@ -904,15 +1022,33 @@ impl TileReader for FirstRead<'_> {
 }
 
 /// Hashes the `count` source frames one at a time: first those `order` names,
-/// as it names them, then, once it disconnects, the rest in index order. A
-/// failed hash is not retried and does not stop the walk.
-fn hash_sources<R>(count: usize, order: mpsc::Receiver<usize>, mut hash: impl FnMut(usize) -> R) {
+/// as it names them, then, once it disconnects, the rest in index order. `hash`
+/// is told per frame whether `fuse_ended` is set, so a file read after the tile
+/// workers are done may use every core. A failed hash is not retried and does
+/// not stop the walk.
+fn hash_sources<R>(
+    count: usize,
+    order: mpsc::Receiver<usize>,
+    fuse_ended: &AtomicBool,
+    mut hash: impl FnMut(usize, bool) -> R,
+) {
     let mut hashed = vec![false; count];
     for frame in order.into_iter().chain(0..count) {
         if !std::mem::replace(&mut hashed[frame], true) {
-            let _ = hash(frame);
+            let _ = hash(frame, fuse_ended.load(Ordering::Acquire));
         }
     }
+}
+
+/// The memoised content hash of one source, over the rayon pool when
+/// `parallel` and on the calling thread otherwise.
+fn hash_source(path: &Path, parallel: bool) -> Option<String> {
+    let hashed = if parallel {
+        project::source_hash(path, None)
+    } else {
+        project::source_hash_single_threaded(path)
+    };
+    hashed.ok().map(|(_, hash)| hash)
 }
 
 /// Runs one stack from `request.frames` to the result `request.output`
@@ -979,15 +1115,19 @@ fn run_from(
     let mut options = scheduler_options(request);
     let develop_budget = options.budget;
     let frame_reader: &dyn FrameReader = &*opened.reader;
-    // Hashes the sources one file at a time, in the order the first pass
-    // reads them; the seal joins it, so the hashes are in the memo by the
-    // time it needs them. A failed hash is left for the seal to hit and report.
+    // Hashes the sources one file at a time, in the order the first pass reads
+    // them: on one thread while the tile workers run, so it does not compete
+    // with them, and across the rayon pool for the files left once the fuse
+    // has ended. The seal joins it, so the hashes are in the memo by the time
+    // it needs them. A failed hash is left for the seal to hit and report.
     let (first_reads, read_order) = FirstRead::new(frame_reader, frame_reader.len());
+    let fuse_ended = Arc::new(AtomicBool::new(false));
     let source_hashes = {
         let frames = request.frames.clone();
+        let fuse_ended = Arc::clone(&fuse_ended);
         std::thread::spawn(move || {
-            hash_sources(frames.len(), read_order, |frame| {
-                project::source_hash(&frames[frame], None)
+            hash_sources(frames.len(), read_order, &fuse_ended, |frame, parallel| {
+                hash_source(&frames[frame], parallel)
             });
         })
     };
@@ -1032,6 +1172,11 @@ fn run_from(
         .map_err(|err| PipelineError::Params(err.to_string()))?;
     let values = params::resolved_values(&resolved);
     let support = request.algorithm.tile_support(&values);
+    // An algorithm with no device method runs on the host whatever backend the
+    // run holds.
+    let device = request
+        .backend
+        .zip(request.algorithm.device_method(&values));
 
     let fingerprint = StackFingerprint {
         frames: (0..frame_reader.len())
@@ -1044,16 +1189,15 @@ fn run_from(
         request
             .algorithm
             .working_bytes_per_pixel(&values, spp, frame_reader.sample_format());
-    // A cap below the levels' minimum tile cannot be planned; the run then
-    // keeps its size and finishes on the host.
-    let mut cap_fallback = None;
-    let mut cap = u32::MAX;
-    if let Some(backend) = request.backend {
-        let backend_cap = backend.max_tile_size(spp);
-        if backend_cap >= support.min_tile_size() {
-            cap = backend_cap;
-        } else {
-            cap_fallback = Some(format!(
+    // A setting the backend cannot run, or a cap below the levels' minimum
+    // tile, finishes on the host.
+    let mut host_fallback = None;
+    if let Some((backend, method)) = device {
+        let backend_cap = backend.max_tile_size(spp, method);
+        if let Some(reason) = request.algorithm.host_only(&values) {
+            host_fallback = Some(reason);
+        } else if backend_cap < support.min_tile_size() {
+            host_fallback = Some(format!(
                 "the GPU accepts tiles up to {backend_cap} px and {} levels need {} px; \
                  continuing on the CPU path",
                 support.decimation_levels,
@@ -1062,7 +1206,8 @@ fn run_from(
         }
     }
     // A restart that states no size continues on the recorded one when it
-    // still plans.
+    // still plans; one above the device's cap is lowered with the same notice
+    // a stated size gets.
     let stated = request.tile_size.or_else(|| {
         let recorded = resumed_tile_size(
             request.resume.then_some(&request.scratch_root)?,
@@ -1071,11 +1216,12 @@ fn run_from(
             request.algorithm.id(),
             &values,
         )?;
-        (support.min_tile_size()..=cap)
+        (support.min_tile_size()..)
             .contains(&recorded)
             .then_some(recorded)
     });
-    let plan_size = |options: &TileSchedulerOptions| {
+    let device = device.filter(|_| host_fallback.is_none());
+    let plan_for = |options: &TileSchedulerOptions, device| {
         plan_tile_size(
             options,
             stated,
@@ -1083,10 +1229,43 @@ fn run_from(
             (width, height),
             spp,
             request.align.is_some(),
-            request.backend,
+            device,
         )
     };
-    options.tile_size = plan_size(&options);
+    // The backend says whether its device or the host fuses this run, from
+    // the tile sides each would plan; a host verdict drops the device here,
+    // before any stage uses it.
+    let verdict = device.and_then(|(backend, method)| {
+        backend.device_verdict(&DeviceQuery {
+            algorithm: request.algorithm,
+            values: &values,
+            method,
+            frame: (width, height),
+            samples_per_pixel: spp,
+            sample_format: frame_reader.sample_format(),
+            aligned: request.align.is_some(),
+            device_tile_size: plan_for(&options, device).size,
+            host_tile_size: plan_for(&options, None).size,
+            threads: pool_threads(),
+            reader: frame_reader,
+            frames: frame_reader.len(),
+        })
+    });
+    let device_choice = verdict.as_ref().map(|verdict| verdict.reason.clone());
+    if let Some(verdict) = &verdict {
+        observer.device_choice(verdict.device, &verdict.reason);
+    }
+    let rate_report = verdict
+        .as_ref()
+        .and_then(|verdict| Some((verdict.run_key.as_deref()?, verdict.device)))
+        .zip(device.map(|(backend, _)| backend));
+    let device = device.filter(|_| verdict.as_ref().is_none_or(|verdict| verdict.device));
+    let align_backend = request
+        .align_backend
+        .filter(|_| verdict.as_ref().is_none_or(|verdict| verdict.device));
+    let plan_size = |options: &TileSchedulerOptions| plan_for(options, device);
+    let mut planned = plan_size(&options);
+    options.tile_size = planned.size;
 
     let workers = host_workers(frame_reader.len(), control.admission_cap());
     let cancel_requested = || control.state() == ControlState::CancelRequested;
@@ -1099,22 +1278,31 @@ fn run_from(
             (width, height),
             spp,
             request.align.is_some(),
-            request.backend.is_some() && cap_fallback.is_none(),
+            device.is_some(),
         ),
     )?;
     match developed_store {
         // Frames held in memory come off the tiles' budget.
         Some(DevelopStore::Memory) => {
             options.budget = develop_budget.reduced_by(scratch_needed);
-            options.tile_size = plan_size(&options);
+            planned = plan_size(&options);
+            options.tile_size = planned.size;
         }
         // A stack too large to decode up front keeps reading through its
         // decoded cache, so its tiles get what the cache leaves.
         None if scratch_needed != 0 => {
             options.budget = opened.scheduler_budget;
-            options.tile_size = plan_size(&options);
+            planned = plan_size(&options);
+            options.tile_size = planned.size;
         }
         _ => {}
+    }
+    if let (TileSizeSource::DeviceCap, Some(stated)) = (planned.source, stated) {
+        observer.notice(&format!(
+            "tile size {stated} px is larger than the {size} px the GPU accepts at this frame; \
+             using {size} px",
+            size = planned.size
+        ));
     }
     {
         let (sealed, output_dir) = match &request.output {
@@ -1128,7 +1316,7 @@ fn run_from(
             FuseOutput::Hold(_) => (false, None),
         };
         let fingerprint_len = serde_json::to_vec(&fingerprint)
-            .map_err(|err| PipelineError::Io(err.to_string()))?
+            .map_err(|err| PipelineError::io(err.into()))?
             .len() as u64;
         let units = TilePlan::new(width, height, options.tile_size, support)?.len() as u64;
         let space = run_space(
@@ -1357,12 +1545,385 @@ fn run_from(
 
     let wanted_kinds = observer.preview_kinds();
     let feed = PreviewFeed::new(wanted_kinds, (width, height));
-    let mut alignment_result: Option<(
-        &'static dyn AlignAlgorithm,
-        ResolvedParams,
-        FailurePolicy,
-        StackAlignment,
-    )> = None;
+    // Held by whichever of the align thread and the tile job reaches a pause
+    // first, so `observer.paused` runs once.
+    let pause_gate = Mutex::new(());
+
+    // The fuse phase: tiles, scheduler, device claim and output staging, run
+    // to the end of the job. Sequentially it follows the alignment; overlapped
+    // it starts while the alignment is estimated, and stages its outputs once
+    // every transform exists.
+    let phase = |timer: &mut StageTimer, mode: PhaseMode<'_>| -> Result<PhaseEnd, PipelineError> {
+        let overlapped = matches!(mode, PhaseMode::Overlapped(_));
+        let (aligned, alignment_recorded, align_loss) = match &mode {
+            PhaseMode::Sequential {
+                aligned,
+                recorded,
+                loss,
+            } => (*aligned, *recorded, loss.clone()),
+            PhaseMode::Overlapped(_) => (None, false, None),
+        };
+        let frame_count = frame_reader.len();
+        // An overlapped run plans the crop against unit translations, the same
+        // hint the tile size is planned with; the real transforms do not exist yet.
+        let alignment_for_crop = (!overlapped).then(|| match aligned {
+            Some((_, _, _, alignment)) => alignment.clone(),
+            None => identity_alignment_for_crop(frame_count),
+        });
+        let transforms: Vec<Transform> = match &alignment_for_crop {
+            Some(alignment) => alignment.frames.iter().map(|f| f.transform).collect(),
+            None => vec![Transform::translation(1.0, 0.0)],
+        };
+        let slots = if overlapped {
+            TransformSlots::new(frame_count)
+        } else {
+            TransformSlots::from(transforms.as_slice())
+        };
+        let warping_reader = WarpingReader::published(&gain_reader, (width, height), spp, &slots);
+
+        // The scheduler's own per-tile rect: the largest read rect it plans.
+        let (tile_width, tile_height) =
+            (options.tile_size.min(width), options.tile_size.min(height));
+        let gpu_fallback = align_loss.or_else(|| host_fallback.clone()).or_else(|| {
+            device.and_then(|(b, method)| {
+                b.tile_budget_shortfall(
+                    tile_width,
+                    tile_height,
+                    spp,
+                    method,
+                    &transforms,
+                    gain_reader.sample_format(),
+                )
+            })
+        });
+        // A hint that sends the run to the host leaves it sequential.
+        if overlapped && gpu_fallback.is_some() && host_fallback.is_none() {
+            return Ok(PhaseEnd::Declined);
+        }
+        let notify = || {
+            if let Some(message) = &gpu_fallback {
+                observer.notice(message);
+            }
+        };
+        if !overlapped {
+            notify();
+        }
+        let backend = device.filter(|_| gpu_fallback.is_none());
+
+        let reader: &dyn TileReader = match &backend {
+            Some(_) => &gain_reader,
+            None => &warping_reader,
+        };
+        let scheduler = match TileScheduler::new(reader, stack_ctx, spp, &options) {
+            Ok(scheduler) => scheduler,
+            // The sequential run reports it after the alignment's own error.
+            Err(_) if overlapped => return Ok(PhaseEnd::Declined),
+            Err(err) => return Err(err.into()),
+        };
+        let align_budget = match &mode {
+            PhaseMode::Overlapped(driver) => {
+                let left = options
+                    .budget
+                    .reduced_by(scheduler.in_flight_limit() as u64 * scheduler.bytes_per_tile());
+                if left.bytes() < driver.worker_bytes {
+                    return Ok(PhaseEnd::Declined);
+                }
+                Some(left)
+            }
+            PhaseMode::Sequential { .. } => None,
+        };
+        if overlapped {
+            notify();
+        }
+        let device_claim = backend.and_then(|(b, method)| {
+            b.claim_device_budget(
+                tile_width,
+                tile_height,
+                spp,
+                method,
+                &transforms,
+                gain_reader.sample_format(),
+                scheduler.in_flight_limit(),
+            )
+        });
+
+        let ledger: LedgerSlot = Mutex::new(None);
+        let pending = overlapped.then(|| {
+            FusionConsumer::pending(
+                request.algorithm,
+                values.clone(),
+                gain_reader.sample_format(),
+            )
+        });
+        let mut sequential_staged = match &alignment_for_crop {
+            Some(alignment) => Some(stage_output(
+                OutputSetup {
+                    request,
+                    values: &values,
+                    fingerprint: fingerprint.clone(),
+                    extent: (width, height),
+                    samples_per_pixel: spp,
+                    frame_count,
+                    format: gain_reader.sample_format(),
+                    alignment,
+                    transforms: &transforms,
+                    aligned,
+                    alignment_recorded,
+                    equalization: recorded.as_ref(),
+                    prepared_gains,
+                    defects: defect_digest.as_ref(),
+                    precision,
+                    feed: feed.as_ref(),
+                    wanted_kinds,
+                    backend,
+                },
+                &scheduler,
+                &ledger,
+                None,
+            )?),
+            None => None,
+        };
+        let sink: &FusionConsumer = pending
+            .as_ref()
+            .or_else(|| sequential_staged.as_ref().and_then(|s| s.sink.as_ref()))
+            .expect("the run has a pending or a created sink");
+        if sequential_staged.is_some() {
+            control.set_stage(JobStage::Fuse);
+        }
+        // `Job::with_control` is what credits `control` with the plan's real
+        // unit/pixel totals (and any already-completed units on a resume);
+        // constructing it before `observer.stage` fires means the very first
+        // progress snapshot a front end reads already carries the true total,
+        // never a transient `0/0`.
+        let surviving = sequential_staged
+            .as_ref()
+            .and_then(|staged| staged.surviving.as_deref())
+            .unwrap_or(&[]);
+        let mut job = Job::with_control(&scheduler, surviving, Arc::clone(&control));
+        if let Some(staged) = &sequential_staged {
+            announce_fuse(observer, staged.heat_unavailable);
+        }
+        let chain = FuseChain {
+            backend,
+            reader: &gain_reader,
+            extent: (width, height),
+            slots: &slots,
+            samples_per_pixel: spp,
+            sink,
+            ledger: &ledger,
+            control: &control,
+            observer,
+            poll: request.poll,
+            feed: feed.as_ref(),
+            gate: overlapped.then_some(&pause_gate),
+        };
+
+        let (run, mut staged, accepted) = match &mode {
+            PhaseMode::Sequential { .. } => {
+                let run = chain.run(&mut job);
+                let staged = sequential_staged
+                    .take()
+                    .expect("a sequential phase staged its output");
+                (run, staged, None)
+            }
+            PhaseMode::Overlapped(driver) => {
+                let align_budget =
+                    align_budget.expect("an overlapped phase reduced the align budget");
+                let parent = tracing::Span::current();
+                let hook = |control: &JobControl| hold_pause(&pause_gate, control, observer);
+                let (step, run) = std::thread::scope(|scope| {
+                    let handle = scope.spawn(|| {
+                        let _parent = parent.enter();
+                        chain.run(&mut job)
+                    });
+                    let step = (|| {
+                        let solved = (driver.solve)(Some(&slots), align_budget, &hook);
+                        let accepted = (driver.accept)(solved)
+                            .map_err(Rejection::Failed)?
+                            .ok_or(Rejection::Cancelled)?;
+                        if accepted.rerun {
+                            return Err(Rejection::Rerun(Box::new(accepted)));
+                        }
+                        // Fuse time counts from here: the driver returned.
+                        timer.mark(Stage::Align);
+                        first_reads.close();
+                        timer.enter(Stage::Fuse);
+                        let (_, _, _, alignment) = &accepted.aligned;
+                        let real: Vec<Transform> =
+                            alignment.frames.iter().map(|f| f.transform).collect();
+                        let staged = stage_output(
+                            OutputSetup {
+                                request,
+                                values: &values,
+                                fingerprint: fingerprint.clone(),
+                                extent: (width, height),
+                                samples_per_pixel: spp,
+                                frame_count,
+                                format: gain_reader.sample_format(),
+                                alignment,
+                                transforms: &real,
+                                aligned: Some(&accepted.aligned),
+                                alignment_recorded: false,
+                                equalization: recorded.as_ref(),
+                                prepared_gains,
+                                defects: defect_digest.as_ref(),
+                                precision,
+                                feed: feed.as_ref(),
+                                wanted_kinds,
+                                backend,
+                            },
+                            &scheduler,
+                            &ledger,
+                            Some(sink),
+                        )
+                        .map_err(Rejection::Failed)?;
+                        (driver.store)(&accepted.aligned.3);
+                        control.set_stage(JobStage::Fuse);
+                        announce_fuse(observer, staged.heat_unavailable);
+                        Ok((staged, accepted))
+                    })();
+                    if step.is_err() {
+                        // Tiles waiting for a transform or for the outputs
+                        // are released, and the job ends.
+                        slots.abort();
+                        sink.abort();
+                    }
+                    (step, handle.join().expect("the fuse job must not panic"))
+                });
+                match step {
+                    Ok((staged, accepted)) => (run, staged, Some(accepted)),
+                    Err(Rejection::Cancelled) => {
+                        return Ok(PhaseEnd::Cancelled(FuseOutcome::Cancelled {
+                            units_done: 0,
+                            unit_total: 0,
+                        }));
+                    }
+                    Err(Rejection::Failed(err)) => return Err(err),
+                    Err(Rejection::Rerun(accepted)) => return Ok(PhaseEnd::Rerun(*accepted)),
+                }
+            }
+        };
+
+        let outcome = match run.result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                cleanup_staging(&staged.staging);
+                let _ = discard_ledger(&ledger);
+                return Err(err.into());
+            }
+        };
+        if outcome == JobOutcome::Cancelled {
+            let progress = control.progress();
+            return Ok(PhaseEnd::Cancelled(FuseOutcome::Cancelled {
+                units_done: progress.units_done,
+                unit_total: progress.unit_total,
+            }));
+        }
+        // The tile workers are done, on the device or after a fall back to the
+        // host; the source hashes may now use the pool.
+        fuse_ended.store(true, Ordering::Release);
+        timer.mark(Stage::Fuse);
+        timer.enter(Stage::Finalize);
+        debug_assert_eq!(
+            outcome,
+            JobOutcome::Completed,
+            "drive_job never returns Paused"
+        );
+
+        let tiles = control.progress().unit_total;
+        let (frame_tiles_read, device_tiles, gpu_fallback, in_flight_reduced) = match &run.backend {
+            Some(device_run) => {
+                let steps = tiles_in_flight_steps(&device_run.reductions);
+                let loss = device_run.first_host_tile.map(|first| {
+                    match &device_run.out_of_memory {
+                        Some(detail) => {
+                            // A count cap of one has no tiles in flight to lower.
+                            let lowered = if steps.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" tiles in flight {steps};")
+                            };
+                            format!(
+                                "GPU ran out of device memory in fuse at tile index {first} ({detail});{lowered} the host fused {} of {tiles} tiles",
+                                device_run.fallback_tiles,
+                            )
+                        }
+                        None => format!(
+                            "graphics device lost in fuse at tile index {first} ({}); the host fused {} of {tiles} tiles",
+                            backend
+                                .and_then(|(b, _)| b.device_lost_reason())
+                                .as_deref()
+                                .unwrap_or("no reason given"),
+                            device_run.fallback_tiles,
+                        ),
+                    }
+                });
+                match (&device_run.out_of_memory, &loss) {
+                    (Some(_), Some(line)) => observer.notice(line),
+                    _ if !device_run.reductions.is_empty() => observer.notice(&format!(
+                        "GPU ran out of device memory in fuse; tiles in flight {steps}; every tile fused on the device"
+                    )),
+                    _ => {}
+                }
+                (
+                    device_run.fallback_tiles * frame_count,
+                    device_run.device_tiles,
+                    loss.or(gpu_fallback),
+                    !device_run.reductions.is_empty(),
+                )
+            }
+            None => (tiles * frame_count, 0, gpu_fallback, false),
+        };
+        let plan = scheduler.plan();
+        let fuse_tiles = run.durations.map(|mut durations| {
+            durations.sort_unstable_by_key(|&(index, _)| index);
+            durations
+                .into_iter()
+                .map(|(index, duration_ns)| {
+                    FuseTileTiming::new(&plan.tiles()[index], (width, height), duration_ns)
+                })
+                .collect()
+        });
+        let in_flight_limit = scheduler.in_flight_limit();
+        let sink = staged
+            .sink
+            .take()
+            .or(pending)
+            .expect("the run has a pending or a created sink");
+        Ok(PhaseEnd::Done(Box::new(Fused {
+            staged,
+            sink,
+            ledger,
+            accepted,
+            tile_size: plan.tile_size(),
+            levels: plan.levels(),
+            margin: plan.margin(),
+            tiles,
+            in_flight_limit,
+            in_flight_bound: scheduler.in_flight_bound(),
+            band_columns: scheduler.band_columns(),
+            page_cache_bytes_per_tile: scheduler.page_cache_bytes_per_tile(),
+            max_bytes_in_flight: scheduler.budget().bytes(),
+            budget_provenance: scheduler.budget().provenance(),
+            accounted_bytes_in_flight: in_flight_limit as u64 * scheduler.bytes_per_tile(),
+            backed_off: scheduler.final_in_flight_limit() < in_flight_limit,
+            device_budget: device_claim
+                .as_ref()
+                .map(|claim| (claim.bytes(), claim.provenance())),
+            frame_tiles_read,
+            device_tiles,
+            in_flight_reduced,
+            read_pixels: plan
+                .tiles()
+                .iter()
+                .map(|tile| u64::from(tile.read().width) * u64::from(tile.read().height))
+                .sum(),
+            gpu_fallback,
+            fuse_tiles,
+        })))
+    };
+
+    let mut alignment_result: Option<AlignedRun> = None;
     let mut used_peeked_alignment = false;
     let mut align_cached = false;
     let mut align_source = "skipped".to_string();
@@ -1371,6 +1932,8 @@ fn run_from(
     let mut align_accounted_bytes: Option<u64> = None;
     let mut align_backend_used = false;
     let mut align_loss: Option<String> = None;
+    let mut fused: Option<Box<Fused>> = None;
+    let mut overlapped = false;
 
     if let Some(align_req) = &request.align {
         timer.enter(Stage::Align);
@@ -1439,463 +2002,264 @@ fn run_from(
                     frames: frame_reader.len(),
                     source: AlignSource::Computed,
                 });
-                let frames_done = control.begin_align(frame_reader.len());
-                let done = AtomicBool::new(false);
                 let poll = request.poll;
                 // Span context does not cross onto the watcher thread by
                 // itself: the stage span current here is captured and
                 // re-entered there, so every event it raises names the
                 // stage that drives it.
                 let parent = tracing::Span::current();
-                let solved = std::thread::scope(|scope| {
-                    let watcher = scope.spawn(|| {
-                        let _parent = parent.enter();
-                        // Pause and cancel both land at `align_stack_with`'s
-                        // next frame boundary, after the registrations in
-                        // flight finish. While a hold is in effect this
-                        // thread stops ticking, so `observer.paused` (run on
-                        // the caller's thread, below) is the only reader of
-                        // a front end's resume signal during the hold.
-                        let mut warned = false;
-                        tick_until_done(&done, poll, || {
-                            if control.state() == ControlState::PauseRequested {
-                                return;
+                let solve = |publish: Option<&TransformSlots>,
+                             budget: HostBudget,
+                             on_pause: &(dyn Fn(&JobControl) + Sync)| {
+                    let frames_done = control.begin_align(frame_reader.len());
+                    let done = AtomicBool::new(false);
+                    std::thread::scope(|scope| {
+                        let watcher = scope.spawn(|| {
+                            let _parent = parent.enter();
+                            // Pause and cancel both land at `align_stack_with`'s
+                            // next frame boundary, after the registrations in
+                            // flight finish. While a hold is in effect this
+                            // thread stops ticking, so `observer.paused` (run on
+                            // the caller's thread, below) is the only reader of
+                            // a front end's resume signal during the hold.
+                            let mut warned = false;
+                            tick_until_done(&done, poll, || {
+                                if control.state() == ControlState::PauseRequested {
+                                    return;
+                                }
+                                observer.tick(&control.progress());
+                                if let Some(feed) = &feed {
+                                    feed.deliver(
+                                        |preview| observer.preview(preview),
+                                        || observer.previews_delivered(),
+                                    );
+                                }
+                                if control.state() == ControlState::CancelRequested {
+                                    // Tiles waiting for a transform stop with
+                                    // the alignment.
+                                    if let Some(slots) = publish {
+                                        slots.abort();
+                                    }
+                                    if !warned {
+                                        observer.notice(
+                                            "cancel requested -- stopping alignment once the frames \
+                                             in flight finish (Ctrl-C again to abort now)",
+                                        );
+                                        warned = true;
+                                    }
+                                }
+                            });
+                            if control.state() != ControlState::PauseRequested {
+                                observer.tick(&control.progress());
                             }
-                            observer.tick(&control.progress());
                             if let Some(feed) = &feed {
                                 feed.deliver(
                                     |preview| observer.preview(preview),
                                     || observer.previews_delivered(),
                                 );
                             }
-                            if !warned && control.state() == ControlState::CancelRequested {
-                                observer.notice(
-                                    "cancel requested -- stopping alignment once the frames \
-                                     in flight finish (Ctrl-C again to abort now)",
-                                );
-                                warned = true;
-                            }
                         });
-                        if control.state() != ControlState::PauseRequested {
-                            observer.tick(&control.progress());
-                        }
-                        if let Some(feed) = &feed {
-                            feed.deliver(
-                                |preview| observer.preview(preview),
-                                || observer.previews_delivered(),
-                            );
-                        }
-                    });
-                    let wake = WakeOnDrop::new(&done, watcher.thread().clone());
-                    let result = align_stack_with(
-                        align_req.algorithm,
-                        stack_ctx,
-                        &gain_reader,
-                        &align_values,
-                        policy,
-                        &AlignDriverOptions {
-                            budget: options.budget,
-                            frames_done: Some(frames_done),
-                            control: Some(Arc::clone(&control)),
-                            on_pause: Some(&|control| observer.paused(control)),
-                            align_backend: request.align_backend,
-                            preview: feed.as_ref().and_then(PreviewFeed::aligned_sink),
-                        },
-                    );
-                    drop(wake);
-                    watcher.join().expect("align watcher thread must not panic");
-                    result
-                });
-                // The driver reports a cancel it read at a frame boundary;
-                // one requested after the last registration started lands
-                // here, before the alignment reaches the stage cache.
-                if matches!(solved, Err(AlgorithmError::Cancelled))
-                    || control.state() == ControlState::CancelRequested
-                {
-                    return Ok(FuseOutcome::Cancelled {
-                        units_done: 0,
-                        unit_total: 0,
-                    });
-                }
-                let solved = solved.map_err(|err| PipelineError::Align(err.to_string()))?;
-                align_workers = Some(solved.worker_limit);
-                peak_align_workers = Some(solved.peak_workers);
-                align_accounted_bytes = Some(solved.accounted_bytes);
-                align_backend_used = solved.backend_used;
-                if let Some(reason) = &solved.rerun_reason {
-                    observer.notice(&format!("{reason}{ALIGN_RERUN_NOTICE}"));
-                    // A rerun after a healthy device ran out of memory is not
-                    // a loss.
-                    if let Some(backend) = request.backend.filter(|b| b.device_lost()) {
-                        let why = backend.device_lost_reason();
-                        align_loss = Some(format!(
-                            "graphics device lost in align ({}); alignment and fusion ran on the CPU",
-                            why.as_deref().unwrap_or(reason)
-                        ));
-                    }
-                }
-                let alignment = solved.alignment;
-                if !align_req.lax && alignment.failure_count() > 0 {
-                    return Err(PipelineError::Align(describe_align_failure(
-                        &alignment,
-                        &frame_names,
-                    )));
-                }
+                        let wake = WakeOnDrop::new(&done, watcher.thread().clone());
+                        let result = align_stack_with(
+                            align_req.algorithm,
+                            stack_ctx,
+                            &gain_reader,
+                            &align_values,
+                            policy,
+                            &AlignDriverOptions {
+                                budget,
+                                frames_done: Some(frames_done),
+                                control: Some(Arc::clone(&control)),
+                                on_pause: Some(on_pause),
+                                align_backend,
+                                preview: feed.as_ref().and_then(PreviewFeed::aligned_sink),
+                                publish,
+                            },
+                        );
+                        drop(wake);
+                        watcher.join().expect("align watcher thread must not panic");
+                        result
+                    })
+                };
                 // A cache write failure costs a missed optimisation next
                 // run, never this one -- it must not turn a completed
-                // alignment into a failed run.
-                if request.cache
-                    && let Some(cache) = stage_cache
-                    && let Some(content) = (0..request.frames.len())
-                        .map(frame_hash)
-                        .collect::<Option<Vec<_>>>()
-                    && let Err(err) =
-                        cache.put_alignment(&stage_key, &request.frames, &content, &alignment)
+                // alignment into a failed run. The overlap writes it once the
+                // outputs are staged, so a run they reject leaves no file.
+                let store = |alignment: &StackAlignment| {
+                    if request.cache
+                        && let Some(cache) = stage_cache
+                        && let Some(content) = (0..request.frames.len())
+                            .map(frame_hash)
+                            .collect::<Option<Vec<_>>>()
+                        && let Err(err) =
+                            cache.put_alignment(&stage_key, &request.frames, &content, alignment)
+                    {
+                        observer.notice(&format!("warning: {err}"));
+                    }
+                };
+                // What the run decides once the driver returns, before
+                // anything is written.
+                let accept = |solved: Result<AlignRun, AlgorithmError>| {
+                    // The driver reports a cancel it read at a frame boundary;
+                    // one requested after the last registration started lands
+                    // here, before the alignment reaches the stage cache.
+                    if matches!(solved, Err(AlgorithmError::Cancelled))
+                        || control.state() == ControlState::CancelRequested
+                    {
+                        return Ok(None);
+                    }
+                    let run = solved.map_err(|err| PipelineError::Align(err.to_string()))?;
+                    let rerun = run.rerun_reason.is_some();
+                    let mut loss = None;
+                    if let Some(reason) = &run.rerun_reason {
+                        observer.notice(&format!("{reason}{ALIGN_RERUN_NOTICE}"));
+                        // A rerun after a healthy device ran out of memory is not
+                        // a loss.
+                        if let Some(backend) = request.backend.filter(|b| b.device_lost()) {
+                            let why = backend.device_lost_reason();
+                            loss = Some(format!(
+                                "graphics device lost in align ({}); alignment and fusion ran on the CPU",
+                                why.as_deref().unwrap_or(reason)
+                            ));
+                        }
+                    }
+                    let alignment = run.alignment;
+                    if !align_req.lax && alignment.failure_count() > 0 {
+                        return Err(PipelineError::Align(describe_align_failure(
+                            &alignment,
+                            &frame_names,
+                        )));
+                    }
+                    Ok(Some(Accepted {
+                        aligned: (
+                            align_req.algorithm,
+                            align_resolved.clone(),
+                            policy,
+                            alignment,
+                        ),
+                        workers: run.worker_limit,
+                        peak_workers: run.peak_workers,
+                        accounted_bytes: run.accounted_bytes,
+                        backend_used: run.backend_used,
+                        rerun,
+                        loss,
+                    }))
+                };
+
+                let mut accepted = None;
+                if !request.resume
+                    && !SEQUENTIAL_OVERLAP.contains(&(request.algorithm.id(), device.is_some()))
+                    && let Some(worker_bytes) =
+                        align_overlap_bytes(&align_values, stack_ctx, &gain_reader)
                 {
-                    observer.notice(&format!("warning: {err}"));
+                    let driver = OverlapDriver {
+                        solve: &solve,
+                        accept: &accept,
+                        store: &store,
+                        worker_bytes,
+                    };
+                    match phase(&mut timer, PhaseMode::Overlapped(&driver))? {
+                        PhaseEnd::Done(mut done) => {
+                            accepted = done.accepted.take();
+                            fused = Some(done);
+                            overlapped = true;
+                        }
+                        PhaseEnd::Rerun(rerun) => {
+                            store(&rerun.aligned.3);
+                            accepted = Some(rerun);
+                        }
+                        PhaseEnd::Cancelled(outcome) => return Ok(outcome),
+                        PhaseEnd::Declined => {}
+                    }
                 }
+                if fused.is_none() && accepted.is_none() {
+                    let solved = solve(None, options.budget, &|control| observer.paused(control));
+                    match accept(solved)? {
+                        Some(sequential) => {
+                            store(&sequential.aligned.3);
+                            accepted = Some(sequential);
+                        }
+                        None => {
+                            return Ok(FuseOutcome::Cancelled {
+                                units_done: 0,
+                                unit_total: 0,
+                            });
+                        }
+                    }
+                }
+                let accepted = accepted.expect("an alignment was accepted");
+                align_workers = Some(accepted.workers);
+                peak_align_workers = Some(accepted.peak_workers);
+                align_accounted_bytes = Some(accepted.accounted_bytes);
+                align_backend_used = accepted.backend_used;
+                align_loss = accepted.loss;
                 align_source = "computed".to_string();
-                alignment_result = Some((align_req.algorithm, align_resolved, policy, alignment));
+                alignment_result = Some(accepted.aligned);
             }
         }
-        timer.mark(Stage::Align);
-    }
-    first_reads.close();
-    timer.enter(Stage::Fuse);
-
-    let alignment_for_crop: StackAlignment = match &alignment_result {
-        Some((_, _, _, alignment)) => alignment.clone(),
-        None => identity_alignment_for_crop(frame_reader.len()),
-    };
-    let crop_rect_value = auto_crop(&alignment_for_crop, (width, height))
-        .map_err(|err| PipelineError::Align(err.to_string()))?;
-    if request.crop && crop_rect_value.is_none() {
-        return Err(PipelineError::Align(
-            "the aligned frames' overlap leaves no interior once the kernel margin is trimmed; \
-             turn off auto-crop to keep the full frame extent"
-                .to_string(),
-        ));
-    }
-    let applied_crop = if request.crop { crop_rect_value } else { None };
-    let output_extent = applied_crop.unwrap_or(Rect::new(0, 0, width, height));
-    let mosaic = feed
-        .as_ref()
-        .and_then(|feed| feed.begin_composite(output_extent, spp));
-    let heat_scale = wanted_kinds
-        .heat
-        .then(|| request.algorithm.heat_scale(&values, spp))
-        .flatten();
-    let heat = heat_scale.and_then(|max_score| {
-        let mosaic = feed.as_ref()?.begin_heat(output_extent)?;
-        Some((mosaic, max_score))
-    });
-    let heat_unavailable = wanted_kinds.heat && heat_scale.is_none();
-
-    let description =
-        alignment_result
-            .as_ref()
-            .map(|(align_algo, align_resolved, _, alignment)| {
-                let align_values = params::resolved_values(align_resolved);
-                let mode = align_values
-                    .get("mode")
-                    .and_then(ParamValue::as_enum)
-                    .unwrap_or("n/a");
-                format_composite_description(
-                    align_algo.id(),
-                    alignment.reference,
-                    mode,
-                    crop_rect_value.map(|r| (r, request.crop)),
-                )
-            });
-
-    let transforms: Vec<Transform> = alignment_for_crop
-        .frames
-        .iter()
-        .map(|f| f.transform)
-        .collect();
-    let registration = Registration {
-        transforms: transforms.clone(),
-        crop: applied_crop,
-        equalization: recorded.clone(),
-    };
-    let warping_reader = WarpingReader::new(&gain_reader, (width, height), spp, transforms.clone());
-
-    // The scheduler's own per-tile rect: the largest read rect it plans.
-    let gpu_fallback = align_loss.or(cap_fallback).or_else(|| {
-        request.backend.and_then(|b| {
-            b.tile_budget_shortfall(
-                options.tile_size.min(width),
-                options.tile_size.min(height),
-                spp,
-                support.decimation_levels,
-                &transforms,
-                gain_reader.sample_format(),
-            )
-        })
-    });
-    if let Some(message) = &gpu_fallback {
-        observer.notice(message);
-    }
-    let backend = request.backend.filter(|_| gpu_fallback.is_none());
-
-    let reader: &dyn TileReader = match &backend {
-        Some(_) => &gain_reader,
-        None => &warping_reader,
-    };
-    let scheduler = TileScheduler::new(reader, stack_ctx, spp, &options)?;
-    if let Some(feed) = &feed {
-        feed.set_tiles(
-            scheduler
-                .plan()
-                .tiles()
-                .iter()
-                .filter_map(|tile| written_rect(tile.interior(), applied_crop))
-                .collect(),
-        );
-    }
-
-    let staging = request
-        .scratch_root
-        .join("projects")
-        .join(&request.staging_key);
-    std::fs::create_dir_all(&staging)
-        .map_err(|err| PipelineError::Io(format!("creating {}: {err}", staging.display())))?;
-    let staged_composite = staging.join(COMPOSITE_FILENAME);
-    let staged_zmap = staging.join(ZMAP_FILENAME);
-
-    let geometry = FusionGeometry {
-        width,
-        height,
-        samples_per_pixel: spp,
-        frame_count: frame_reader.len() as u32,
-        crop: applied_crop,
-        description: description.clone(),
-    };
-    let composite_description = description
-        .clone()
-        .unwrap_or_else(crate::io::TiffSpec::default_description);
-    let backend_id = backend
-        .map(|b| b.info().to_string())
-        .unwrap_or_else(|| "cpu".to_string());
-
-    let record = JobRecord {
-        fingerprint,
-        width,
-        height,
-        samples_per_pixel: spp,
-        frame_count: frame_reader.len(),
-        tile_size: scheduler.plan().tile_size(),
-        levels: scheduler.plan().levels(),
-        stack_algorithm: request.algorithm.id().to_string(),
-        stack_params: values.clone(),
-        backend: backend_id.clone(),
-        align: alignment_result
-            .as_ref()
-            .map(|(align_algo, align_resolved, policy, _)| {
-                let mut identity = AlignIdentity::new(
-                    align_algo.id(),
-                    params::resolved_values(align_resolved),
-                    *policy,
-                    prepared_gains.to_vec(),
-                );
-                identity.defects = defect_digest.clone();
-                identity.raw_precision = precision;
-                identity
-            }),
-        crop: applied_crop,
-        equalization: recorded.clone(),
-        defects: defect_digest.clone(),
-        raw_precision: precision,
-        composite_output: staged_composite.clone(),
-        zmap_output: Some(staged_zmap.clone()),
-    };
-    let resume_store = ResumeStore::open(&request.scratch_root)?;
-    let ledger = if request.resume {
-        match resume_store.find(&record)? {
-            Resumable::None => {
-                return Err(PipelineError::ResumeMismatch(format!(
-                    "no resumable state for this stack under {}",
-                    request.scratch_root.join("resume").display()
-                )));
-            }
-            Resumable::Mismatch(mismatch) => {
-                return Err(PipelineError::ResumeMismatch(mismatch.to_string()));
-            }
-            Resumable::Ledger(ledger) => ledger,
+        if fused.is_none() {
+            timer.mark(Stage::Align);
         }
-    } else {
-        if let Resumable::Ledger(stale) = resume_store.find(&record)? {
-            stale
-                .discard()
-                .map_err(|err| PipelineError::Io(err.to_string()))?;
-        }
-        resume_store.begin(&record)?
-    };
-
-    if !used_peeked_alignment
-        && let Some((_, _, _, alignment)) = &alignment_result
-        && let Err(err) = ledger.record_alignment(alignment)
-    {
-        cleanup_staging(&staging);
-        let _ = ledger.discard();
-        return Err(PipelineError::Io(err.to_string()));
     }
-
-    let is_resuming = !ledger.completed().is_empty();
-    let (sink, surviving): (FusionConsumer, Option<Vec<usize>>) = if is_resuming {
-        match FusionConsumer::resume_as(
-            scheduler.plan(),
-            ledger.completed(),
-            request.algorithm,
-            values.clone(),
-            &staged_composite,
-            Some(&staged_zmap),
-            geometry.clone(),
-            gain_reader.sample_format(),
-        ) {
-            Ok((sink, surviving)) => (sink, Some(surviving)),
-            Err(err) => {
-                cleanup_staging(&staging);
-                let _ = ledger.discard();
-                return Err(err.into());
-            }
-        }
-    } else {
-        match FusionConsumer::create_as(
-            request.algorithm,
-            values.clone(),
-            &staged_composite,
-            Some(&staged_zmap),
-            geometry,
-            gain_reader.sample_format(),
-        ) {
-            Ok(sink) => (sink, None),
-            Err(err) => {
-                cleanup_staging(&staging);
-                let _ = ledger.discard();
-                return Err(err.into());
+    let fused = match fused {
+        Some(fused) => fused,
+        None => {
+            first_reads.close();
+            timer.enter(Stage::Fuse);
+            let mode = PhaseMode::Sequential {
+                aligned: alignment_result.as_ref(),
+                recorded: used_peeked_alignment,
+                loss: align_loss,
+            };
+            match phase(&mut timer, mode)? {
+                PhaseEnd::Done(fused) => fused,
+                PhaseEnd::Cancelled(outcome) => return Ok(outcome),
+                PhaseEnd::Rerun(_) | PhaseEnd::Declined => {
+                    unreachable!("a sequential phase neither reruns nor declines")
+                }
             }
         }
     };
-
-    let preview_clip = mosaic.as_ref().and_then(|_| {
-        document_clip(
-            request.frames.first().map(PathBuf::as_path),
-            prepared_gains,
-            gain_reader.sample_format(),
-            spp,
-        )
-    });
-    let sink = sink.with_preview(mosaic, preview_clip, heat);
-
-    control.set_stage(JobStage::Fuse);
-    // `Job::with_control` is what credits `control` with the plan's real
-    // unit/pixel totals (and any already-completed units on a resume);
-    // constructing it before `observer.stage` fires means the very first
-    // progress snapshot a front end reads already carries the true total,
-    // never a transient `0/0`.
-    let mut job = Job::with_control(
-        &scheduler,
-        surviving.as_deref().unwrap_or(&[]),
-        Arc::clone(&control),
-    );
-    observer.stage(RunStage::Fuse);
-    if heat_unavailable {
-        observer.preview_unavailable(PreviewKinds {
-            heat: true,
-            ..PreviewKinds::default()
-        });
-    }
-
-    let backend_consumer = backend.map(|b| {
-        BackendFusionConsumer::new(
-            b,
-            &gain_reader,
-            (width, height),
-            transforms,
-            spp,
-            support.decimation_levels,
-            &sink,
-        )
-    });
-    let consumer: &dyn TileConsumer = match &backend_consumer {
-        Some(bc) => bc,
-        None => &sink,
-    };
-    let tile_durations = timing_enabled().then(|| Mutex::new(Vec::new()));
-    let timed = tile_durations.as_ref().map(|durations| TimingConsumer {
-        inner: consumer,
-        durations,
-    });
-    let recording = RecordingConsumer {
-        inner: match &timed {
-            Some(timed) => timed,
-            None => consumer,
-        },
-        ledger: &ledger,
-    };
-
-    let outcome = match drive_job(
-        &mut job,
-        &control,
-        &recording,
-        observer,
-        request.poll,
-        feed.as_ref(),
-    ) {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            cleanup_staging(&staging);
-            let _ = ledger.discard();
-            return Err(err.into());
-        }
-    };
-
-    if outcome == JobOutcome::Cancelled {
-        let progress = control.progress();
-        return Ok(FuseOutcome::Cancelled {
-            units_done: progress.units_done,
-            unit_total: progress.unit_total,
-        });
-    }
-    timer.mark(Stage::Fuse);
-    timer.enter(Stage::Finalize);
-    debug_assert_eq!(
-        outcome,
-        JobOutcome::Completed,
-        "drive_job never returns Paused"
-    );
-
-    let final_progress = control.progress();
-    let in_flight_limit = scheduler.in_flight_limit();
-    let in_flight_bound = scheduler.in_flight_bound();
-    let band_columns = scheduler.band_columns();
-    let page_cache_bytes_per_tile = scheduler.page_cache_bytes_per_tile();
-    let tiles = final_progress.unit_total;
-    let (frame_tiles_read, device_tiles, gpu_fallback) = match &backend_consumer {
-        Some(consumer) => {
-            let loss = consumer.first_host_tile().map(|first| {
-                format!(
-                    "graphics device lost in fuse at tile index {first} ({}); the host fused {} of {tiles} tiles",
-                    backend
-                        .and_then(|b| b.device_lost_reason())
-                        .as_deref()
-                        .unwrap_or("no reason given"),
-                    consumer.fallback_tiles(),
-                )
-            });
-            (
-                consumer.fallback_tiles() * frame_reader.len(),
-                consumer.device_tiles(),
-                loss.or(gpu_fallback),
-            )
-        }
-        None => (tiles * frame_reader.len(), 0, gpu_fallback),
-    };
+    let Fused {
+        staged:
+            StagedOutput {
+                crop: applied_crop,
+                description,
+                composite_description,
+                registration,
+                staging,
+                staged_composite,
+                staged_zmap,
+                surviving,
+                ..
+            },
+        sink,
+        ledger,
+        accepted: _,
+        tile_size,
+        levels,
+        margin,
+        tiles,
+        in_flight_limit,
+        in_flight_bound,
+        band_columns,
+        page_cache_bytes_per_tile,
+        max_bytes_in_flight,
+        budget_provenance,
+        accounted_bytes_in_flight,
+        backed_off,
+        device_budget,
+        frame_tiles_read,
+        device_tiles,
+        in_flight_reduced,
+        read_pixels,
+        gpu_fallback,
+        fuse_tiles,
+    } = *fused;
 
     if let Err(err) = sink.finish() {
         cleanup_staging(&staging);
-        let _ = ledger.discard();
+        let _ = discard_ledger(&ledger);
         return Err(err.into());
     }
 
@@ -1993,32 +2357,42 @@ fn run_from(
         Ok(product) => product,
         Err(err) => {
             cleanup_staging(&staging);
-            let _ = ledger.discard();
+            let _ = discard_ledger(&ledger);
             return Err(err);
         }
     };
     cleanup_staging(&staging);
-    ledger
-        .discard()
-        .map_err(|err| PipelineError::Io(err.to_string()))?;
+    discard_ledger(&ledger)?;
     observer.stage(RunStage::Finished);
 
     timer.mark(Stage::Finalize);
     let wall_seconds = timer.total_seconds();
     let stages = timer.finish();
-    let plan = scheduler.plan();
-    let fuse_tiles = tile_durations.map(|durations| {
-        let mut durations = durations
-            .into_inner()
-            .expect("no thread panicked while noting a tile duration");
-        durations.sort_unstable_by_key(|&(index, _)| index);
-        durations
-            .into_iter()
-            .map(|(index, duration_ns)| {
-                FuseTileTiming::new(&plan.tiles()[index], (width, height), duration_ns)
-            })
-            .collect()
-    });
+    // A resume, a fallback and tiles the other side finished leave a rate
+    // that is not the chosen path's, and an overlapped fuse's seconds start
+    // only once the alignment returns.
+    if let Some(((key, on_device), backend)) = rate_report
+        && tiles > 0
+        && !overlapped
+        && surviving.as_ref().is_none_or(Vec::is_empty)
+        && gpu_fallback.is_none()
+        && !in_flight_reduced
+        && device_tiles == if on_device { tiles } else { 0 }
+        && let Some(fuse) = stages.fuse.filter(|seconds| *seconds > 0.0)
+    {
+        backend.run_rate(
+            key,
+            &RunRate {
+                device: on_device,
+                mpx_per_s: read_pixels as f64 / 1e6 / fuse,
+                pixel_frames_per_s: frame_reader.len() as f64
+                    * f64::from(width)
+                    * f64::from(height)
+                    / 1e6
+                    / fuse,
+            },
+        );
+    }
 
     let align_report =
         alignment_result.map(
@@ -2040,21 +2414,24 @@ fn run_from(
         samples_per_pixel: spp,
         working_space: working_space(opened.kind),
         stack_params: resolved,
-        tile_size: plan.tile_size(),
-        levels: plan.levels(),
-        margin: plan.margin(),
+        tile_size,
+        tile_size_source: planned.source,
+        levels,
+        margin,
         tiles,
         frame_tiles_read,
         in_flight_limit,
         in_flight_bound,
         band_columns,
         page_cache_bytes_per_tile,
-        max_bytes_in_flight: scheduler.budget().bytes(),
+        max_bytes_in_flight,
+        device_budget,
         developed_store,
-        accounted_bytes_in_flight: in_flight_limit as u64 * scheduler.bytes_per_tile(),
-        budget_provenance: scheduler.budget().provenance(),
-        backed_off: scheduler.final_in_flight_limit() < in_flight_limit,
+        accounted_bytes_in_flight,
+        budget_provenance,
+        backed_off,
         gpu_fallback,
+        device_choice,
         device_tiles,
         output_width: applied_crop.map(|r| r.width).unwrap_or(width),
         output_height: applied_crop.map(|r| r.height).unwrap_or(height),
@@ -2080,6 +2457,563 @@ fn run_from(
     })))
 }
 
+/// What [`stage_output`] reads from the run once every transform exists.
+struct OutputSetup<'a> {
+    request: &'a FuseRequest,
+    values: &'a ParamValues,
+    fingerprint: StackFingerprint,
+    extent: (u32, u32),
+    samples_per_pixel: u32,
+    frame_count: usize,
+    format: SampleFormat,
+    /// What the auto-crop measures.
+    alignment: &'a StackAlignment,
+    transforms: &'a [Transform],
+    aligned: Option<&'a AlignedRun>,
+    /// The ledger already holds the alignment (a resume peeked it).
+    alignment_recorded: bool,
+    equalization: Option<&'a Equalization>,
+    prepared_gains: &'a [u32],
+    defects: Option<&'a String>,
+    precision: RawPrecision,
+    feed: Option<&'a PreviewFeed>,
+    wanted_kinds: PreviewKinds,
+    backend: Option<(&'static dyn TileBackend, FuseMethod)>,
+}
+
+/// The alignment algorithm, its resolved parameters, the failure policy and
+/// the alignment a run fuses against.
+type AlignedRun = (
+    &'static dyn AlignAlgorithm,
+    ResolvedParams,
+    FailurePolicy,
+    StackAlignment,
+);
+
+/// What the run writes and declares once its output extent is known.
+struct StagedOutput {
+    crop: Option<Rect>,
+    description: Option<String>,
+    composite_description: String,
+    registration: Registration,
+    staging: PathBuf,
+    staged_composite: PathBuf,
+    staged_zmap: PathBuf,
+    /// The sink this call created; `None` when it opened a pending one.
+    sink: Option<FusionConsumer>,
+    surviving: Option<Vec<usize>>,
+    heat_unavailable: bool,
+}
+
+/// The run's resume ledger, once it exists.
+type LedgerSlot = Mutex<Option<Ledger>>;
+
+fn discard_ledger(slot: &LedgerSlot) -> Result<(), PipelineError> {
+    let held = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    match held {
+        Some(ledger) => ledger.discard().map_err(PipelineError::from),
+        None => Ok(()),
+    }
+}
+
+/// Tells the observer the fuse stage began.
+fn announce_fuse(observer: &dyn StageObserver, heat_unavailable: bool) {
+    observer.stage(RunStage::Fuse);
+    if heat_unavailable {
+        observer.preview_unavailable(PreviewKinds {
+            heat: true,
+            ..PreviewKinds::default()
+        });
+    }
+}
+
+/// Everything that needs every transform and writes or declares output: the
+/// auto-crop and its no-interior error, previews, description, registration,
+/// staging directory, resume ledger and sink. The ledger lands in
+/// `ledger_slot` before the outputs open. A `pending` sink is opened here and
+/// the caller keeps it; otherwise it is created or reopened and handed back.
+fn stage_output(
+    setup: OutputSetup<'_>,
+    scheduler: &TileScheduler<'_>,
+    ledger_slot: &LedgerSlot,
+    pending: Option<&FusionConsumer>,
+) -> Result<StagedOutput, PipelineError> {
+    let OutputSetup {
+        request,
+        values,
+        fingerprint,
+        extent: (width, height),
+        samples_per_pixel: spp,
+        frame_count,
+        format,
+        alignment,
+        transforms,
+        aligned,
+        alignment_recorded,
+        equalization,
+        prepared_gains,
+        defects,
+        precision,
+        feed,
+        wanted_kinds,
+        backend,
+    } = setup;
+
+    let crop_rect_value = auto_crop(alignment, (width, height))
+        .map_err(|err| PipelineError::Align(err.to_string()))?;
+    if request.crop && crop_rect_value.is_none() {
+        return Err(PipelineError::Align(
+            "the aligned frames' overlap leaves no interior once the kernel margin is trimmed; \
+             turn off auto-crop to keep the full frame extent"
+                .to_string(),
+        ));
+    }
+    let applied_crop = if request.crop { crop_rect_value } else { None };
+    let output_extent = applied_crop.unwrap_or(Rect::new(0, 0, width, height));
+    let mosaic = feed.and_then(|feed| feed.begin_composite(output_extent, spp));
+    let heat_scale = wanted_kinds
+        .heat
+        .then(|| request.algorithm.heat_scale(values, spp))
+        .flatten();
+    let heat = heat_scale.and_then(|max_score| {
+        let mosaic = feed?.begin_heat(output_extent)?;
+        Some((mosaic, max_score))
+    });
+    let heat_unavailable = wanted_kinds.heat && heat_scale.is_none();
+
+    let description = aligned.map(|(align_algo, align_resolved, _, solved)| {
+        let align_values = params::resolved_values(align_resolved);
+        let mode = align_values
+            .get("mode")
+            .and_then(ParamValue::as_enum)
+            .unwrap_or("n/a");
+        format_composite_description(
+            align_algo.id(),
+            solved.reference,
+            mode,
+            crop_rect_value.map(|r| (r, request.crop)),
+        )
+    });
+
+    let registration = Registration {
+        transforms: transforms.to_vec(),
+        crop: applied_crop,
+        equalization: equalization.cloned(),
+    };
+
+    if let Some(feed) = feed {
+        feed.set_tiles(
+            scheduler
+                .plan()
+                .tiles()
+                .iter()
+                .filter_map(|tile| written_rect(tile.interior(), applied_crop))
+                .collect(),
+        );
+    }
+
+    let staging = request
+        .scratch_root
+        .join("projects")
+        .join(&request.staging_key);
+    std::fs::create_dir_all(&staging)
+        .map_err(|err| PipelineError::io_at(format!("creating {}", staging.display()), err))?;
+    let staged_composite = staging.join(COMPOSITE_FILENAME);
+    let staged_zmap = staging.join(ZMAP_FILENAME);
+
+    let geometry = FusionGeometry {
+        width,
+        height,
+        samples_per_pixel: spp,
+        frame_count: frame_count as u32,
+        crop: applied_crop,
+        description: description.clone(),
+    };
+    let composite_description = description
+        .clone()
+        .unwrap_or_else(crate::io::TiffSpec::default_description);
+    let backend_id = backend
+        .map(|(b, _)| b.info().to_string())
+        .unwrap_or_else(|| "cpu".to_string());
+
+    let record = JobRecord {
+        fingerprint,
+        width,
+        height,
+        samples_per_pixel: spp,
+        frame_count,
+        tile_size: scheduler.plan().tile_size(),
+        levels: scheduler.plan().levels(),
+        stack_algorithm: request.algorithm.id().to_string(),
+        stack_params: values.clone(),
+        backend: backend_id,
+        align: aligned.map(|(align_algo, align_resolved, policy, _)| {
+            let mut identity = AlignIdentity::new(
+                align_algo.id(),
+                params::resolved_values(align_resolved),
+                *policy,
+                prepared_gains.to_vec(),
+            );
+            identity.defects = defects.cloned();
+            identity.raw_precision = precision;
+            identity
+        }),
+        crop: applied_crop,
+        equalization: equalization.cloned(),
+        defects: defects.cloned(),
+        raw_precision: precision,
+        composite_output: staged_composite.clone(),
+        zmap_output: Some(staged_zmap.clone()),
+    };
+    let resume_store = ResumeStore::open(&request.scratch_root)?;
+    let ledger = if request.resume {
+        match resume_store.find(&record)? {
+            Resumable::None => {
+                return Err(PipelineError::ResumeMismatch(format!(
+                    "no resumable state for this stack under {}",
+                    request.scratch_root.join("resume").display()
+                )));
+            }
+            Resumable::Mismatch(mismatch) => {
+                return Err(PipelineError::ResumeMismatch(mismatch.to_string()));
+            }
+            Resumable::Ledger(ledger) => ledger,
+        }
+    } else {
+        if let Resumable::Ledger(stale) = resume_store.find(&record)? {
+            stale.discard()?;
+        }
+        resume_store.begin(&record)?
+    };
+
+    if !alignment_recorded
+        && let Some((_, _, _, solved)) = aligned
+        && let Err(err) = ledger.record_alignment(solved)
+    {
+        cleanup_staging(&staging);
+        let _ = ledger.discard();
+        return Err(err.into());
+    }
+
+    let completed = ledger.completed().to_vec();
+    *ledger_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(ledger);
+    let fail = |err: AlgorithmError| {
+        cleanup_staging(&staging);
+        let _ = discard_ledger(ledger_slot);
+        PipelineError::from(err)
+    };
+
+    let preview_clip = mosaic.as_ref().and_then(|_| {
+        document_clip(
+            request.frames.first().map(PathBuf::as_path),
+            prepared_gains,
+            format,
+            spp,
+        )
+    });
+    let (sink, surviving) = match pending {
+        Some(sink) => {
+            sink.set_preview(mosaic, preview_clip, heat);
+            sink.open_outputs(&staged_composite, Some(&staged_zmap), geometry)
+                .map_err(fail)?;
+            (None, None)
+        }
+        None if !completed.is_empty() => {
+            let (sink, surviving) = FusionConsumer::resume_as(
+                scheduler.plan(),
+                &completed,
+                request.algorithm,
+                values.clone(),
+                &staged_composite,
+                Some(&staged_zmap),
+                geometry,
+                format,
+            )
+            .map_err(fail)?;
+            (
+                Some(sink.with_preview(mosaic, preview_clip, heat)),
+                Some(surviving),
+            )
+        }
+        None => {
+            let sink = FusionConsumer::create_as(
+                request.algorithm,
+                values.clone(),
+                &staged_composite,
+                Some(&staged_zmap),
+                geometry,
+                format,
+            )
+            .map_err(fail)?;
+            (Some(sink.with_preview(mosaic, preview_clip, heat)), None)
+        }
+    };
+
+    Ok(StagedOutput {
+        crop: applied_crop,
+        composite_description,
+        description,
+        registration,
+        staging,
+        staged_composite,
+        staged_zmap,
+        sink,
+        surviving,
+        heat_unavailable,
+    })
+}
+
+/// Paths that align first, as (algorithm id, runs on the device). A device
+/// fuse starts its tiles only once every transform exists, so overlapping
+/// gains nothing there. The host depth map competes with the align pool for
+/// the cores: on an 8-thread laptop its overlapped runs were all slower
+/// (median 190.7 s against 186.8 s over 3 reruns on a 61-frame stack).
+const SEQUENTIAL_OVERLAP: &[(&str, bool)] = &[
+    ("laplacian", true),
+    ("weighted-average", true),
+    ("depth-map", true),
+    ("depth-map", false),
+];
+
+/// Where a fuse phase gets its transforms from.
+enum PhaseMode<'m> {
+    /// An alignment that already exists, or none.
+    Sequential {
+        aligned: Option<&'m AlignedRun>,
+        recorded: bool,
+        loss: Option<String>,
+    },
+    /// The alignment still being estimated: tiles read each frame's
+    /// transform as it is published.
+    Overlapped(&'m OverlapDriver<'m>),
+}
+
+type SolveFn<'a> = dyn Fn(
+        Option<&TransformSlots>,
+        HostBudget,
+        &(dyn Fn(&JobControl) + Sync),
+    ) -> Result<AlignRun, AlgorithmError>
+    + 'a;
+type AcceptFn<'a> =
+    dyn Fn(Result<AlignRun, AlgorithmError>) -> Result<Option<Accepted>, PipelineError> + 'a;
+
+/// The alignment stage as the overlap runs it: the driver with its watcher,
+/// and what the run decides once the driver returns.
+struct OverlapDriver<'a> {
+    solve: &'a SolveFn<'a>,
+    accept: &'a AcceptFn<'a>,
+    /// Writes the alignment to the stage cache.
+    store: &'a dyn Fn(&StackAlignment),
+    /// The host bytes one align worker needs.
+    worker_bytes: u64,
+}
+
+/// An alignment the run accepted: no cancel, no strict failure, cached.
+struct Accepted {
+    aligned: AlignedRun,
+    workers: usize,
+    peak_workers: usize,
+    accounted_bytes: u64,
+    backend_used: bool,
+    /// The accelerator was lost and the CPU computed this alignment.
+    rerun: bool,
+    loss: Option<String>,
+}
+
+/// Why an overlapped run did not reach its fuse.
+enum Rejection {
+    Cancelled,
+    Failed(PipelineError),
+    Rerun(Box<Accepted>),
+}
+
+enum PhaseEnd {
+    Done(Box<Fused>),
+    Cancelled(FuseOutcome),
+    /// The overlapped job was discarded; the caller fuses sequentially
+    /// against this alignment.
+    Rerun(Accepted),
+    /// The overlap does not apply here; nothing ran.
+    Declined,
+}
+
+/// What a finished fuse phase hands to the seal.
+struct Fused {
+    staged: StagedOutput,
+    sink: FusionConsumer,
+    ledger: LedgerSlot,
+    accepted: Option<Accepted>,
+    tile_size: u32,
+    levels: u32,
+    margin: u32,
+    tiles: usize,
+    in_flight_limit: usize,
+    in_flight_bound: crate::tile::InFlightBound,
+    band_columns: Option<usize>,
+    page_cache_bytes_per_tile: Option<u64>,
+    max_bytes_in_flight: u64,
+    budget_provenance: Provenance,
+    accounted_bytes_in_flight: u64,
+    backed_off: bool,
+    device_budget: Option<(u64, Provenance)>,
+    frame_tiles_read: usize,
+    device_tiles: usize,
+    /// Whether a refusal lowered the tiles in flight, which leaves the run's
+    /// rate no figure of the chosen path.
+    in_flight_reduced: bool,
+    /// The pixels the plan's tiles read from one frame, overlaps counted.
+    read_pixels: u64,
+    gpu_fallback: Option<String>,
+    fuse_tiles: Option<Vec<FuseTileTiming>>,
+}
+
+/// What the tiles of one fuse run share. `run` drives the job to the end of
+/// its segments.
+struct FuseChain<'a> {
+    backend: Option<(&'static dyn TileBackend, FuseMethod)>,
+    reader: &'a dyn TileReader,
+    extent: (u32, u32),
+    slots: &'a TransformSlots,
+    samples_per_pixel: u32,
+    sink: &'a FusionConsumer,
+    ledger: &'a LedgerSlot,
+    control: &'a Arc<JobControl>,
+    observer: &'a dyn StageObserver,
+    poll: Duration,
+    feed: Option<&'a PreviewFeed>,
+    gate: Option<&'a Mutex<()>>,
+}
+
+struct FuseRun {
+    result: Result<JobOutcome, TileError>,
+    backend: Option<BackendRun>,
+    durations: Option<Vec<(usize, u64)>>,
+}
+
+struct BackendRun {
+    fallback_tiles: usize,
+    first_host_tile: Option<usize>,
+    device_tiles: usize,
+    out_of_memory: Option<String>,
+    reductions: Vec<(usize, usize)>,
+}
+
+/// The tiles in flight of each lowering, as `4 → 2 → 1`.
+fn tiles_in_flight_steps(reductions: &[(usize, usize)]) -> String {
+    let Some(&(first, _)) = reductions.first() else {
+        return String::new();
+    };
+    reductions
+        .iter()
+        .fold(first.to_string(), |steps, (_, limit)| {
+            format!("{steps} → {limit}")
+        })
+}
+
+impl FuseChain<'_> {
+    fn run(&self, job: &mut Job<'_>) -> FuseRun {
+        let backend_consumer = self.backend.map(|(backend, method)| {
+            BackendFusionConsumer::new(
+                backend,
+                self.reader,
+                self.extent,
+                self.slots,
+                self.samples_per_pixel,
+                method,
+                self.sink,
+            )
+        });
+        let consumer: &dyn TileConsumer = match &backend_consumer {
+            Some(consumer) => consumer,
+            None => self.sink,
+        };
+        let durations = timing_enabled().then(|| Mutex::new(Vec::new()));
+        let timed = durations.as_ref().map(|durations| TimingConsumer {
+            inner: consumer,
+            durations,
+        });
+        let recording = LedgerRecording {
+            inner: match &timed {
+                Some(timed) => timed,
+                None => consumer,
+            },
+            ledger: self.ledger,
+        };
+        // A list left by an earlier run is dropped, and the limit restored.
+        if let Some((backend, _)) = self.backend {
+            backend.take_in_flight_reductions();
+        }
+        let result = drive_job(
+            job,
+            self.control,
+            &recording,
+            self.observer,
+            self.poll,
+            self.feed,
+            self.gate,
+        );
+        FuseRun {
+            result,
+            backend: backend_consumer.as_ref().map(|consumer| BackendRun {
+                fallback_tiles: consumer.fallback_tiles(),
+                first_host_tile: consumer.first_host_tile(),
+                device_tiles: consumer.device_tiles(),
+                out_of_memory: consumer.out_of_memory().map(str::to_owned),
+                reductions: self
+                    .backend
+                    .map(|(backend, _)| backend.take_in_flight_reductions())
+                    .unwrap_or_default(),
+            }),
+            durations: durations.map(|durations| {
+                durations
+                    .into_inner()
+                    .expect("no thread panicked while noting a tile duration")
+            }),
+        }
+    }
+}
+
+/// Records each tile's completion into the run's ledger once the inner
+/// consumer's write returned. The ledger exists before the outputs open, and
+/// a tile finishes only after its write.
+struct LedgerRecording<'a> {
+    inner: &'a dyn TileConsumer,
+    ledger: &'a LedgerSlot,
+}
+
+impl TileConsumer for LedgerRecording<'_> {
+    fn consume(&self, job: &TileJob<'_>) -> Result<(), AlgorithmError> {
+        self.inner.consume(job)?;
+        self.ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .expect("the ledger exists before the first tile completes")
+            .record_unit(job.tile().index())
+            .map_err(|source| AlgorithmError::Failed {
+                algorithm: "resume-ledger".to_string(),
+                detail: source.to_string(),
+            })
+    }
+
+    fn abort(&self) {
+        self.inner.abort();
+    }
+
+    fn supplies_own_pixels(&self) -> bool {
+        self.inner.supplies_own_pixels()
+    }
+}
+
+/// Serves a pause once when two threads reach it: whoever takes the gate
+/// first holds, the other finds the control no longer paused and returns.
+fn hold_pause(gate: &Mutex<()>, control: &JobControl, observer: &dyn StageObserver) {
+    let _held = gate.lock().unwrap_or_else(PoisonError::into_inner);
+    if control.state() == ControlState::PauseRequested {
+        observer.paused(control);
+    }
+}
+
 /// Moves the staged planes into `dir`, where `held` already names them.
 fn hold(
     dir: &Path,
@@ -2087,8 +3021,7 @@ fn hold(
     staged_zmap: &Path,
     held: HeldCheckpoint,
 ) -> Result<HeldCheckpoint, PipelineError> {
-    let io =
-        |path: &Path, err: std::io::Error| PipelineError::Io(format!("{}: {err}", path.display()));
+    let io = |path: &Path, err: std::io::Error| PipelineError::io_at(path.display(), err);
     std::fs::create_dir_all(dir).map_err(|err| io(dir, err))?;
     std::fs::rename(staged_composite, &held.composite).map_err(|err| io(&held.composite, err))?;
     std::fs::rename(staged_zmap, &held.zmap).map_err(|err| io(&held.zmap, err))?;
@@ -2099,7 +3032,9 @@ fn hold(
 /// every [`FuseRequest::poll`] while a segment executes, and
 /// [`StageObserver::paused`] (blocking until it returns) whenever a segment
 /// reports [`JobOutcome::Paused`] -- the one segment/resume contract every
-/// caller drives against, whatever wakes it.
+/// caller drives against, whatever wakes it. A `pause_gate` marks a job that
+/// overlaps the alignment: like the align watcher, it reports nothing while a
+/// pause is requested.
 fn drive_job(
     job: &mut Job<'_>,
     control: &Arc<JobControl>,
@@ -2107,9 +3042,18 @@ fn drive_job(
     observer: &dyn StageObserver,
     poll: Duration,
     feed: Option<&PreviewFeed>,
+    pause_gate: Option<&Mutex<()>>,
 ) -> Result<JobOutcome, TileError> {
     loop {
-        let outcome = run_segment(job, control, consumer, poll, observer, feed)?;
+        let outcome = run_segment(
+            job,
+            control,
+            consumer,
+            poll,
+            observer,
+            feed,
+            pause_gate.is_some(),
+        )?;
         match outcome {
             JobOutcome::Completed | JobOutcome::Cancelled => return Ok(outcome),
             JobOutcome::Paused => {
@@ -2117,7 +3061,10 @@ fn drive_job(
                     // A cancel raced the pause within the same segment.
                     continue;
                 }
-                observer.paused(control);
+                match pause_gate {
+                    Some(gate) => hold_pause(gate, control, observer),
+                    None => observer.paused(control),
+                }
             }
         }
     }
@@ -2125,7 +3072,10 @@ fn drive_job(
 
 /// Runs exactly one [`Job::run`] segment on a scoped thread, polling
 /// `control.progress()` onto `observer.tick` from this thread every `poll`,
-/// and once more as the segment ends.
+/// and once more as the segment ends. An `overlapped` job reports nothing
+/// while a pause is requested, as the align watcher does: the registrations
+/// still finishing would otherwise move the alignment's progress during the
+/// hold.
 fn run_segment(
     job: &mut Job<'_>,
     control: &Arc<JobControl>,
@@ -2133,6 +3083,7 @@ fn run_segment(
     poll: Duration,
     observer: &dyn StageObserver,
     feed: Option<&PreviewFeed>,
+    overlapped: bool,
 ) -> Result<JobOutcome, TileError> {
     // Span context does not cross onto the segment thread by itself: the
     // stage span current here is captured and re-entered there, so every
@@ -2140,29 +3091,27 @@ fn run_segment(
     let parent = tracing::Span::current();
     let done = AtomicBool::new(false);
     let waiter = std::thread::current();
-    std::thread::scope(|scope| {
-        let handle = scope.spawn(|| {
-            let _parent = parent.enter();
-            let _wake = WakeOnDrop::new(&done, waiter);
-            job.run(consumer)
-        });
-        tick_until_done(&done, poll, || {
-            observer.tick(&control.progress());
-            if let Some(feed) = feed {
-                feed.deliver(
-                    |preview| observer.preview(preview),
-                    || observer.previews_delivered(),
-                );
-            }
-        });
+    let report = || {
+        if overlapped && control.state() == ControlState::PauseRequested {
+            return;
+        }
         observer.tick(&control.progress());
-        // The last tiles land between the final poll and the job ending.
         if let Some(feed) = feed {
             feed.deliver(
                 |preview| observer.preview(preview),
                 || observer.previews_delivered(),
             );
         }
+    };
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let _parent = parent.enter();
+            let _wake = WakeOnDrop::new(&done, waiter);
+            job.run(consumer)
+        });
+        tick_until_done(&done, poll, &report);
+        // The last tiles land between the final poll and the job ending.
+        report();
         handle.join().expect("job segment thread must not panic")
     })
 }
@@ -2716,7 +3665,7 @@ mod tests {
         let (paced, order) = FirstRead::new(&frames, count);
         let walker = std::thread::spawn(move || {
             let mut hashed = Vec::new();
-            hash_sources(count, order, |frame| {
+            hash_sources(count, order, &AtomicBool::new(false), |frame, _| {
                 hashed.push(frame);
                 hash(frame)
             });
@@ -2750,6 +3699,50 @@ mod tests {
             [0, 1, 2, 3, 4],
             "a report closed before any read leaves the index order"
         );
+    }
+
+    #[test]
+    fn source_hash_goes_parallel_once_the_fuse_ends() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let contents: Vec<Vec<u8>> = (0..5u8).map(|i| vec![i; 4096 + usize::from(i)]).collect();
+        let paths: Vec<_> = contents
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                let path = dir.path().join(format!("frame-{i}.bin"));
+                std::fs::write(&path, bytes).expect("the source is written");
+                path
+            })
+            .collect();
+        let (reads, order) = mpsc::channel();
+        for frame in [3, 1] {
+            reads.send(frame).expect("the walk listens");
+        }
+        drop(reads);
+        let fuse_ended = AtomicBool::new(false);
+        let mut walked = Vec::new();
+        hash_sources(5, order, &fuse_ended, |frame, parallel| {
+            walked.push((frame, parallel, hash_source(&paths[frame], parallel)));
+            // The fuse ends while the walk is on its first file.
+            fuse_ended.store(true, Ordering::Release);
+        });
+        let modes: Vec<_> = walked
+            .iter()
+            .map(|(frame, mode, _)| (*frame, *mode))
+            .collect();
+        assert_eq!(
+            modes,
+            [(3, false), (1, true), (0, true), (2, true), (4, true)],
+            "a file before the switch is hashed on one thread, one after it in parallel, \
+             each once, in read order"
+        );
+        for (frame, _, hash) in &walked {
+            assert_eq!(
+                hash.as_deref(),
+                Some(blake3::hash(&contents[*frame]).to_hex().as_str()),
+                "frame {frame}: both modes give the content hash"
+            );
+        }
     }
 
     #[test]
@@ -3070,14 +4063,18 @@ mod tests {
     fn run_space_overflow_is_an_error() {
         let big = |height| shape(u32::MAX, height, 4, SampleFormat::F32);
         // A plane of u32::MAX four-sample f32 columns still fits a byte count
-        // at height 2^28; one more row overflows it.
+        // at height 2^28; one more row overflows it. The header is the file
+        // header, entry count, 13 entries and next-IFD offset, then the
+        // out-of-line bits per sample, padded description and sample format.
+        let header = 8 + 2 + 13 * 12 + 4 + 8 + 6 + 8;
         assert_eq!(
             file_len(u32::MAX, 1, 4, SampleFormat::F32, 5),
-            Some(180 + 16 * u64::from(u32::MAX))
+            Some(header + 16 * u64::from(u32::MAX))
         );
+        // Two strip tables of four bytes per row join the header.
         assert_eq!(
             file_len(u32::MAX, 1 << 28, 4, SampleFormat::F32, 5),
-            Some(u64::MAX - (1 << 31) + 181)
+            Some(header + 2 * 4 * (1 << 28) + 16 * u64::from(u32::MAX) * (1 << 28))
         );
         for (width, height, spp) in [(u32::MAX, u32::MAX, 3), (u32::MAX, (1 << 28) + 1, 4)] {
             assert_eq!(file_len(width, height, spp, SampleFormat::F32, 5), None);

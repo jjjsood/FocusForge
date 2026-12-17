@@ -1216,7 +1216,7 @@ impl DirArgs {
     fn resolve(&self) -> Result<PathBuf, String> {
         self.profile_dir
             .clone()
-            .or_else(|| rig::profile_dir(focusforge_diagnostics::config_dir_from_env().as_deref()))
+            .or_else(|| rig::profile_dir(crate::diagnostics::settings_dir().as_deref()))
             .ok_or_else(|| "no per-user configuration folder; pass --profile-dir".to_string())
     }
 }
@@ -1289,7 +1289,7 @@ impl RigArgs {
                 toml::Value::String(folder.to_string_lossy().into_owned()),
             );
         }
-        let list = rig::drivers_list(focusforge_diagnostics::config_dir_from_env().as_deref());
+        let list = rig::drivers_list(crate::diagnostics::settings_dir().as_deref());
         let ctx = OpenContext {
             out_dir: out,
             span_nm,

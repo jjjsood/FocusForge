@@ -31,7 +31,7 @@ export component FFProgressBar inherits Rectangle {
 
     property <color> ink: root.tone == "failed" ? Theme.status-failure
         : root.tone == "held" ? Theme.border-strong
-        : Theme.accent-default;
+        : Theme.text-secondary;
     property <float> band-alpha: root.indeterminate ? 1.0 : 0.0;
 
     height: root.thickness;

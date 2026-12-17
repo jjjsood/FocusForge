@@ -30,9 +30,11 @@ import shutil
 import struct
 import sys
 import tempfile
+import tomllib
 from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import make_stack_scenarios
 import rawtiff  # noqa: E402
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -122,6 +124,7 @@ COMPRESSED_TILE = (48, 48)
 # strip data: the header still reads, the pixel data does not.
 FOLDER_SET_NAMES = ("open-two-stacks", "open-root-and-subfolder", "open-rejected")
 FOLDER_SET_FRAMES = 3
+SCENARIO_SET = "stack-detection"
 
 
 SETS = (
@@ -323,6 +326,9 @@ def _root_readme(stack_dir: str, frame_names: list, date: str) -> str:
         "shapes for the open paths, copied byte for byte from `mantis-64/frames` "
         "(`open-rejected/frames/02.tif` is then cut in half inside its strip data). "
         "They have their own READMEs and no `reference.tif`.",
+        "",
+        f"`{SCENARIO_SET}/` holds one folder per capture scenario, with camera-style EXIF "
+        "and MakerNotes and the split a folder open should propose in `expected.toml`.",
         "",
         "## Project files",
         "",
@@ -787,6 +793,7 @@ def generate(stack_dir: str, out_dir: str, date: str) -> list:
 
     produced += _generate_compressed(out_dir, out_dir)
     produced += _generate_folder_sets(out_dir, out_dir)
+    produced += make_stack_scenarios.generate(out_dir, out_dir, SCENARIO_SET)
     produced += _generate_hot_pixel_set(out_dir, out_dir)
 
     rel = "README.md"
@@ -804,6 +811,7 @@ def generate_compressed(source_fixtures: str, out_dir: str, date: str) -> list:
     os.makedirs(out_dir, exist_ok=True)
     produced = _generate_compressed(source_fixtures, out_dir)
     produced += _generate_folder_sets(source_fixtures, out_dir)
+    produced += make_stack_scenarios.generate(source_fixtures, out_dir, SCENARIO_SET)
     produced += _generate_hot_pixel_set(source_fixtures, out_dir)
     frame_names = ["00.tif", "01.tif", "02.tif"]
     with open(os.path.join(out_dir, "README.md"), "w", encoding="utf-8", newline="\n") as fh:
@@ -900,7 +908,7 @@ def check(stack_dir: str, out_dir: str) -> int:
     with tempfile.TemporaryDirectory(prefix="focusforge-fixtures-") as tmp:
         produced = generate(stack_dir, tmp, date="<date>")
         differences = _check_generated(produced, out_dir, tmp)
-        differences += _find_orphans(out_dir, set(produced), (*SETS, *COMPRESSED_SETS), (*FOLDER_SET_NAMES, HOT_PIXEL_SET))
+        differences += _find_orphans(out_dir, set(produced), (*SETS, *COMPRESSED_SETS), (*FOLDER_SET_NAMES, HOT_PIXEL_SET, SCENARIO_SET))
 
     if differences:
         print(f"FAIL: {out_dir} does not match the generator")
@@ -914,7 +922,7 @@ def check(stack_dir: str, out_dir: str) -> int:
 def _compare_compressed(expected_dir: str, produced: list, out_dir: str) -> list:
     """Differences between `out_dir` and the compressed tree the generator produced in `expected_dir`."""
     differences = _check_generated(produced, out_dir, expected_dir)
-    differences += _find_orphans(out_dir, set(produced), COMPRESSED_SETS, (*FOLDER_SET_NAMES, HOT_PIXEL_SET))
+    differences += _find_orphans(out_dir, set(produced), COMPRESSED_SETS, (*FOLDER_SET_NAMES, HOT_PIXEL_SET, SCENARIO_SET))
     return differences
 
 
@@ -953,6 +961,59 @@ def _scalar(entry: tuple) -> int:
     kind, count, payload, endian = entry
     assert count == 1
     return struct.unpack(endian + ({3: "H", 4: "I"}[kind]), payload[: {3: 2, 4: 4}[kind]])[0]
+
+
+def _flipped_last_byte(path: str, compare) -> list:
+    """`compare()` while the last byte of `path` is inverted."""
+    with open(path, "rb") as fh:
+        original = fh.read()
+    with open(path, "wb") as fh:
+        fh.write(original[:-1] + bytes([original[-1] ^ 0xFF]))
+    differences = compare()
+    with open(path, "wb") as fh:
+        fh.write(original)
+    return differences
+
+
+def _check_scenarios(out: str, compare) -> list:
+    """Failures of the stack-detection tree: its splits' coverage and the comparison."""
+    failures = []
+    root = os.path.join(out, SCENARIO_SET)
+    scenarios = sorted(os.listdir(root)) if os.path.isdir(root) else []
+    if len(scenarios) != 19:
+        return [f"{len(scenarios)} stack-detection scenarios, want 19"]
+    vocabulary = {
+        "reason": set(
+            "camera-sequence device exposure focus-reset file-number rhythm gap-cap "
+            "directory composite singles".split()
+        ),
+        "confidence": {"confident", "likely", "unsure"},
+        "kind": {"focus-bracket", "burst", "pro-capture", "manual", "composite", "singles"},
+    }
+    for name in scenarios:
+        folder = os.path.join(root, name)
+        frames = sorted(f for f in os.listdir(folder) if f.endswith((".tif", ".jpg")))
+        with open(os.path.join(folder, "expected.toml"), "rb") as fh:
+            groups = tomllib.load(fh)["group"]
+        if sorted(f for group in groups for f in group["files"]) != frames:
+            failures.append(f"{name}: expected.toml does not list every frame exactly once")
+        for key, words in vocabulary.items():
+            unknown = {group[key] for group in groups} - words
+            if unknown:
+                failures.append(f"{name}: unknown {key} {sorted(unknown)}")
+
+    first = f"{SCENARIO_SET}/{scenarios[0]}"
+    with open(os.path.join(out, first, "expected.toml"), "rb") as fh:
+        frame = tomllib.load(fh)["group"][0]["files"][0]
+    for rel in (f"{first}/{frame}", f"{first}/expected.toml"):
+        if _flipped_last_byte(os.path.join(out, rel), compare) != [f"differs: {rel}"]:
+            failures.append(f"fixture check accepted a changed {rel}")
+    extra = f"{first}/extra.tif"
+    shutil.copyfile(os.path.join(out, first, frame), os.path.join(out, extra))
+    if compare() != [f"orphan: {extra} is not produced by the generator"]:
+        failures.append("fixture check accepted an extra scenario file")
+    os.unlink(os.path.join(out, extra))
+    return failures
 
 
 def _selftest(source: str) -> int:
@@ -999,9 +1060,10 @@ def _selftest(source: str) -> int:
             shutil.copytree(source, out)
             produced = generate_compressed(source, out, "<date>")
             # 147 compressed-set paths (24 16-bit sets, five 8-bit `mantis8-64` sets),
-            # 16 folder-set files (7 + 5 + 4) and 11 hot-pixel files (8 frames, README, sidecar, defect mask).
-            if len(produced) != 174:
-                failures.append(f"compressed generation produced {len(produced)} paths, want 174")
+            # 16 folder-set files (7 + 5 + 4), 11 hot-pixel files (8 frames, README, sidecar, defect mask)
+            # and 525 stack-detection files (487 frames, 19 READMEs, 19 expected.toml).
+            if len(produced) != 699:
+                failures.append(f"compressed generation produced {len(produced)} paths, want 699")
             if len(FOLDER_SET_NAMES) != 3:
                 failures.append(f"folder sets {len(FOLDER_SET_NAMES)}, want 3")
             names = {item.name for item in COMPRESSED_SETS}
@@ -1013,6 +1075,8 @@ def _selftest(source: str) -> int:
 
             if compare():
                 failures.append("compressed check rejected generated fixtures")
+
+            failures += _check_scenarios(out, compare)
 
             frames = os.path.join(out, "mantis-64-lzw-p1-strip-ii", "frames")
             changed = os.path.join(frames, "00.tif")

@@ -4,33 +4,61 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFRowLabel inherits VerticalLayout {
     in property <string> label-text: "";
+    // Shown after the pointer rests on the caption; empty shows nothing.
+    in property <string> tooltip: "";
     in property <bool> disabled: false;
     in property <bool> required: false;
+    // The Settings dialog's row label: the emphasis size on the primary ink.
+    in property <bool> emphasized: false;
+    // The room the caption may use. With 0 it stays one elided line; with a
+    // width it wraps inside it and the label is as tall as its lines. The host
+    // gives the label that same width.
+    in property <length> wrap-width: 0px;
+    property <bool> wrapping: root.wrap-width > 0px;
+    property <length> dot-room: root.required ? Theme.space-1 * 2.5 : 0px;
+    // Over by the lines the label's height cannot hold.
+    @testable out property <length> text-overflow: root.wrapping
+        ? max(0px, measure.preferred-height - root.height)
+        : max(0px, name-text.preferred-width - name-text.width);
     spacing: 0px;
 
     HorizontalLayout {
         alignment: start;
         spacing: Theme.space-1;
 
-        Text {
+        name-text := Text {
             text: root.label-text;
-            height: ShellGeometry.param-label-height;
-            color: root.disabled ? Theme.text-disabled : Theme.text-secondary;
-            font-size: Theme.text-body.size;
-            font-weight: Theme.text-body.weight;
+            height: root.wrapping ? max(ShellGeometry.param-label-height, measure.preferred-height) : ShellGeometry.param-label-height;
+            wrap: root.wrapping ? TextWrap.word-wrap : TextWrap.no-wrap;
+            color: root.disabled ? Theme.text-disabled : root.emphasized ? Theme.text-primary : Theme.text-secondary;
+            font-size: root.emphasized ? Theme.text-emphasis.size : Theme.text-body.size;
+            font-weight: root.emphasized ? Theme.text-emphasis.weight : Theme.text-body.weight;
             vertical-alignment: center;
             overflow: elide;
-            accessible-description: root.required ? "required" : "";
+            accessible-description: root.required ? @tr("Row label, accessibility description" => "required") : "";
+            // Sizes the caption's lines at `wrap-width`; draws nothing.
+            measure := Text {
+                visible: false;
+                width: max(0px, root.wrap-width - root.dot-room);
+                text: root.label-text;
+                wrap: word-wrap;
+                font-size: root.emphasized ? Theme.text-emphasis.size : Theme.text-body.size;
+                font-weight: root.emphasized ? Theme.text-emphasis.weight : Theme.text-body.weight;
+            }
+            if root.tooltip != "": Tooltip {
+                FFTooltip { text: root.tooltip; }
+            }
         }
         if root.required: VerticalLayout {
             alignment: center;
             Rectangle {
                 width: Theme.space-1 * 1.5;
                 height: self.width;
-                border-radius: Theme.radius-full;
+                border-radius: Theme.radius-pill;
                 background: root.disabled ? Theme.text-disabled : Theme.accent-default;
             }
         }

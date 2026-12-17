@@ -69,7 +69,16 @@ fn max_vram_stack_args(output_dir: &Path, extra: &[&str]) -> Vec<String> {
         "--json".to_string(),
     ];
     args.extend(extra.iter().map(|s| s.to_string()));
+    force_gpu_unless_cpu(&mut args);
     args
+}
+
+/// Adds `--gpu` to a GPU-side run, so an integrated adapter's measured verdict
+/// cannot turn it into a host run; a run that carries `--cpu` is left alone.
+fn force_gpu_unless_cpu(args: &mut Vec<String>) {
+    if !args.iter().any(|arg| arg == "--cpu") {
+        args.push("--gpu".to_string());
+    }
 }
 
 /// `run`, taking the owned `Vec<String>` `max_vram_stack_args` builds.
@@ -93,6 +102,9 @@ fn out_dir(parent: &Path, name: &str) -> PathBuf {
 /// about. `focusforge-gpu`'s `budget` tests pin the cap against the model.
 const FOUR_TILE_ARGS: [&str; 4] = ["--tile-size", "576", "--set", "levels=5"];
 const ONE_TILE_CAP: &str = "55MB";
+/// `ONE_TILE_CAP` for the same plan with range projection on: between one and
+/// two tiles' modelled bytes once the projection's buffers are counted.
+const ONE_PROJECTED_TILE_CAP: &str = "75MB";
 
 /// `FOUR_TILE_ARGS` followed by `extra`.
 fn four_tile_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
@@ -175,6 +187,7 @@ fn stack_gpu_matches_stack_no_gpu() {
             "--align-algorithm",
             "pyramidal-ecc",
             "--json",
+            "--gpu",
         ],
     );
     assert!(
@@ -717,6 +730,7 @@ fn device_peak_in_flight_is_scoped_to_its_own_group() {
             "--tile-size",
             "448",
             "--json",
+            "--gpu",
         ],
     );
     assert!(output.success, "stderr: {}", output.stderr);
@@ -781,6 +795,7 @@ fn device_loss_stack_args(output_dir: &Path, extra: &[&str]) -> Vec<String> {
     ];
     args.extend(FOUR_TILE_ARGS.iter().map(|s| s.to_string()));
     args.extend(extra.iter().map(|s| s.to_string()));
+    force_gpu_unless_cpu(&mut args);
     args
 }
 
@@ -790,20 +805,84 @@ fn device_loss_stack_args(output_dir: &Path, extra: &[&str]) -> Vec<String> {
 /// run's.
 #[test]
 fn device_lost_falls_back() {
+    let Some((cwd, dir)) = run_with_device_lost("cli_gpu_device_lost", ONE_TILE_CAP, &[]) else {
+        return;
+    };
+    assert_matches_host_run(&cwd, &out_dir(&dir, "gpu"), &out_dir(&dir, "cpu"));
+}
+
+/// [`device_lost_falls_back`] with range projection on: the host finishes the
+/// tiles after the first, and they equal a host-only run's byte for byte;
+/// the device-fused tile (the top-left quarter of the 2 x 2 plan) stays
+/// within the projection's bound of it and the Z-Maps are identical.
+#[test]
+fn device_lost_with_range_projection_falls_back() {
+    let Some((cwd, dir)) = run_with_device_lost(
+        "cli_gpu_device_lost_projection",
+        ONE_PROJECTED_TILE_CAP,
+        &["--set", "range-projection=true"],
+    ) else {
+        return;
+    };
+    let (gpu_dir, cpu_dir) = (out_dir(&dir, "gpu"), out_dir(&dir, "cpu"));
+    let cpu = run_owned(
+        &cwd,
+        &device_loss_stack_args(&cpu_dir, &["--cpu", "--set", "range-projection=true"]),
+    );
+    assert!(cpu.success, "cpu run stderr: {}", cpu.stderr);
+    let (gpu_composite, gpu_zmap) = export_both(&cwd, &gpu_dir.join("mantis-512.ffp"));
+    let (cpu_composite, cpu_zmap) = export_both(&cwd, &cpu_dir.join("mantis-512.ffp"));
+    let (gpu_samples, width, height, spp) = read_whole(&gpu_composite);
+    let (cpu_samples, ..) = read_whole(&cpu_composite);
+    let (width, spp) = (width as usize, spp as usize);
+    let (mut worst, mut differing) = (0i32, 0usize);
+    for (i, (&g, &c)) in gpu_samples.iter().zip(&cpu_samples).enumerate() {
+        let delta = (i32::from(g) - i32::from(c)).abs();
+        if delta == 0 {
+            continue;
+        }
+        let pixel = i / spp;
+        let (x, y) = (pixel % width, pixel / width);
+        assert!(
+            x < width / 2 && y < height as usize / 2,
+            "a host-finished tile differs from the host-only run at ({x}, {y})"
+        );
+        worst = worst.max(delta);
+        differing += usize::from(delta > 1);
+    }
+    println!("device tile: worst |delta| {worst}, {differing} samples beyond 1 LSB");
+    // The feather moves a sample by at most its distance to the picked
+    // sample over 257, besides 2 counts of rounding.
+    assert!(worst <= 2 + 65535 / 257, "device tile worst delta {worst}");
+    assert_eq!(
+        std::fs::read(&gpu_zmap).expect("read gpu zmap"),
+        std::fs::read(&cpu_zmap).expect("read cpu zmap"),
+        "the Z-Map must be identical on both sides"
+    );
+}
+
+/// Runs the four-tile plan with the device destroyed after the first fused
+/// tile and `extra` appended, asserts the run finished on the host and
+/// reported the loss, and returns the working directory and the one holding
+/// the run's `gpu` output directory; `None` where the run cannot be pinned.
+fn run_with_device_lost(
+    label: &str,
+    cap: &str,
+    extra: &[&str],
+) -> Option<(common::TmpDir, common::TmpDir)> {
     let _device = device_lock();
     if !cfg!(target_os = "linux") {
         println!("SKIP: pinning the run to one CPU uses taskset, which only exists on Linux");
-        return;
+        return None;
     }
-    let cwd = common::tmp_dir("cli_gpu_device_lost_cwd");
-    let dir = common::tmp_dir("cli_gpu_device_lost");
+    let cwd = common::tmp_dir(&format!("{label}_cwd"));
+    let dir = common::tmp_dir(label);
     let gpu_dir = out_dir(&dir, "gpu");
-    let cpu_dir = out_dir(&dir, "cpu");
 
     // One CPU leaves the tile scheduler one worker, and a 2x2 plan has no
     // middle tile or row, so the tiles run in plan order: tile 0 is the one fused on the device before it is lost, and
     // it is the tile whose composite stays within 1 LSB of the host's.
-    let cli = common::cli_bin("cli_gpu_device_lost");
+    let cli = common::cli_bin(label);
     let data_dir = common::data_dir_of(&cli);
     let mut cmd = Command::new("taskset");
     cmd.args(["-c", "0"]).arg(cli.get_program()).envs(
@@ -815,7 +894,7 @@ fn device_lost_falls_back() {
     // genuinely destroyed -- before the second is dispatched. Without it all
     // four tiles are in flight at once and the destroy lands after the last
     // of them has already been fused.
-    let gpu_args = device_loss_stack_args(&gpu_dir, &["--max-vram", ONE_TILE_CAP]);
+    let gpu_args = device_loss_stack_args(&gpu_dir, &[&["--max-vram", cap], extra].concat());
     let gpu = CliOutput::from(
         cmd.args(gpu_args.iter().map(String::as_str))
             .current_dir(&*cwd)
@@ -871,7 +950,7 @@ fn device_lost_falls_back() {
         "the log must carry the loss's reason: {log}"
     );
 
-    assert_matches_host_run(&cwd, &gpu_dir, &cpu_dir);
+    Some((cwd, dir))
 }
 
 /// A device destroyed inside a fuse tile's readback, between its map and its
@@ -1109,6 +1188,7 @@ fn adapter_logged_once() {
             "laplacian",
             "--no-align",
             "--json",
+            "--gpu",
         ])
         .current_dir(&*cwd)
         .output()
@@ -1246,6 +1326,205 @@ fn align_reruns_on_cpu_after_device_loss() {
     );
 }
 
+/// `run_owned` with `FF_FORCE_OUT_OF_MEMORY` set to `forced`.
+fn run_forced_out_of_memory(cwd: &Path, args: &[String], forced: &str) -> CliOutput {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut cmd = bin();
+    cmd.env("FF_FORCE_OUT_OF_MEMORY", forced);
+    common::run_in(&mut cmd, cwd, &refs)
+}
+
+/// A four-tile `stack` of `algorithm` into `output_dir`, aligned or not, with
+/// the device budget `cap` and `extra` appended.
+fn out_of_memory_stack_args(
+    output_dir: &Path,
+    algorithm: &str,
+    aligned: bool,
+    cap: &str,
+    extra: &[&str],
+) -> Vec<String> {
+    let mut args = device_loss_stack_args(output_dir, &["--max-vram", cap]);
+    let position = args
+        .iter()
+        .position(|arg| arg == "laplacian")
+        .expect("the device-loss arguments name laplacian");
+    args[position] = algorithm.to_string();
+    if aligned {
+        args.retain(|arg| arg != "--no-align");
+    }
+    if algorithm != "laplacian" {
+        // Only the Laplacian pyramid has a `levels` setting, and only it
+        // needs a tile past the 512 px frame to clear its margin: a
+        // smaller tile plans four tiles.
+        let levels = args
+            .iter()
+            .position(|arg| arg == "levels=5")
+            .expect("the four-tile arguments set the pyramid levels");
+        args.drain(levels - 1..=levels);
+        let size = args
+            .iter()
+            .position(|arg| arg == "576")
+            .expect("the four-tile arguments set the tile size");
+        args[size] = "256".to_string();
+    }
+    args.extend(extra.iter().map(|s| s.to_string()));
+    args
+}
+
+fn json_of(run: &CliOutput) -> serde_json::Value {
+    assert!(run.success, "run failed: {}", run.stderr);
+    serde_json::from_str(&run.stdout).expect("--json must parse")
+}
+
+/// The second device attempt of a run refused once: the tiles in flight fall
+/// from their count, the refused tile runs again on the device, every tile is
+/// fused there, and the exported composite and Z-Map are the unforced run's
+/// byte for byte.
+#[test]
+fn forced_out_of_memory_recovers_on_the_device() {
+    let _device = device_lock();
+    let cwd = common::tmp_dir("cli_gpu_oom_recovers_cwd");
+    let dir = common::tmp_dir("cli_gpu_oom_recovers");
+    let variants: [(&str, &[&str], &str); 4] = [
+        ("laplacian", &[], ONE_TILE_CAP),
+        (
+            "laplacian",
+            &["--set", "range-projection=true"],
+            ONE_PROJECTED_TILE_CAP,
+        ),
+        ("weighted-average", &[], ONE_TILE_CAP),
+        ("depth-map", &[], ONE_TILE_CAP),
+    ];
+    for (n, (algorithm, extra, cap)) in variants.into_iter().enumerate() {
+        for aligned in [false, true] {
+            let label = format!("{algorithm} {extra:?} aligned={aligned}");
+            let (base_dir, forced_dir) = (
+                out_dir(&dir, &format!("base-{n}-{aligned}")),
+                out_dir(&dir, &format!("forced-{n}-{aligned}")),
+            );
+            let base = run_owned(
+                &cwd,
+                &out_of_memory_stack_args(&base_dir, algorithm, aligned, cap, extra),
+            );
+            let forced = run_forced_out_of_memory(
+                &cwd,
+                &out_of_memory_stack_args(&forced_dir, algorithm, aligned, cap, extra),
+                "2",
+            );
+            let (base_report, forced_report) = (json_of(&base), json_of(&forced));
+            assert!(
+                !base.stderr.contains("ran out of device memory"),
+                "{label}: the unforced run names a reduction: {}",
+                base.stderr
+            );
+            assert!(
+                forced
+                    .stderr
+                    .contains("GPU ran out of device memory in fuse; tiles in flight"),
+                "{label}: stderr names no reduction: {}",
+                forced.stderr
+            );
+            assert!(
+                forced_report["gpu_fallback"].is_null(),
+                "{label}: a device recovery is no fallback: {forced_report}"
+            );
+            for report in [&base_report, &forced_report] {
+                assert_ne!(report["backend"], "cpu", "{label}: {report}");
+                assert_eq!(report["frame_tiles_read"], 0, "{label}: a host tile ran");
+            }
+            let (base_composite, base_zmap) = export_both(&cwd, &base_dir.join("mantis-512.ffp"));
+            let (forced_composite, forced_zmap) =
+                export_both(&cwd, &forced_dir.join("mantis-512.ffp"));
+            for (what, a, b) in [
+                ("composite", &base_composite, &forced_composite),
+                ("Z-Map", &base_zmap, &forced_zmap),
+            ] {
+                assert_eq!(
+                    std::fs::read(a).expect("read unforced output"),
+                    std::fs::read(b).expect("read forced output"),
+                    "{label}: the {what} differs from the unforced run's"
+                );
+            }
+        }
+    }
+}
+
+/// Every attempt from the second on refused: the refused tile and every later
+/// one finish on the host, the run exits 0, and the result stays within 1 LSB
+/// of the host run with an identical Z-Map. A run that never touches the
+/// device is not affected by the hook.
+#[test]
+fn forced_out_of_memory_at_one_tile_finishes_on_the_cpu() {
+    let _device = device_lock();
+    let cwd = common::tmp_dir("cli_gpu_oom_one_tile_cwd");
+    let dir = common::tmp_dir("cli_gpu_oom_one_tile");
+    let gpu_dir = out_dir(&dir, "gpu");
+    let args = out_of_memory_stack_args(&gpu_dir, "laplacian", false, ONE_TILE_CAP, &[]);
+    let gpu = run_forced_out_of_memory(&cwd, &args, "2..");
+    let report = json_of(&gpu);
+    let fallback = report["gpu_fallback"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a host finish is reported: {report}\n{}", gpu.stderr));
+    for part in [
+        "GPU ran out of device memory in fuse",
+        "the host fused 3 of 4 tiles",
+    ] {
+        assert!(fallback.contains(part), "{part:?} not in {fallback:?}");
+        assert!(gpu.stderr.contains(part), "{part:?} not in {}", gpu.stderr);
+    }
+    assert!(
+        report["frame_tiles_read"].as_u64().is_some_and(|n| n > 0),
+        "the host tiles are counted: {report}"
+    );
+    assert_matches_host_run(&cwd, &gpu_dir, &out_dir(&dir, "cpu"));
+
+    let cpu_args = device_loss_stack_args(&out_dir(&dir, "cpu-forced"), &["--cpu"]);
+    let cpu = run_forced_out_of_memory(&cwd, &cpu_args, "1..");
+    assert_eq!(json_of(&cpu)["backend"], "cpu");
+    assert!(!cpu.stderr.contains("ran out of device memory"));
+}
+
+/// A refusal in the alignment's device work reruns the whole stage on the CPU
+/// and says so; the result is the `--cpu` result, exactly. Prints the forced
+/// and the unforced align-stage seconds.
+#[test]
+fn forced_out_of_memory_in_alignment_reruns_on_the_cpu() {
+    let _device = device_lock();
+    let cwd = common::tmp_dir("cli_gpu_align_oom_cwd");
+    let input = large_synthetic_stack("cli_gpu_align_oom_in");
+
+    let mut refused = bin();
+    refused.env("FF_FORCE_OUT_OF_MEMORY", "1");
+    let (forced, forced_report) = align_json(refused, &cwd, &input, &TRANSLATION);
+    assert!(
+        forced.success,
+        "a refusal must still finish: {}",
+        forced.stderr
+    );
+    assert_eq!(
+        forced_report["align_backend"], "cpu",
+        "stderr: {}\nreport: {forced_report}",
+        forced.stderr
+    );
+    assert!(
+        forced.stderr.contains("reran on the CPU"),
+        "stderr must say the stage reran: {}",
+        forced.stderr
+    );
+    let (plain, plain_report) = align_json(bin(), &cwd, &input, &TRANSLATION);
+    assert!(plain.success, "unforced align stderr: {}", plain.stderr);
+    println!(
+        "align stage seconds: forced {}, unforced {}",
+        forced_report["stages"]["align"], plain_report["stages"]["align"]
+    );
+
+    let mut cpu_args = TRANSLATION.to_vec();
+    cpu_args.push("--cpu");
+    let (cpu, cpu_report) = align_json(bin(), &cwd, &input, &cpu_args);
+    assert!(cpu.success, "cpu align stderr: {}", cpu.stderr);
+    assert_eq!(forced_report["alignments"], cpu_report["alignments"]);
+}
+
 /// A device destroyed inside the first ECC queue write, where wgpu panics,
 /// reruns the whole stage on the CPU: the result is the `--cpu` result,
 /// exactly, and the panic stays silent.
@@ -1317,6 +1596,7 @@ fn stack_reports_a_loss_during_alignment() {
             "--align-set",
             "mode=translation",
             "--json",
+            "--gpu",
         ],
     );
     assert!(
@@ -1556,4 +1836,104 @@ fn align_report_names_the_backend() {
     let (small, small_report) = align_json(bin(), &cwd, &mantis_512_dir(), &[]);
     assert!(small.success, "stderr: {}", small.stderr);
     assert_eq!(small_report["align_backend"], "cpu");
+}
+
+/// `--cpu` and `--gpu` each skip the measurement for every method: no verdict
+/// line, no cache file; both together are refused by the parser.
+#[test]
+fn device_choice_flags() {
+    let _device = device_lock();
+    let cwd = common::tmp_dir("cli_gpu_device_flags_cwd");
+    let dir = common::tmp_dir("cli_gpu_device_flags");
+    let cache = common::data_dir_of(&common::bin())
+        .join("focusforge")
+        .join("device-choice");
+    for method in ["laplacian", "weighted-average", "depth-map"] {
+        for flag in ["--cpu", "--gpu"] {
+            let out_dir = out_dir(&dir, &format!("{method}{flag}"));
+            let out = run(
+                &cwd,
+                &[
+                    "stack",
+                    mantis_512_dir().to_str().unwrap(),
+                    "-o",
+                    out_dir.to_str().unwrap(),
+                    "--algorithm",
+                    method,
+                    "--no-align",
+                    "--json",
+                    flag,
+                ],
+            );
+            assert!(out.success, "{method} {flag}: {}", out.stderr);
+            let report: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+            assert!(
+                report["device_choice"].is_null(),
+                "{method} {flag}: {report}"
+            );
+            assert!(
+                !out.stderr.contains("measured"),
+                "{method} {flag}: {}",
+                out.stderr
+            );
+            assert_eq!(
+                report["backend"] == "cpu",
+                flag == "--cpu",
+                "{method} {flag}: {report}"
+            );
+            assert!(!cache.exists(), "{method} {flag} measured and cached");
+        }
+    }
+    let both = run(
+        &cwd,
+        &[
+            "stack",
+            mantis_512_dir().to_str().unwrap(),
+            "-o",
+            dir.to_str().unwrap(),
+            "--cpu",
+            "--gpu",
+        ],
+    );
+    assert_eq!(both.code, Some(2), "{}", both.stderr);
+    assert!(
+        both.stderr.contains("--cpu") && both.stderr.contains("--gpu"),
+        "{}",
+        both.stderr
+    );
+}
+
+/// `--gpu` with no usable adapter fails, naming the adapter failure, and does
+/// not run on the CPU.
+#[test]
+fn explicit_gpu_without_adapter() {
+    let cwd = common::tmp_dir("cli_gpu_explicit_cwd");
+    let dir = common::tmp_dir("cli_gpu_explicit");
+    let out_dir = out_dir(&dir, "out");
+    let Some(out) = run_with_no_adapter(
+        &cwd,
+        &[
+            "stack",
+            mantis_512_dir().to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--algorithm",
+            "laplacian",
+            "--no-align",
+            "--gpu",
+        ],
+    ) else {
+        return;
+    };
+    assert!(!out.success, "stdout: {}", out.stdout);
+    assert!(
+        out.stderr.contains("--gpu given") && out.stderr.contains("no usable GPU adapter"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("continuing on the CPU"),
+        "{}",
+        out.stderr
+    );
 }

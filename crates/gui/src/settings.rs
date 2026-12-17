@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use toml_edit::{DocumentMut, Item, Table};
 
+use crate::texts::{Text, TextKey};
+
 pub const FILE_NAME: &str = "settings.toml";
 
 /// The file's path and raw text. `Ok(None)` means the file does not exist
@@ -93,6 +95,27 @@ pub enum WriteError {
         #[source]
         source: std::io::Error,
     },
+}
+
+impl WriteError {
+    /// The window's line for this error; [`std::fmt::Display`] is the log's.
+    pub fn text(&self) -> Text {
+        match self {
+            WriteError::CreateDir { path, source } => Text::new(TextKey::SettingsFolderNotCreated)
+                .value(FILE_NAME)
+                .value(path.display().to_string())
+                .value(source.to_string()),
+            WriteError::CouldNotRead { path, source } => Text::new(TextKey::SettingsUnreadable)
+                .value(file_name(path))
+                .value(source.to_string()),
+            WriteError::Parse { path, source } => Text::new(TextKey::SettingsNotToml)
+                .value(file_name(path))
+                .value(source.to_string()),
+            WriteError::Write { path, source } => Text::new(TextKey::CouldNotSave)
+                .value(file_name(path))
+                .value(source.to_string()),
+        }
+    }
 }
 
 fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {

@@ -17,21 +17,23 @@ export component FFSettingsActionRow inherits VerticalLayout {
     // Wraps in the column between the label and the button.
     in property <string> helper: "";
     in property <string> button-text: "";
+    in property <string> button-tooltip: "";
     in property <bool> enabled: true;
     in property <bool> busy: false;
     in property <string> status-text: "";
     // "none" | "success" | "warning" | "failure".
     in property <string> status-tone: "none";
     callback clicked();
+    @testable out property <length> text-overflow: max(0px, status.preferred-width - status.width);
 
     spacing: 0px;
 
     Rectangle {
         // The label's own centring offset, kept above and below a helper
         // taller than one line.
-        property <length> pad: (ShellGeometry.settings-row-height - ShellGeometry.param-label-height) / 2;
+        property <length> pad: (ShellGeometry.settings-dialog-row-height - ShellGeometry.param-label-height) / 2;
 
-        height: max(ShellGeometry.settings-row-height, 2 * self.pad + helper-text.preferred-height);
+        height: max(ShellGeometry.settings-dialog-row-height, 2 * self.pad + helper-text.preferred-height);
 
         label := FFRowLabel {
             x: 0px;
@@ -39,24 +41,25 @@ export component FFSettingsActionRow inherits VerticalLayout {
             width: ShellGeometry.settings-label-width;
             height: ShellGeometry.param-label-height;
             label-text: root.label;
+            emphasized: true;
         }
 
         helper-text := FFRowText {
             x: ShellGeometry.settings-label-width;
             y: parent.pad;
-            width: parent.width - ShellGeometry.settings-label-width - ShellGeometry.settings-action-button-width - Theme.space-4;
+            width: parent.width - ShellGeometry.settings-label-width - action.width - Theme.space-4;
             text: root.helper;
             muted: true;
             wrap: word-wrap;
             vertical-alignment: top;
         }
 
-        FFButton {
+        action := FFButton {
             x: parent.width - self.width;
-            y: (ShellGeometry.settings-row-height - self.height) / 2;
-            width: ShellGeometry.settings-action-button-width;
-            compact: true;
+            y: (ShellGeometry.settings-dialog-row-height - self.height) / 2;
+            width: max(ShellGeometry.settings-action-button-width, self.preferred-width);
             text: root.button-text;
+            tooltip: root.button-tooltip;
             enabled: root.enabled;
             clicked => { root.clicked(); }
         }

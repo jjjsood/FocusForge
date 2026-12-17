@@ -509,6 +509,7 @@ exercise_lock_target() {
 # FF_BUILD_MEM_MAX_GB caps the command's cgroup; 0 runs it uncapped.
 exercise_memory_cap() {
   local plain="$TMP/cap plain" got
+  # portability-exempt: only run where systemd-run exists, see the skip below
   local read_cap='cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max"'
   mkdir -p "$plain"
   if ! command -v systemd-run >/dev/null 2>&1 || ! systemd-run --user --scope --quiet -- true 2>/dev/null; then

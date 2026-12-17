@@ -15,7 +15,7 @@ export component FFOutcomeBand inherits Rectangle {
         : root.tone == "warning" ? Theme.status-warning : Theme.status-failure;
 
     height: 32px;
-    border-radius: Theme.radius-md;
+    border-radius: Theme.radius-field;
     background: root.tint.with-alpha(0.12);
     border-width: 1px;
     border-color: root.tint.with-alpha(0.4);
@@ -38,15 +38,15 @@ export component FFOutcomeBand inherits Rectangle {
         Text {
             text: root.label;
             color: Theme.text-primary;
-            font-size: Theme.text-value-strong.size;
-            font-weight: Theme.text-value-strong.weight;
+            font-size: Theme.text-section-title.size;
+            font-weight: Theme.text-section-title.weight;
             vertical-alignment: center;
         }
         Text {
             text: root.value;
             color: root.tint;
-            font-size: Theme.text-value-strong.size;
-            font-weight: Theme.text-value-strong.weight;
+            font-size: Theme.text-section-title.size;
+            font-weight: Theme.text-section-title.weight;
             vertical-alignment: center;
         }
     }

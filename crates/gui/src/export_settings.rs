@@ -8,10 +8,12 @@
 use std::path::Path;
 
 use crate::job::{ExportFormat, ExportOptions, MetadataOptions, params_for};
+use crate::param_texts;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{self, WriteError};
 use crate::settings_panel::{ParamValues, SettingsRow, field_row, validate};
+use crate::texts::{Text, TextKey};
 
 /// The formats the modal offers, in segment order.
 pub const FORMATS: [ExportFormat; 4] = [
@@ -100,26 +102,37 @@ impl ExportChoice {
     /// descriptor id whose list is open.
     pub fn view(&self, open_menu: Option<&str>) -> ExportView {
         let values = self.options().values();
+        let schema = param_texts::export(self.format.id());
         let rows = params_for(self.format)
             .iter()
             .map(|desc| {
                 let value = values
                     .get(&desc.id)
                     .expect("values() holds every descriptor of its format");
-                field_row("export", desc, value, open_menu == Some(desc.id.as_str()))
+                let open = open_menu == Some(desc.id.as_str());
+                field_row(&schema, "export", desc, value, open)
             })
             .collect();
         let label = |f: ExportFormat| f.id().to_uppercase();
         ExportView {
             segments: FORMATS.iter().map(|f| label(*f)).collect(),
             selected: label(self.format),
-            heading: format!("{} SETTINGS", label(self.format)),
+            heading: Text::new(TextKey::ExportFormatSettings).value(label(self.format)),
             note: if self.format == ExportFormat::Dng {
-                "16-bit, uncompressed, camera colour.".into()
+                Text::new(TextKey::ExportDngNote)
             } else {
-                String::new()
+                Text::plain("")
             },
             rows,
+            labels: FORMATS
+                .iter()
+                .flat_map(|format| {
+                    let schema = param_texts::export(format.id());
+                    params_for(*format)
+                        .iter()
+                        .map(move |desc| (schema.clone(), desc.id.clone(), desc.label.clone()))
+                })
+                .collect(),
             slider_group: self.format == ExportFormat::Jpeg,
             metadata: self.metadata,
         }
@@ -130,11 +143,13 @@ impl ExportChoice {
 pub struct ExportView {
     pub segments: Vec<String>,
     pub selected: String,
-    pub heading: String,
+    pub heading: Text,
     /// One muted line under the heading; empty when the format shows rows.
-    pub note: String,
+    pub note: Text,
     /// One row per descriptor of the selected format, in descriptor order.
     pub rows: Vec<SettingsRow>,
+    /// The `(schema, id, English label)` of every setting of every format.
+    pub labels: Vec<(String, String, String)>,
     /// The group is a slider row then a segmented row rather than menus.
     pub slider_group: bool,
     pub metadata: bool,

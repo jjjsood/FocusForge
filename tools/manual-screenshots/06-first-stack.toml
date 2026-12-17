@@ -15,10 +15,10 @@ out   = "assets/manual/first-stack/empty-window.png"
 
 [[shot]]
 name  = "first-stack-grouping-question"
-args  = ["--open", "fixtures/open-two-stacks"]
+args  = ["--open", "fixtures/stack-detection/om-two-brackets-same-second"]
 steps = [
   ["wait-id", "AppWindow::grouping-question", "90"],
-  ["wait-text", "This folder holds 2 stacks of 3 frames each.", "30"],
+  ["wait-text", "focus bracket ×2", "30"],
   ["wait-text", "Open as 2 projects", "10"],
   ["pause", "500"],
 ]
@@ -31,7 +31,7 @@ name  = "first-stack-no-frames"
 args  = ["--open", "fixtures/retouch"]
 steps = [
   ["wait-id", "AppWindow::refusal-dialog", "90"],
-  ["wait-text", "This folder holds none.", "30"],
+  ["wait-text", "No TIFF, JPEG or RAW images in this folder.", "30"],
   ["pause", "500"],
 ]
 out   = "assets/manual/first-stack/refusal-no-frames.png"
@@ -42,7 +42,7 @@ pad   = 16
 name  = "first-stack-one-frame"
 args  = ["--open", "fixtures/mantis-64/frames/00.tif"]
 steps = [
-  ["wait-text", "1 frame · 0 excluded", "90"],
+  ["wait-text", "0 excluded", "90"],
   ["pause", "800"],
 ]
 out   = "assets/manual/first-stack/one-frame.png"
@@ -65,9 +65,10 @@ pad   = 16
 name  = "first-stack-mismatch"
 args  = ["--open", "fixtures/projects/mismatch.ffp"]
 steps = [
-  ["wait-text", "The source frames are not the same", "90"],
-  ["wait-text", "different fingerprint", "10"],
-  ["pause", "500"],
+  ["wait-text", "These frames have changed", "90"],
+  ["wait-text", "frames this project was made from", "10"],
+  ["click-id", "FFModalPanel::panel"],
+  ["pause", "800"],
 ]
 out   = "assets/manual/first-stack/mismatch.png"
 crop  = "FFModalPanel::panel"
@@ -78,7 +79,7 @@ name  = "first-stack-sources-missing"
 args  = ["--open", "fixtures/projects/missing.ffp"]
 steps = [
   ["wait-text", "The frames are no longer there", "90"],
-  ["wait-text", "cannot be found in this location", "10"],
+  ["wait-text", "frames are missing", "10"],
   ["pause", "500"],
 ]
 out   = "assets/manual/first-stack/sources-missing.png"
@@ -118,7 +119,7 @@ args  = ["--open", "fixtures/mantis-64", "--open", "fixtures/mantis-512", "--fus
 steps = [
   ["wait-text", "Queued (2)", "300"],
   ["wait-id", "FFToolbar::cancel-button", "30"],
-  ["wait-text", "8 frames", "30"],
+  ["wait-text", "0 excluded", "30"],
   ["pause", "1500"],
 ]
 out   = "assets/manual/first-stack/fuse-queued.png"
@@ -142,7 +143,7 @@ name  = "first-stack-fuse-failed"
 args  = ["--open", "fixtures/open-rejected"]
 steps = [
   ["wait-id", "FFToolbar::fuse-button", "90"],
-  ["wait-text", "3 frames", "30"],
+  ["wait-text", "0 excluded", "30"],
   ["click-id", "FFToolbar::fuse-button"],
   ["wait-id", "FFToolbar::retry-button", "120"],
   ["wait-text", "Failed", "10"],

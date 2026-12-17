@@ -1,128 +1,149 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// An uppercase list heading over a 1 px rule: a settings section with its
-// `DEFAULT` badge, or (`compact`) a day boundary in the checkpoint list.
+// A list heading: the label, an optional muted `count` after it and an
+// optional muted `note` at the trailing edge, over a 1 px rule. A settings
+// section shows the note "Default" while its provenance is `default`; a
+// `compact` heading is a day boundary in the checkpoint list.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 
 export component FFSectionHeading inherits Rectangle {
     in property <string> label: "";
-    // "default" | "explicit" | "pending"; a compact heading shows no badge.
+    // "default" | "explicit" | "pending"; a compact heading shows no note.
     in property <string> provenance: "default";
     // A day boundary: `day-separator-height` tall, label on the top edge,
     // no trailing gap.
     in property <bool> compact: false;
-    // A copy drawn over scrolled rows needs the opaque dock ground to cover
-    // them; an in-flow day boundary is transparent.
+    // A copy drawn over scrolled rows needs an opaque ground to cover them;
+    // an in-flow day boundary is transparent.
     in property <bool> opaque: true;
-    // Space kept clear of the label and badge on both sides.
+    // The heading sits on the checkpoint block's shelf: its opaque ground is
+    // the shelf tone, not the raised dock tone.
+    in property <bool> on-shelf: false;
+    // Space kept clear of the label and note on both sides.
     in property <length> inset: 0px;
-    // Space kept clear of the badge on the trailing side; the label side
+    // Space kept clear of the note on the trailing side; the label side
     // keeps `inset`.
     in property <length> inset-end: root.inset;
     // A settings section's heading: the bare label on a transparent ground,
-    // no badge and no rule, `settings-heading-height` tall; `count`, when
-    // set, sits at the trailing edge on the label's baseline.
+    // no rule and no provenance note, `settings-heading-height` tall.
     in property <bool> flat: false;
-    // The label in the secondary text colour instead of the muted one.
-    in property <bool> strong: false;
-    // A collapsible group heading in an image list: chevron, label in body
-    // type, `count` at the trailing edge, no rule. Clicking it emits `toggled`.
+    // A group heading in an image list, `group-heading-height` tall, no rule;
+    // collapsible, it shows a chevron and a click emits `toggled`.
     in property <bool> group: false;
+    // A group heading without chevron and click target: the label sits at
+    // `inset`.
+    in property <bool> collapsible: true;
+    // A collapsible group heading's arrow at the trailing edge instead of the
+    // leading chevron, for a block anchored at the bottom that opens upward:
+    // it points up while collapsed and down while open, the way the block
+    // will move.
+    in property <bool> arrow-end: false;
+    // A page-level title: primary ink in the medium emphasis role instead of
+    // the secondary section title.
+    in property <bool> prominent: false;
     in property <bool> collapsed: false;
+    // Draws the label in `text-disabled`.
+    in property <bool> disabled: false;
+    // Muted text `section-title-count-gap` after the label.
     in property <string> count: "";
+    // Muted text flush with the trailing edge; the label elides before it.
+    in property <string> note: "";
     callback toggled();
+    @testable out property <length> text-overflow: max(0px, label-text.preferred-width - label-text.width);
+    // A copy drawn over the rows of a scroll area, which scroll beneath it.
+    in property <bool> pinned: false;
+    // Whether the heading paints a ground of its own.
+    property <bool> has-ground: root.opaque && !root.flat && !root.group;
+    @testable out property <bool> covers-rows: root.pinned && root.has-ground;
 
-    background: root.opaque && !root.flat && !root.group ? Theme.surface-raised : transparent;
-    // The label/badge band's own height -- every child below positions
-    // against this, never against `height`, which also carries the
-    // trailing gap to the section's first field. One fixed height for
-    // every state: the badge is the only thing that ever changes, and it
-    // never changes this row's own size.
+    background: root.has-ground ? (root.on-shelf ? Theme.surface-base : Theme.surface-raised) : transparent;
+    // The label band's own height -- every child below positions against
+    // this, never against `height`, which also carries the trailing gap to
+    // the section's first field.
     property <length> head-height: root.compact ? ShellGeometry.day-separator-height : ShellGeometry.section-heading-height;
     height: root.group ? ShellGeometry.group-heading-height
         : root.flat ? ShellGeometry.settings-heading-height
         : root.head-height + (root.compact ? 0px : ShellGeometry.section-heading-bottom-gap);
 
-    if root.group: TouchArea {
+    property <string> shown-note: root.note != "" ? root.note
+        : (!root.compact && !root.flat && !root.group && root.provenance == "default") ? @tr("Section heading, badge" => "Default") : "";
+    property <length> text-x: root.group && root.collapsible && !root.arrow-end
+        ? root.inset + Theme.icon-sm + Theme.space-1 : root.inset;
+    property <length> arrow-room: root.group && root.collapsible && root.arrow-end ? Theme.icon-md + Theme.space-2 : 0px;
+    // Centred on the band by the glyphs' natural height, not by handing a
+    // tall box to `vertical-alignment: center`, which centres the font's
+    // full ascent-plus-descent box.
+    property <length> text-y: root.group
+        ? (root.height - label-text.height) / 2
+            + (root.collapsible ? ShellGeometry.group-heading-label-drop : 0px)
+        : root.compact || root.flat ? 0px : (root.head-height - label-text.height) / 2;
+    property <length> count-gap: root.count != "" ? ShellGeometry.section-title-count-gap : 0px;
+    property <length> note-gap: root.shown-note != "" ? Theme.space-2 : 0px;
+
+    if root.group && root.collapsible: TouchArea {
         mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-expandable: true;
+        accessible-expanded: !root.collapsed;
         clicked => { root.toggled(); }
 
-        Image {
+        if !root.arrow-end: Image {
             x: root.inset;
-            y: (parent.height - self.height) / 2;
+            y: (parent.height - self.height) / 2 + ShellGeometry.group-heading-chevron-drop;
             width: Theme.icon-sm;
             height: Theme.icon-sm;
             source: root.collapsed ? @image-url("../../../../assets/icons/chevron-right.svg")
                 : @image-url("../../../../assets/icons/chevron-down.svg");
             colorize: Theme.text-muted;
         }
-        Text {
-            x: root.inset + Theme.icon-sm + Theme.space-1;
-            width: parent.width - self.x - count-text.width - Theme.space-2 - root.inset-end;
-            height: parent.height;
-            text: root.label;
-            color: Theme.text-secondary;
-            font-size: Theme.text-body.size;
-            font-weight: Theme.text-body.weight;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-        count-text := Text {
-            x: parent.width - self.width - root.inset-end;
-            height: parent.height;
-            text: root.count;
-            color: Theme.text-muted;
-            font-size: Theme.text-body.size;
-            font-weight: Theme.text-body.weight;
-            vertical-alignment: center;
+        if root.arrow-end: Path {
+            x: root.width - root.inset-end - self.width;
+            y: (parent.height - self.height) / 2 + ShellGeometry.group-heading-label-drop;
+            width: Theme.icon-md;
+            height: Theme.icon-md;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: root.collapsed ? "M 4 10 L 8 6 L 12 10" : "M 4 6 L 8 10 L 12 6";
+            stroke: Theme.text-secondary;
+            stroke-width: 2px;
         }
     }
 
-    if !root.group: Text {
-        x: root.inset;
-        // Centered the same way the badge below centers its own text: by the
-        // glyph's own natural height against `head-height`, not by handing a
-        // tall box to `vertical-alignment: center`, which centers the font's
-        // full ascent-plus-descent metric box rather than the glyphs actually
-        // drawn -- the two land at different pixels for all-caps text, since
-        // the descender space that metric reserves is never actually used.
-        y: root.compact || root.flat ? 0px : (root.head-height - self.height) / 2;
+    label-text := Text {
+        x: root.text-x;
+        y: root.text-y;
+        width: min(self.preferred-width, max(0px, root.width - root.text-x - root.inset-end - root.arrow-room
+            - count-text.preferred-width - root.count-gap - note-text.preferred-width - root.note-gap));
         text: root.label;
-        color: root.strong ? Theme.text-secondary : Theme.text-muted;
-        font-size: Theme.text-section.size;
-        font-weight: Theme.text-section.weight;
-        letter-spacing: Theme.text-section.letter-spacing;
+        color: root.disabled ? Theme.text-disabled : root.compact ? Theme.text-muted : root.prominent ? Theme.text-primary : Theme.text-secondary;
+        font-size: root.compact ? Theme.text-pill.size
+            : root.prominent ? Theme.text-emphasis-medium.size : Theme.text-section-title.size;
+        font-weight: root.compact ? Theme.text-pill.weight
+            : root.prominent ? Theme.text-emphasis-medium.weight : Theme.text-section-title.weight;
+        overflow: elide;
     }
 
-    // Body type sits 2 px above the section label so both share a baseline.
-    if root.flat && root.count != "": Text {
-        x: parent.width - self.width - root.inset-end;
-        y: Theme.text-section.size - Theme.text-body.size;
+    count-text := Text {
+        x: label-text.x + label-text.width + root.count-gap;
+        y: root.text-y;
         text: root.count;
+        color: Theme.text-muted;
+        font-size: Theme.text-value.size;
+        font-weight: Theme.text-value.weight;
+    }
+
+    note-text := Text {
+        x: parent.width - self.width - root.inset-end - root.arrow-room;
+        y: root.text-y;
+        text: root.shown-note;
         color: Theme.text-muted;
         font-size: Theme.text-body.size;
         font-weight: Theme.text-body.weight;
-    }
-
-    if !root.compact && !root.flat && !root.group && root.provenance == "default": badge := Rectangle {
-        x: parent.width - self.width - root.inset-end;
-        y: (root.head-height - self.height) / 2;
-        width: badge-text.width + 2 * Theme.space-2;
-        height: 14px;
-        border-radius: self.height / 2;
-        background: Theme.accent-subtle;
-
-        badge-text := Text {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            text: "DEFAULT";
-            color: Theme.accent-default;
-            font-size: Theme.text-section.size;
-            font-weight: Theme.text-section.weight;
-            letter-spacing: Theme.text-section.letter-spacing;
-        }
     }
 
     if !root.flat && !root.group: Rectangle {

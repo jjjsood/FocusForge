@@ -28,7 +28,8 @@ why.
 
 **[Part II — Using FocusForge](getting-started.md)** explains the program,
 window first. It starts with installing FocusForge, what your computer needs
-and fusing your first stack,
+and fusing your first stack, shows how to shoot one with a motorized focusing
+rail,
 then tours the window, the Images panel and every stacking setting, the
 retouching editor, checkpoints and saving, exporting, working with several
 projects, and the settings window.
@@ -38,8 +39,10 @@ what each one means and what to do about it, and a
 [glossary](glossary.md) of the terms the manual uses.
 
 **[Appendix](free-ram.md)** holds the reference material: how much free RAM
-a stack needs, every command and option of `focusforge-cli` for scripting the
-same steps from a terminal, and batch runs from the command line.
+a stack needs, the settings file, the settings of a rail setup, every command
+and option of `focusforge-cli` for scripting the same steps from a terminal,
+batch runs from the command line, and using FocusForge from Python, Lightroom
+Classic or darktable.
 
 ## The quickest way in
 

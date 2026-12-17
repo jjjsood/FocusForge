@@ -20,15 +20,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use focusforge_capture::folder_watch::{FolderWatch, FolderWatchConfig, Rejected};
 use focusforge_capture::second_axis::free_name;
 use focusforge_capture::{CaptureError, ErrorKind, Frame, FrameSource, FrameSourceCapabilities};
-use focusforge_core::io::{parse_exif_datetime, read_source_metadata};
+use focusforge_core::io::capture_info;
 
 use crate::rows::parse::{bad, flag_by_value};
 use crate::rows::{self, KindSettings};
 use crate::{OpenContext, OpenError, PartDevices};
-
-const TAG_EXPOSURE_TIME: u16 = 33434;
-const TAG_DATE_TIME_ORIGINAL: u16 = 36867;
-const TAG_SUB_SEC_TIME_ORIGINAL: u16 = 37521;
 
 const DEFAULT_TOLERANCE_S: f64 = 1.5;
 const DEFAULT_POLL_S: f64 = 0.1;
@@ -479,37 +475,11 @@ fn clocks(first: f64, second: f64) -> (String, String) {
 /// sub-seconds included) and its exposure time in seconds; `None` without a
 /// readable DateTimeOriginal.
 fn capture_time(path: &Path) -> Option<(f64, f64)> {
-    let metadata = read_source_metadata(path);
-    let find = |tag: u16| {
-        metadata
-            .exif
-            .iter()
-            .chain(&metadata.ifd0)
-            .find(|entry| entry.tag == tag)
-    };
-    let ascii = |tag: u16| -> Option<&str> {
-        let entry = find(tag)?;
-        std::str::from_utf8(entry.value.split(|&b| b == 0).next()?).ok()
-    };
-    let whole = parse_exif_datetime(ascii(TAG_DATE_TIME_ORIGINAL)?)?.epoch_seconds as f64;
-    let fraction = ascii(TAG_SUB_SEC_TIME_ORIGINAL)
-        .map(str::trim)
-        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|digits| format!("0.{digits}").parse::<f64>().ok())
-        .unwrap_or(0.0);
-    let exposure = find(TAG_EXPOSURE_TIME)
-        .filter(|entry| entry.value.len() >= 8)
-        .map(|entry| {
-            let word = |at: usize| {
-                f64::from(u32::from_le_bytes(
-                    entry.value[at..at + 4].try_into().expect("four bytes"),
-                ))
-            };
-            (word(0), word(4))
-        })
-        .filter(|(_, d)| *d > 0.0)
-        .map_or(0.0, |(n, d)| n / d);
-    Some((whole + fraction, exposure))
+    let info = capture_info(path);
+    let time = info.time?;
+    let fraction = f64::from(time.sub_millis.unwrap_or(0)) / 1000.0;
+    let exposure = info.exposure_s.map_or(0.0, f64::from);
+    Some((time.epoch_seconds as f64 + fraction, exposure))
 }
 
 #[cfg(test)]

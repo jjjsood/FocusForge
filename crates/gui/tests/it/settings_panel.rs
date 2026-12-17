@@ -16,11 +16,12 @@ use std::time::Duration;
 use focusforge_core::params::{ParamKind, ParamValue, ParamValues, ParamViolation};
 use focusforge_core::registry;
 use focusforge_gui::settings_panel::{
-    HeadingState, MORE_GAP, MORE_HEIGHT, PANEL_CONTENT_WIDTH, PARAM_ERROR_HEIGHT,
-    PARAM_LABEL_HEIGHT, PARAM_ROW_BOOL, PARAM_ROW_BOOL_GAP, PARAM_ROW_ENUM, PARAM_ROW_FIELD,
-    PARAM_ROW_LINEAR, PARAM_ROW_LOG, RESET_ALL_HEIGHT, RESET_ALL_TOP_GAP, RowKind,
+    FIELD_HEIGHT, HeadingState, MENU_CHOICE_HEIGHT, MORE_GAP, MORE_HEIGHT, PANEL_CONTENT_WIDTH,
+    PARAM_ERROR_HEIGHT, PARAM_LABEL_HEIGHT, PARAM_ROW_BOOL, PARAM_ROW_BOOL_GAP, PARAM_ROW_ENUM,
+    PARAM_ROW_FIELD, PARAM_ROW_LINEAR, PARAM_ROW_LOG, RESET_ALL_HEIGHT, RESET_ALL_TOP_GAP, RowKind,
     SECTION_HEADING_BOTTOM_GAP, SECTION_HEADING_HEIGHT, SettingsRow, control_kind, slider_fraction,
 };
+use focusforge_gui::texts::english;
 use focusforge_gui::{AppController, OpenOutcome};
 
 fn mantis_512() -> PathBuf {
@@ -66,6 +67,11 @@ fn heading<'a>(rows: &'a [SettingsRow], section: &str) -> &'a SettingsRow {
     rows.iter()
         .find(|r| r.kind == RowKind::SectionHeading && r.section == section)
         .unwrap_or_else(|| panic!("no {section} heading row"))
+}
+
+/// A heading's, picker's or error row's own words in English.
+fn words(row: &SettingsRow) -> String {
+    english(row.words.as_ref().expect("the row has words"))
 }
 
 #[test]
@@ -519,20 +525,21 @@ fn violation_text_drops_the_id_prefix() {
         min: 0.0,
         max: 10.0,
     };
-    assert!(!violation_text(&out_of_range).starts_with("levels"));
+    let line = |violation: &ParamViolation| english(&violation_text(violation));
+    assert!(!line(&out_of_range).starts_with("levels"));
 
     let unparsable = ParamViolation::Unparsable {
         id: "max-iterations".to_string(),
         kind: "int",
         text: "abc".to_string(),
     };
-    assert!(!violation_text(&unparsable).starts_with("max-iterations"));
+    assert!(!line(&unparsable).starts_with("max-iterations"));
 
     let unknown_key = ParamViolation::UnknownKey {
         key: "bogus".to_string(),
         declared: vec!["levels".to_string()],
     };
-    assert_eq!(violation_text(&unknown_key), unknown_key.to_string());
+    assert_eq!(line(&unknown_key), unknown_key.to_string());
 
     let auto = ParamViolation::Auto {
         id: "pyramid-depth".to_string(),
@@ -543,7 +550,7 @@ fn violation_text_drops_the_id_prefix() {
             max: 6.0,
         }),
     };
-    let text = violation_text(&auto);
+    let text = line(&auto);
     assert!(!text.contains("pyramid-depth"), "got: {text}");
 }
 
@@ -1175,7 +1182,7 @@ fn settings_scrolling_notifies_no_row_and_edits_notify_only_changed_rows() {
         let sticky = app.global::<Shell>().get_settings_sticky();
         assert_eq!(sticky.visible, panel.sticky.is_some());
         if let Some(i) = panel.sticky {
-            assert_eq!(sticky.label.as_str(), panel.rows[i].label);
+            assert_eq!(sticky.label.as_str(), words(&panel.rows[i]));
             assert_eq!(sticky.push, panel.sticky_push);
         }
         panel.sticky_push != 0.0
@@ -1297,13 +1304,17 @@ fn settings_scrolling_notifies_no_row_and_edits_notify_only_changed_rows() {
     assert!(resized, "some align algorithm changes the row count");
 }
 
-/// The Levels row and the row after it (`Some` only for an error row), as the
-/// panel shows them now.
-fn levels_row(controller: &AppController) -> (SettingsRow, Option<SettingsRow>) {
+/// The FUSE row `id` and the row after it (`Some` only for an error row), as
+/// the panel shows them now.
+fn fuse_row_and_error(controller: &AppController, id: &str) -> (SettingsRow, Option<SettingsRow>) {
     let rows = controller.settings_panel().rows;
-    let at = row_index(&rows, "fuse", "levels");
+    let at = row_index(&rows, "fuse", id);
     let error = rows.get(at + 1).filter(|r| r.kind == RowKind::Error);
     (rows[at].clone(), error.cloned())
+}
+
+fn levels_row(controller: &AppController) -> (SettingsRow, Option<SettingsRow>) {
+    fuse_row_and_error(controller, "levels")
 }
 
 /// The Levels slider ends at the deepest level the open stack supports, whether
@@ -1333,7 +1344,7 @@ fn levels_slider_stops_at_the_planned_bound() {
     );
     assert_eq!(row.fraction, 1.0, "the thumb sits at the end");
     let error = error.expect("a stored value past the bound shows an error row");
-    assert_eq!(error.value_text, "Allowed range 1 to 7");
+    assert_eq!(words(&error), "Allowed range 1 to 7");
     assert!(
         !big.start_fuse(),
         "Fuse is refused while the stored value is out of reach"
@@ -1352,6 +1363,229 @@ fn levels_slider_stops_at_the_planned_bound() {
     small.toggle_section_more("fuse");
     small.set_param_fraction("fuse", "levels", 1.0);
     assert_eq!(fuse_value(&small, "levels"), "4", "a 64 px stack ends at 4");
+}
+
+/// Whether `ids` lists either range projection row.
+fn has_range_projection_row(ids: &[String]) -> bool {
+    ids.iter().any(|id| id.starts_with("range-projection"))
+}
+
+/// Details' `More...` lists the range projection switch and its radius after
+/// Levels and the featureless-areas switch; no other method has them.
+#[test]
+fn range_projection_row_sits_under_more_for_details_only() {
+    let mut controller = AppController::new();
+    open_mantis_512(&mut controller);
+
+    let closed = field_ids(&controller.settings_panel().rows, "fuse");
+    assert!(
+        !has_range_projection_row(&closed),
+        "More closed hides both rows: {closed:?}"
+    );
+
+    controller.toggle_section_more("fuse");
+    let rows = controller.settings_panel().rows;
+    assert_eq!(
+        field_ids(&rows, "fuse"),
+        [
+            "levels",
+            "featureless-smoothing",
+            "range-projection",
+            "range-projection-radius"
+        ]
+    );
+    let (toggle, _) = fuse_row_and_error(&controller, "range-projection");
+    assert_eq!(toggle.kind, RowKind::Bool);
+    assert_eq!(toggle.label, "Range projection");
+    assert_eq!(toggle.selected, "false");
+    assert!(toggle.nested, "under the fold-out");
+    let (radius, _) = fuse_row_and_error(&controller, "range-projection-radius");
+    assert_eq!(
+        radius.kind,
+        control_kind(&ParamKind::Int { min: 2, max: 8 })
+    );
+    assert_eq!(radius.label, "Range projection radius");
+    assert_eq!(radius.value_text, "4");
+    assert!(radius.nested, "under the fold-out");
+
+    for method in ["weighted-average", "depth-map"] {
+        controller.set_fuse_algorithm(method);
+        for open in [true, false] {
+            let ids = field_ids(&controller.settings_panel().rows, "fuse");
+            assert!(
+                !has_range_projection_row(&ids),
+                "{method}, More {}: {ids:?}",
+                if open { "open" } else { "closed" }
+            );
+            controller.toggle_section_more("fuse");
+        }
+    }
+}
+
+/// The range projection switch stores like any fusion setting: the row and
+/// the heading follow it, a run seals it and a reopened project shows it on.
+#[test]
+fn range_projection_toggle_stores_the_value() {
+    let mut controller = common::controller_with_frames("range_projection_toggle", 3);
+    controller.toggle_section_more("fuse");
+    let selected = |c: &AppController| fuse_row_and_error(c, "range-projection").0.selected;
+    let state = |c: &AppController| heading(&c.settings_panel().rows, "fuse").heading_state;
+    assert_eq!(selected(&controller), "false");
+    assert_eq!(state(&controller), HeadingState::Default);
+
+    controller.set_param_value("fuse", "range-projection", ParamValue::Bool(true));
+    assert_eq!(selected(&controller), "true");
+    assert_eq!(state(&controller), HeadingState::Explicit);
+
+    controller.set_param_value("fuse", "range-projection", ParamValue::Bool(false));
+    assert_eq!(selected(&controller), "false");
+    assert_eq!(
+        state(&controller),
+        HeadingState::Explicit,
+        "an explicit false is stored, not dropped"
+    );
+
+    controller.set_param_value("fuse", "range-projection", ParamValue::Bool(true));
+    assert!(controller.start_fuse());
+    common::wait_for_settle(&mut controller, Duration::from_secs(120));
+    let project_path = common::save_to_proposed(&mut controller);
+    let manifest = focusforge_core::project::Project::open(&project_path)
+        .unwrap()
+        .manifest()
+        .clone();
+    assert_eq!(
+        manifest.params.get("range-projection"),
+        Some(&ParamValue::Bool(true)),
+        "the run seals the switch it started with"
+    );
+
+    let mut reopened = AppController::new();
+    assert!(matches!(
+        common::open_and_settle(&mut reopened, &[project_path]),
+        OpenOutcome::Opened(_)
+    ));
+    reopened.toggle_section_more("fuse");
+    assert_eq!(selected(&reopened), "true");
+}
+
+/// Opens a sealed laplacian project that stores `params`.
+fn open_sealed_details(name: &str, params: &ParamValues) -> AppController {
+    let project = seal_with_params(name, "laplacian", params);
+    let mut controller = AppController::new();
+    assert!(matches!(
+        common::open_and_settle(&mut controller, &[project]),
+        OpenOutcome::Opened(_)
+    ));
+    controller
+}
+
+/// A project without the key shows the switch off; stored values of the
+/// wrong type or past the bounds open the fold-out and show an error row
+/// under their own row.
+#[test]
+fn range_projection_project_values_round_trip() {
+    let mut absent = open_sealed_details("range_projection_absent", &ParamValues::new());
+    absent.toggle_section_more("fuse");
+    let (toggle, error) = fuse_row_and_error(&absent, "range-projection");
+    assert_eq!(toggle.selected, "false");
+    assert!(error.is_none(), "no stored key, no error row");
+
+    for (name, stored) in [
+        ("range_projection_text", ParamValue::Text("on".to_string())),
+        ("range_projection_int", ParamValue::Int(1)),
+    ] {
+        let mut params = ParamValues::new();
+        params.insert("range-projection".to_string(), stored.clone());
+        let controller = open_sealed_details(name, &params);
+        let ids = field_ids(&controller.settings_panel().rows, "fuse");
+        assert!(
+            ids.contains(&"range-projection".to_string()),
+            "{stored:?}: the fold-out opens by itself: {ids:?}"
+        );
+        let (_, error) = fuse_row_and_error(&controller, "range-projection");
+        let error = error.unwrap_or_else(|| panic!("{stored:?}: an error row under the toggle"));
+        assert_eq!(error.id, "range-projection");
+    }
+
+    let mut params = ParamValues::new();
+    params.insert("range-projection-radius".to_string(), ParamValue::Int(9));
+    let controller = open_sealed_details("range_projection_radius_9", &params);
+    let (radius, error) = fuse_row_and_error(&controller, "range-projection-radius");
+    assert!(
+        radius.disabled,
+        "no toggle is stored, so the slider is grey"
+    );
+    let error = error.expect("an error row under the slider");
+    assert_eq!(words(&error), "Allowed range 2 to 8");
+    assert!(error.disabled, "the error row greys with its slider");
+}
+
+/// The radius row follows the switch: grey while it is off, a stored
+/// wrong-typed switch included, enabled while on, its value kept.
+#[test]
+fn range_projection_radius_greys_while_the_toggle_is_off() {
+    let fuse_disabled = |c: &AppController| -> Vec<String> {
+        c.settings_panel()
+            .rows
+            .iter()
+            .filter(|r| r.section == "fuse" && r.disabled)
+            .map(|r| r.id.clone())
+            .collect()
+    };
+
+    let mut controller = open_sealed_details("range_projection_greying", &ParamValues::new());
+    controller.toggle_section_more("fuse");
+    assert_eq!(
+        fuse_disabled(&controller),
+        ["range-projection-radius"],
+        "no stored switch: only the radius is grey"
+    );
+
+    controller.set_param_value("fuse", "range-projection", ParamValue::Bool(true));
+    assert!(fuse_disabled(&controller).is_empty(), "on: nothing is grey");
+
+    controller.set_param_value("fuse", "range-projection-radius", ParamValue::Int(6));
+    controller.set_param_value("fuse", "range-projection", ParamValue::Bool(false));
+    assert_eq!(fuse_disabled(&controller), ["range-projection-radius"]);
+    let (radius, _) = fuse_row_and_error(&controller, "range-projection-radius");
+    assert_eq!(
+        radius.value_text, "6",
+        "a grey radius keeps what it was set to"
+    );
+
+    controller.set_param_value("fuse", "range-projection", ParamValue::Bool(true));
+    assert!(fuse_disabled(&controller).is_empty());
+    let (radius, _) = fuse_row_and_error(&controller, "range-projection-radius");
+    assert_eq!(
+        radius.value_text, "6",
+        "and gives it back when the switch is on"
+    );
+
+    let mut stored = ParamValues::new();
+    stored.insert(
+        "range-projection".to_string(),
+        ParamValue::Text("on".to_string()),
+    );
+    let mut wrong_type = open_sealed_details("range_projection_greying_text", &stored);
+    wrong_type.toggle_section_more("fuse");
+    assert!(
+        fuse_disabled(&wrong_type).contains(&"range-projection-radius".to_string()),
+        "a switch that is not a boolean counts as off"
+    );
+
+    let mut stored = ParamValues::new();
+    stored.insert("range-projection".to_string(), ParamValue::Bool(true));
+    let mut on = open_sealed_details("range_projection_greying_on", &stored);
+    on.toggle_section_more("fuse");
+    assert!(fuse_disabled(&on).is_empty(), "stored on: enabled on open");
+
+    for method in ["weighted-average", "depth-map"] {
+        controller.set_fuse_algorithm(method);
+        assert!(
+            fuse_disabled(&controller).is_empty(),
+            "{method}: no grey FUSE row"
+        );
+    }
 }
 
 /// A slider drag keeps its grab across a panel push between two moves.
@@ -1596,13 +1830,14 @@ fn panel_metrics_mirror_the_slint_geometry() {
         (MORE_HEIGHT, "more-height: 32px"),
         (MORE_GAP, "more-gap: 12px"),
         (PARAM_ROW_ENUM, "param-row-enum: 43px"),
+        (FIELD_HEIGHT, "field-height: 28px"),
         (PARAM_ERROR_HEIGHT, "param-error-height: 16px"),
         (SECTION_HEADING_HEIGHT, "section-heading-height: 41px"),
         (
             SECTION_HEADING_BOTTOM_GAP,
             "section-heading-bottom-gap: 8px",
         ),
-        (PANEL_CONTENT_WIDTH, "panel-content-width: 228px"),
+        (PANEL_CONTENT_WIDTH, "panel-content-width: 274px"),
         (RESET_ALL_TOP_GAP, "reset-all-top-gap: 32px"),
         (RESET_ALL_HEIGHT, "reset-all-height: 32px"),
     ] {
@@ -1655,6 +1890,11 @@ fn no_algorithm_id_in_the_gui() {
         }
     }
     for path in common::find_slint_files(&common::ui_dir()) {
+        // The generated translation lookup is keyed by schema, and `param_texts`
+        // fails when it drifts from the registry.
+        if path.ends_with("param_texts.slint") {
+            continue;
+        }
         let contents = fs::read_to_string(&path).unwrap();
         let code = common::strip_line_comments(&contents);
         for id in &ids {
@@ -2337,18 +2577,18 @@ fn prepare_and_finish_sections_hold_the_project_settings() {
     for method in every_fuse_id() {
         controller.set_fuse_algorithm(&method);
         let rows = controller.settings_panel().rows;
-        let headings: Vec<(&str, &str)> = rows
+        let headings: Vec<(&str, String)> = rows
             .iter()
             .filter(|r| r.kind == RowKind::SectionHeading)
-            .map(|r| (r.section.as_str(), r.label.as_str()))
+            .map(|r| (r.section.as_str(), words(r)))
             .collect();
         assert_eq!(
             headings,
             [
-                ("prepare", "PREPARE"),
-                ("align", "ALIGN"),
-                ("fuse", "FUSE"),
-                ("finish", "FINISH"),
+                ("prepare", "Prepare".to_string()),
+                ("align", "Align".to_string()),
+                ("fuse", "Fuse".to_string()),
+                ("finish", "Finish".to_string()),
             ],
             "{method}"
         );
@@ -2734,6 +2974,49 @@ fn more_strip_closes_after_opening_in_every_section() {
             "after a scroll: Fuse closes, round {round}"
         );
     }
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn an_opened_menu_scrolls_into_view() {
+    use slint::ComponentHandle;
+
+    let panel = MountedPanel::open();
+    let bottom = |handle: &i_slint_backend_testing::ElementHandle| {
+        handle.absolute_position().y + handle.size().height
+    };
+    panel
+        .app
+        .window()
+        .set_size(slint::LogicalSize::new(1200.0, 620.0));
+    panel.perform();
+    let clip = bottom(&panel.elements("FFSettingsPanel::hit-area")[0]);
+    let menu = |open: bool| {
+        panel
+            .controller
+            .lock()
+            .unwrap()
+            .toggle_param_menu_for("fuse", "algorithm");
+        panel.perform();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+        assert_eq!(panel.elements("FFMenuList::option-area").is_empty(), !open);
+        panel.controller.lock().unwrap().settings_scroll_y()
+    };
+
+    let offset = menu(true);
+    assert!(
+        offset > 0.0,
+        "the list does not fit below its row unscrolled"
+    );
+    let options = panel.elements("FFMenuList::option-area");
+    let last = options.last().unwrap();
+    assert!(
+        (bottom(last) - clip).abs() <= 0.5,
+        "the last choice ends at {}, the panel at {clip}",
+        bottom(last)
+    );
+    assert_eq!(last.size().height, MENU_CHOICE_HEIGHT);
+    assert_eq!(menu(false), offset, "closing does not scroll");
 }
 
 #[test]
@@ -3329,7 +3612,10 @@ fn settings_scroll_after_each_edit_matches_a_fresh_build() {
         );
         let sticky = app.global::<Shell>().get_settings_sticky();
         assert_eq!(sticky.visible, fresh.sticky.is_some(), "{label}");
-        let label_of = fresh.sticky.map_or("", |i| fresh.rows[i].label.as_str());
+        let label_of = fresh
+            .sticky
+            .map(|i| words(&fresh.rows[i]))
+            .unwrap_or_default();
         assert_eq!(sticky.label.as_str(), label_of, "{label}");
         assert_eq!(sticky.push, fresh.sticky_push, "{label}");
     };
@@ -3392,4 +3678,178 @@ fn settings_panel_scrollbar_press_jump_drag_and_clamp() {
         },
         "settings panel",
     );
+}
+
+/// Every descriptor a window row is built from, by schema key.
+fn schema_descriptors()
+-> std::collections::BTreeMap<String, Vec<focusforge_core::params::ParamDesc>> {
+    use focusforge_core::project::{ALIGN_PARAMS, FINISH_PARAMS, PREPARE_PARAMS, export};
+    use focusforge_core::registry::Family;
+    use focusforge_gui::{export_settings, function_registry::FunctionId, param_texts};
+
+    let mut schemas = std::collections::BTreeMap::new();
+    for algorithm in registry::algorithms() {
+        let key = match algorithm.family() {
+            Family::Stack => param_texts::stack(algorithm.id()),
+            Family::Align => param_texts::align(algorithm.id()),
+        };
+        schemas.insert(key, algorithm.params().to_vec());
+    }
+    schemas.insert(param_texts::PROJECT_PREPARE.into(), PREPARE_PARAMS.to_vec());
+    schemas.insert(param_texts::PROJECT_ALIGN.into(), ALIGN_PARAMS.to_vec());
+    schemas.insert(param_texts::PROJECT_FINISH.into(), FINISH_PARAMS.to_vec());
+    for format in export_settings::FORMATS {
+        schemas.insert(
+            param_texts::export(format.id()),
+            export::params_for(format).to_vec(),
+        );
+    }
+    schemas.insert(
+        param_texts::STEP_PLAN.into(),
+        focusforge_core::step_plan::PLAN_PARAMS.to_vec(),
+    );
+    for id in FunctionId::ALL {
+        schemas.insert(
+            param_texts::function(&id.to_string()),
+            id.entry().settings(),
+        );
+    }
+    schemas
+}
+
+/// Asserts that a row of `schema` shows its descriptor's help and that a row
+/// without a schema shows none; returns whether it shows a help.
+fn assert_row_help(
+    schemas: &std::collections::BTreeMap<String, Vec<focusforge_core::params::ParamDesc>>,
+    at: &str,
+    schema: &str,
+    id: &str,
+    help: &str,
+) -> bool {
+    if schema.is_empty() {
+        assert_eq!(help, "", "{at}: row `{id}` is no parameter");
+        return false;
+    }
+    let desc = schemas
+        .get(schema)
+        .and_then(|params| params.iter().find(|desc| desc.id == id))
+        .unwrap_or_else(|| panic!("{at}: no descriptor {schema} {id}"));
+    assert_eq!(help, desc.help, "{at}: {schema} {id}");
+    !help.is_empty()
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn settings_rows_carry_their_descriptors_help() {
+    use focusforge_core::project::export::ExportFormat;
+    use focusforge_gui::export_settings::{ExportChoice, FORMATS};
+    use focusforge_gui::function_registry::FunctionId;
+
+    let mut controller = AppController::new();
+    common::open_mantis64_tab(&mut controller, "settings_help", 2);
+    let schemas = schema_descriptors();
+    let mut helped = 0;
+
+    // Each stacking and alignment method, every `More` fold-out open.
+    let stack_ids: Vec<_> = registry::stack_algorithms()
+        .iter()
+        .map(|a| a.id().to_string())
+        .collect();
+    let align_ids: Vec<_> = registry::align_algorithms()
+        .iter()
+        .map(|a| a.id().to_string())
+        .collect();
+    assert!(
+        stack_ids.len() > 1 && align_ids.len() > 1,
+        "two methods each"
+    );
+    let pairs = (stack_ids.iter().map(|s| (s, &align_ids[0])))
+        .chain(align_ids.iter().map(|a| (&stack_ids[0], a)));
+    for (fuse, align) in pairs {
+        controller.set_fuse_algorithm(fuse);
+        controller.set_align_algorithm(align);
+        let closed = |rows: &[SettingsRow]| -> Vec<String> {
+            let open = |section: &str| {
+                rows.iter()
+                    .any(|row| row.kind == RowKind::MoreEnd && row.section == section)
+            };
+            rows.iter()
+                .filter(|row| row.kind == RowKind::More && !open(&row.section))
+                .map(|row| row.section.clone())
+                .collect()
+        };
+        for section in closed(&controller.settings_panel().rows) {
+            controller.toggle_section_more(&section);
+        }
+        assert!(closed(&controller.settings_panel().rows).is_empty());
+        let rows = controller.settings_panel().rows;
+        assert!(rows.iter().any(|row| row.kind == RowKind::MoreEnd));
+        for row in &rows {
+            let at = format!("panel {fuse} {align}");
+            helped += usize::from(assert_row_help(
+                &schemas,
+                &at,
+                &row.schema,
+                &row.id,
+                &row.help,
+            ));
+        }
+    }
+
+    // The export dialog's formats; DNG has no rows.
+    for format in FORMATS {
+        let choice = ExportChoice {
+            format,
+            ..ExportChoice::default()
+        };
+        let rows = choice.view(None).rows;
+        assert_eq!(rows.is_empty(), format == ExportFormat::Dng, "{format:?}");
+        for row in &rows {
+            let at = format!("export {format:?}");
+            helped += usize::from(assert_row_help(
+                &schemas,
+                &at,
+                &row.schema,
+                &row.id,
+                &row.help,
+            ));
+        }
+    }
+
+    // The flyout of each editor function.
+    for id in FunctionId::ALL {
+        let flyout = controller.function_flyout(id);
+        for row in &flyout.rows {
+            let at = format!("flyout {id}");
+            helped += usize::from(assert_row_help(
+                &schemas,
+                &at,
+                &flyout.schema,
+                &row.id,
+                &row.help,
+            ));
+        }
+    }
+
+    // The calculator's slots in both optics.
+    controller.toggle_calculator();
+    for optics in ["lens", "objective"] {
+        controller.calculator_set_optics(optics);
+        let view = controller.calculator_view();
+        assert_eq!(view.objective, optics == "objective");
+        assert!(assert_row_help(
+            &schemas,
+            optics,
+            focusforge_gui::param_texts::STEP_PLAN,
+            "optics",
+            &view.optics_help
+        ));
+        for (field, key) in view.fields.iter().zip(&view.field_params) {
+            let (Some(field), Some((schema, id))) = (field, key) else {
+                continue;
+            };
+            helped += usize::from(assert_row_help(&schemas, optics, schema, id, &field.help));
+        }
+    }
+    assert!(helped > 40, "{helped} rows with a help");
 }

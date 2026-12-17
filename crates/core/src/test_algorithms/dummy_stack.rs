@@ -30,6 +30,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
                 ParamValue::Float(1.0 / ctx.frame_count.max(1) as f64)
             })),
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -52,6 +53,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -68,6 +70,7 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             host_default: Some(std::sync::Arc::new(|facts: &crate::host::HostFacts| {
                 ParamValue::Int(facts.logical_cores() as i64)
             })),
+            enabled_by: None,
             stack_max: None,
         },
     ]

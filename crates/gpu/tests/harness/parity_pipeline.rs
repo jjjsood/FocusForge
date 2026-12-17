@@ -9,32 +9,43 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 
 use focusforge_core::algorithm::{
-    AlgorithmError, ReadBuf, ReadReq, StackAlgorithm, TileCtx, TileReader,
+    AlgorithmError, AlignAlgorithm, AlignContext, AlignOutcome, AlignStatus, ReadBuf, ReadReq,
+    StackAlgorithm, TileCtx, TileReader,
 };
-use focusforge_core::align::{Transform, WarpingReader};
+use focusforge_core::align::{Transform, TransformSlots, WarpingReader};
 use focusforge_core::equalize::GainReader;
 use focusforge_core::fuse::laplacian::{Laplacian, score_plane, score_radius};
 use focusforge_core::fuse::pyramid;
 use focusforge_core::fuse::{BackendFusionConsumer, FusionConsumer, FusionGeometry};
-use focusforge_core::gpu::TileBackend;
+use focusforge_core::gpu::{FuseMethod, TileBackend};
 use focusforge_core::io::{StripCompression, StripSpec, StripWriter, TiffStack};
-use focusforge_core::params::{ParamValue, ParamValues, StackContext};
+use focusforge_core::job::{JobControl, StageCache};
+use focusforge_core::params::{ParamDesc, ParamValue, ParamValues, StackContext};
+use focusforge_core::pipeline::{
+    AlignRequest, FuseOutcome, FuseOutput, FuseProduct, FuseReport, FuseRequest, StageObserver,
+};
 use focusforge_core::project::Project;
+use focusforge_core::registry;
+use focusforge_core::test_algorithms::Renamed;
 use focusforge_core::tile::{Rect, SampleFormat, Tile, TileScheduler, TileSchedulerOptions};
 use focusforge_core::timing::{enable_trace_accounting, timing_snapshot};
 use focusforge_core::zmap::ZMapReader;
+use focusforge_gpu::budget::{VramBudget, device_bytes_per_tile};
 use focusforge_gpu::fuse::{FusionPipelines, TileBatch, fuse_tile_gpu, select};
-use focusforge_gpu::harness::gpu_backend;
+use focusforge_gpu::harness::{GpuBackend, gpu_backend};
 use focusforge_gpu::pack::packed_len;
 use focusforge_gpu::stack_tile::warp_fuse_tile_gpu;
 use focusforge_gpu::transfer::{download_f32, readback_count, upload_f32};
 use focusforge_gpu::warp::{WarpPipelines, warp_tile_gpu};
 
 use crate::common::{
-    NEAR_TIE_REL, derived_tile_size, non_identity_transforms, open_stack, repeating_mantis,
-    worst_delta,
+    MantisF32, NEAR_TIE_REL, assert_matches_cpu_outside_near_ties, derived_tile_size,
+    non_identity_transforms, open_stack, repeating_mantis, worst_delta,
 };
 use crate::full_frame_render_identity::core_common;
 
@@ -311,13 +322,17 @@ fn run_gpu(
         },
     )
     .expect("create must succeed");
+    let slots = TransformSlots::from(transforms);
     let consumer = BackendFusionConsumer::new(
         backend,
         frames,
         (width, height),
-        transforms,
+        &slots,
         spp,
-        LEVELS,
+        FuseMethod::Laplacian {
+            levels: LEVELS,
+            range_projection: None,
+        },
         &sink,
     );
     scheduler.run(&consumer).expect("gpu run must succeed");
@@ -995,12 +1010,13 @@ impl ClassFigure {
 /// Every composite pixel more than 1 LSB apart, in exactly one class: a
 /// ±1 LSB-reachable near-tie at the first level that explains it, the warp's
 /// ±1 LSB tolerance carried through `collapse` from one or from two sources,
-/// or unexplained.
+/// reproduced by the CPU fuse of the GPU warp's samples, or unexplained.
 #[derive(Debug, Default)]
 struct DivergenceClasses {
     near_tie: Vec<ClassFigure>,
     warp_noise_single: ClassFigure,
     warp_noise_two_source: ClassFigure,
+    gpu_warp_samples: ClassFigure,
     unexplained: ClassFigure,
     /// Z-Map pixels that differ with no reachable near-tie at level 0.
     zmap_unproven: usize,
@@ -1019,10 +1035,11 @@ impl std::fmt::Display for DivergenceClasses {
         }
         write!(
             f,
-            "single-source warp noise: {}; two-source warp noise: {}; unexplained: {}; Z-Map \
-             pixels with no reachable near-tie: {}",
+            "single-source warp noise: {}; two-source warp noise: {}; GPU warp samples: {}; \
+             unexplained: {}; Z-Map pixels with no reachable near-tie: {}",
             figure(&self.warp_noise_single),
             figure(&self.warp_noise_two_source),
+            figure(&self.gpu_warp_samples),
             figure(&self.unexplained),
             self.zmap_unproven
         )
@@ -1037,12 +1054,16 @@ struct ComparedRegion<'a> {
     gpu: &'a [u16],
     cpu_zmap: &'a [u16],
     gpu_zmap: &'a [u16],
+    /// The CPU fuse of the GPU warp's samples, given only where every one of
+    /// them is within 1 LSB of the CPU warp's.
+    from_gpu_warp: Option<&'a [u16]>,
 }
 
 /// Classifies every pixel of `region` more than 1 LSB apart. Level 0 uses
 /// the GPU Z-Map; levels `1..levels` have no GPU winner read back, so they
 /// use the CPU's own winner/runner-up margin ([`top_two_frames`]). A pixel
-/// no level explains is tried as warp noise from one source, then two.
+/// no level explains is tried as warp noise from one source, then two, then
+/// against [`ComparedRegion::from_gpu_warp`].
 fn classify_composite_divergence(
     planes: &WarpedPlanes,
     region: &ComparedRegion,
@@ -1164,8 +1185,16 @@ fn classify_composite_divergence(
                          reachable_delta={combined_reach} mechanism={mechanism:?} \
                          explained={combined_found}"
                     );
+                    let reproduced = region.from_gpu_warp.is_some_and(|fused| {
+                        region.gpu[i * spp..(i + 1) * spp]
+                            .iter()
+                            .zip(&fused[i * spp..(i + 1) * spp])
+                            .all(|(&g, &f)| g.abs_diff(f) <= 1)
+                    });
                     if combined_found {
                         &mut classes.warp_noise_two_source
+                    } else if reproduced {
+                        &mut classes.gpu_warp_samples
                     } else {
                         &mut classes.unexplained
                     }
@@ -1224,6 +1253,7 @@ fn assert_gpu_matches_cpu_stack(label: &str, transforms: Vec<Transform>) -> Vec<
             gpu: &gpu_samples,
             cpu_zmap: &cpu_zmap,
             gpu_zmap: &gpu_zmap,
+            from_gpu_warp: None,
         },
     );
     println!("whole-pipeline composite parity: {classes}");
@@ -1297,6 +1327,157 @@ fn gpu_stack_matches_cpu_stack_with_uncovered_borders() {
     }
 }
 
+const CONE_LEVELS: u32 = 3;
+
+/// `(label, read rect, cone, transforms)`: a tile inside the frame, one at the
+/// top-left corner whose shift leaves an uncovered rim, one at the
+/// bottom-right corner whose cone touches the frame edges, each with a frame
+/// whose footprint lies outside the frame. Whole-pixel shifts, which both
+/// warps reproduce bit for bit, so the fused tiles differ only by the
+/// fusion's own parity.
+fn cone_tiles() -> [(&'static str, Rect, Rect, Vec<Transform>); 3] {
+    let transforms = |first: (f64, f64), second: (f64, f64)| {
+        vec![
+            Transform::identity(),
+            Transform::translation(first.0, first.1),
+            Transform::translation(second.0, second.1),
+            Transform::translation(2000.0, 0.0),
+        ]
+    };
+    [
+        (
+            "interior",
+            Rect::new(96, 96, 200, 200),
+            Rect::new(112, 112, 168, 168),
+            transforms((3.0, -2.0), (-5.0, 4.0)),
+        ),
+        (
+            "top-left corner",
+            Rect::new(0, 0, 200, 168),
+            Rect::new(0, 0, 184, 152),
+            transforms((-6.0, -4.0), (2.0, 3.0)),
+        ),
+        (
+            "bottom-right corner",
+            Rect::new(312, 344, 200, 168),
+            Rect::new(320, 352, 192, 160),
+            transforms((12.0, 3.0), (-4.0, -2.0)),
+        ),
+    ]
+}
+
+/// A warp-and-fuse tile whose frames are warped over a cone inside the read
+/// rect equals the CPU twin (`Laplacian` over a `WarpingReader` context that
+/// warps the same cone) for `u16` and `f32` frames, including cones that touch
+/// the frame edge, frames with uncovered borders and a frame wholly outside.
+#[test]
+fn gpu_cone_warp_matches_cpu_twin() {
+    if focusforge_gpu::device::shared_device_or_skip().is_none() {
+        return;
+    }
+    let backend = gpu_backend().expect("gpu backend");
+    let stack = open_stack();
+    let reader_f32 = MantisF32::open(30_000.0);
+    let (width, height) = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    let cfg = levels_cfg(CONE_LEVELS);
+    let samples = |rect: Rect| rect.width as usize * rect.height as usize * spp as usize;
+
+    for (label, rect, cone, transforms) in cone_tiles() {
+        let frame = (width, height);
+
+        let warping = WarpingReader::new(&stack, frame, spp, transforms.clone());
+        let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping).warp_within(cone);
+        let cpu = Laplacian.fuse(&ctx, &cfg).expect("cpu fuse");
+        let gpu = backend
+            .warp_fuse_tile(
+                &stack,
+                frame,
+                &TransformSlots::from(transforms.as_slice()),
+                rect,
+                cone,
+                spp,
+                FuseMethod::Laplacian {
+                    levels: CONE_LEVELS,
+                    range_projection: None,
+                },
+            )
+            .expect("gpu fuse");
+        let frames: Vec<Vec<u16>> = (0..transforms.len())
+            .map(|f| {
+                let mut out = vec![0u16; samples(rect)];
+                let req = ReadReq::plain(f, rect).warp_within(cone);
+                warping.read(req, ReadBuf::U16(&mut out)).expect("read");
+                out
+            })
+            .collect();
+        let frames: Vec<&[u16]> = frames.iter().map(Vec::as_slice).collect();
+        assert_matches_cpu_outside_near_ties(
+            &format!("{label} u16"),
+            &cpu,
+            &gpu,
+            &frames,
+            rect,
+            spp,
+            CONE_LEVELS,
+        );
+        let whole = backend
+            .warp_fuse_tile(
+                &stack,
+                frame,
+                &TransformSlots::from(transforms.as_slice()),
+                rect,
+                rect,
+                spp,
+                FuseMethod::Laplacian {
+                    levels: CONE_LEVELS,
+                    range_projection: None,
+                },
+            )
+            .expect("gpu fuse of the whole rect");
+        assert_ne!(
+            gpu.tile.samples, whole.tile.samples,
+            "{label}: the ring is not warped"
+        );
+
+        let warping = WarpingReader::new(&reader_f32, frame, spp, transforms.clone());
+        let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping).warp_within(cone);
+        let cpu = Laplacian.fuse_f32(&ctx, &cfg).expect("cpu f32 fuse");
+        let gpu = backend
+            .warp_fuse_tile_f32(
+                &reader_f32,
+                frame,
+                &TransformSlots::from(transforms.as_slice()),
+                rect,
+                cone,
+                spp,
+                FuseMethod::Laplacian {
+                    levels: CONE_LEVELS,
+                    range_projection: None,
+                },
+            )
+            .expect("gpu f32 fuse");
+        let frames: Vec<Vec<f32>> = (0..transforms.len())
+            .map(|f| {
+                let mut out = vec![0f32; samples(rect)];
+                let req = ReadReq::plain(f, rect).warp_within(cone);
+                warping.read(req, ReadBuf::F32(&mut out)).expect("read");
+                out
+            })
+            .collect();
+        let frames: Vec<&[f32]> = frames.iter().map(Vec::as_slice).collect();
+        assert_matches_cpu_outside_near_ties(
+            &format!("{label} f32"),
+            &cpu,
+            &gpu,
+            &frames,
+            rect,
+            spp,
+            CONE_LEVELS,
+        );
+    }
+}
+
 #[test]
 fn warp_to_fusion_never_reads_back() {
     let Some(_shared) = focusforge_gpu::device::shared_device_or_skip() else {
@@ -1317,7 +1498,18 @@ fn warp_to_fusion_never_reads_back() {
 
     let before = readback_count();
     let _out = backend
-        .warp_fuse_tile(&stack, (width, height), &transforms, rect, spp, 3)
+        .warp_fuse_tile(
+            &stack,
+            (width, height),
+            &TransformSlots::from(transforms.as_slice()),
+            rect,
+            rect,
+            spp,
+            FuseMethod::Laplacian {
+                levels: 3,
+                range_projection: None,
+            },
+        )
         .expect("warp_fuse_tile must succeed");
     let after = readback_count();
 
@@ -1389,6 +1581,53 @@ fn warp_noise_propagation_reachable_bounds_a_boundary_pixel() {
         "a 60000 LSB observed delta must not be reachable from a single ±1 LSB perturbation \
          (reached {large_reach})"
     );
+}
+
+/// A pixel no near-tie and no ±1 LSB probe explains counts as the GPU warp's
+/// own samples only where the CPU fuse of those samples reproduces the GPU
+/// value; anywhere else it stays unexplained.
+#[test]
+fn gpu_warp_samples_explain_only_the_pixels_they_reproduce() {
+    const SIDE: u32 = 64;
+    let pixels = (SIDE * SIDE) as usize;
+    // A textured frame against a flat one: no selection is near a tie.
+    let textured = (0..pixels)
+        .map(|p| 1000 + (p * 2654435761 % 40000) as u16)
+        .collect();
+    let planes = WarpedPlanes {
+        geom: CanvasGeom {
+            width: SIDE,
+            height: SIDE,
+            spp: 1,
+        },
+        rect: Rect::new(0, 0, SIDE, SIDE),
+        levels: 2,
+        frames: vec![textured, vec![20000; pixels]],
+        coverage: vec![None, None],
+    };
+    let cpu = vec![30000u16; pixels];
+    let zmap = vec![0u16; pixels];
+    let (reproduced, other) = (20 * SIDE as usize + 20, 40 * SIDE as usize + 40);
+    let mut gpu = cpu.clone();
+    gpu[reproduced] += 30000;
+    gpu[other] += 30000;
+    let mut from_gpu_warp = cpu.clone();
+    from_gpu_warp[reproduced] = gpu[reproduced] - 1;
+
+    let classes = classify_composite_divergence(
+        &planes,
+        &ComparedRegion {
+            rect: planes.rect,
+            cpu: &cpu,
+            gpu: &gpu,
+            cpu_zmap: &zmap,
+            gpu_zmap: &zmap,
+            from_gpu_warp: Some(&from_gpu_warp),
+        },
+    );
+    assert_eq!(classes.gpu_warp_samples.pixels, 1, "{classes}");
+    assert_eq!(classes.unexplained.pixels, 1, "{classes}");
+    assert_eq!(classes.unexplained.worst_at, other, "{classes}");
 }
 
 /// The near-tie and warp-noise probes rebuild one pixel at a time; each
@@ -1663,11 +1902,16 @@ fn fuse_tail_reads_back_once_per_tile() {
                     &fuse_pipelines,
                     &reader,
                     PROBE_FRAME,
-                    &transforms,
+                    &TransformSlots::from(transforms.as_slice()),
+                    PROBE_RECT,
                     PROBE_RECT,
                     spp,
-                    2,
+                    FuseMethod::Laplacian {
+                        levels: 2,
+                        range_projection: None,
+                    },
                     false,
+                    0,
                 )
                 .expect("u16 tile");
                 assert_eq!(tile.zmap.len() as u64, pixels);
@@ -1688,11 +1932,16 @@ fn fuse_tail_reads_back_once_per_tile() {
                     &fuse_pipelines,
                     &reader,
                     PROBE_FRAME,
-                    &transforms,
+                    &TransformSlots::from(transforms.as_slice()),
+                    PROBE_RECT,
                     PROBE_RECT,
                     spp,
-                    2,
+                    FuseMethod::Laplacian {
+                        levels: 2,
+                        range_projection: None,
+                    },
                     false,
+                    0,
                 )
                 .expect("f32 tile");
                 assert_eq!(tile.zmap.len() as u64, pixels);
@@ -1742,11 +1991,16 @@ fn tile_frames_reuse_one_host_read_buffer() {
         &fuse_pipelines,
         &u16_identity,
         PROBE_FRAME,
-        &identity,
+        &TransformSlots::from(identity.as_slice()),
+        PROBE_RECT,
         PROBE_RECT,
         3,
-        2,
+        FuseMethod::Laplacian {
+            levels: 2,
+            range_projection: None,
+        },
         false,
+        0,
     )
     .expect("identity u16 tile");
     let f32_identity = ProbeReader::new(SampleFormat::F32, 3);
@@ -1756,11 +2010,16 @@ fn tile_frames_reuse_one_host_read_buffer() {
         &fuse_pipelines,
         &f32_identity,
         PROBE_FRAME,
-        &identity,
+        &TransformSlots::from(identity.as_slice()),
+        PROBE_RECT,
         PROBE_RECT,
         3,
-        2,
+        FuseMethod::Laplacian {
+            levels: 2,
+            range_projection: None,
+        },
         false,
+        0,
     )
     .expect("identity f32 tile");
     let direct = ProbeReader::new(SampleFormat::U16, 3);
@@ -2016,11 +2275,16 @@ fn reference_stack_crop_divergence_is_classified() {
             &fuse_pipelines,
             &gained,
             frame,
-            &transforms,
+            &TransformSlots::from(transforms.as_slice()),
+            read,
             read,
             spp,
-            levels,
+            FuseMethod::Laplacian {
+                levels,
+                range_projection: None,
+            },
             false,
+            0,
         )
         .expect("gpu warp and fuse of the crop");
         let (a_crop, b_crop, c_crop) = (
@@ -2044,6 +2308,7 @@ fn reference_stack_crop_divergence_is_classified() {
         // The GPU warp's coverage as the fused GPU run passes it: a mask only
         // where some pixel is uncovered.
         let mut gpu_coverage = Vec::with_capacity(frame_count);
+        let mut gpu_warped = Vec::with_capacity(frame_count);
         let (warp_worst, warp_over) = (0..frame_count)
             .map(|f| {
                 let warped = warp_tile_gpu(
@@ -2059,7 +2324,9 @@ fn reference_stack_crop_divergence_is_classified() {
                 .expect("gpu warp of the crop");
                 let covered = warped.covered;
                 gpu_coverage.push(covered.contains(&false).then_some(covered));
-                delta_figure(&warped.tile.samples, &planes.frames[f])
+                let figure = delta_figure(&warped.tile.samples, &planes.frames[f]);
+                gpu_warped.push(warped.tile);
+                figure
             })
             .fold((0, 0), |(worst, over), (w, o)| (worst.max(w), over + o));
         let pixel_count = (read.width * read.height) as usize;
@@ -2091,6 +2358,14 @@ fn reference_stack_crop_divergence_is_classified() {
             )
             .expect("cpu fuse of the crop with the gpu warp's masks");
         drop(tiles);
+        let d = Laplacian
+            .fuse(
+                &TileCtx::new(read, &gpu_warped).with_coverage(&gpu_coverage),
+                &levels_cfg(levels),
+            )
+            .expect("cpu fuse of the crop on the gpu warp's samples");
+        drop(gpu_warped);
+        let d_crop = cut(&d.tile.samples, spp);
         let b_gpu_masks = fuse_tile_gpu(
             shared,
             &warping,
@@ -2126,6 +2401,7 @@ fn reference_stack_crop_divergence_is_classified() {
             ("A-A'", &a_crop, &a2_crop),
             ("B-B'", &b_crop, &b2_crop),
             ("B'-C", &b2_crop, &c_crop),
+            ("D-C", &d_crop, &c_crop),
         ]
         .iter()
         .map(|(name, x, y)| {
@@ -2138,7 +2414,7 @@ fn reference_stack_crop_divergence_is_classified() {
             "crop {n} eligibility: {uncovered_frames} frame(s) with uncovered pixels; CPU against \
              GPU warp coverage differs in {} frame(s) {coverage_diffs:?}; A-B z-map {zmap_ab} \
              px differ, level-0 score max |delta| {score_ab:e}; masks matrix (' = GPU warp \
-             masks): {matrix}",
+             masks, D = CPU fuse of the GPU warp's samples): {matrix}",
             coverage_diffs.len()
         );
         let scores = score_figures(shared, &fuse_pipelines, &planes)
@@ -2160,6 +2436,7 @@ fn reference_stack_crop_divergence_is_classified() {
                 gpu: &c_crop,
                 cpu_zmap: &a_zmap,
                 gpu_zmap: &c_zmap,
+                from_gpu_warp: (warp_worst <= 1).then_some(&d_crop[..]),
             },
         );
         println!(
@@ -2192,6 +2469,416 @@ fn reference_stack_crop_divergence_is_classified() {
     );
     assert_eq!(
         unexplained, 0,
-        "composite pixels more than 1 LSB apart that no near-tie or warp noise explains"
+        "composite pixels more than 1 LSB apart that no near-tie, warp noise or GPU warp sample \
+         explains"
+    );
+}
+
+/// A Laplacian pyramid shallow enough for a 256 px tile to hold its margin.
+const OVERLAP_LEVELS: u32 = 3;
+
+/// `pyramidal-ecc`'s schema with a fractional translation per frame, so the
+/// warp resamples. The last frame registers only once the fuse job is
+/// running, which makes tiles read the other frames' transforms first.
+struct HeldAlign {
+    control: Arc<JobControl>,
+    last: usize,
+    held_while_running: AtomicBool,
+}
+
+impl AlignAlgorithm for HeldAlign {
+    fn id(&self) -> &str {
+        "held-align"
+    }
+
+    fn display_name(&self) -> &str {
+        "Held Align"
+    }
+
+    fn params(&self) -> &[ParamDesc] {
+        registry::find_align("pyramidal-ecc")
+            .expect("pyramidal-ecc is registered")
+            .params()
+    }
+
+    fn align_frame(
+        &self,
+        _ctx: &AlignContext<'_>,
+        frame: usize,
+        _cfg: &ParamValues,
+    ) -> Result<AlignOutcome, AlgorithmError> {
+        if frame == self.last {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.control.progress().unit_total == 0 {
+                if Instant::now() > deadline {
+                    return Err(AlgorithmError::Failed {
+                        algorithm: "held-align".to_string(),
+                        detail: "the fuse job did not start while the alignment was held"
+                            .to_string(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.held_while_running.store(true, Ordering::SeqCst);
+        }
+        Ok(AlignOutcome {
+            transform: Transform::translation(0.5 + 0.25 * (frame % 4) as f64, 0.0),
+            status: AlignStatus::Converged,
+            iterations: 1,
+            residual: 1.0,
+        })
+    }
+}
+
+struct Quiet;
+impl StageObserver for Quiet {}
+
+/// One finished run: its report with the held composite and Z-Map read back.
+struct HeldFuse {
+    report: FuseReport,
+    composite: Vec<u16>,
+    zmap: Vec<u16>,
+}
+
+fn fuse_held_through_pipeline(
+    request: &FuseRequest,
+    cache: &StageCache,
+    control: Arc<JobControl>,
+) -> HeldFuse {
+    let FuseOutcome::Completed(report) =
+        focusforge_core::pipeline::run(request, &Quiet, control, Some(cache))
+            .expect("the run completes")
+    else {
+        panic!("the run was cancelled");
+    };
+    let FuseProduct::Held(held) = &report.product else {
+        panic!("a hold request must report a held checkpoint");
+    };
+    let (composite, ..) = read_composite(&held.composite);
+    let zmap = read_zmap(&held.zmap);
+    HeldFuse {
+        report: *report,
+        composite,
+        zmap,
+    }
+}
+
+fn transforms_of(run: &HeldFuse) -> Vec<Transform> {
+    let aligned = run.report.align.as_ref().expect("the run aligned");
+    aligned
+        .alignment
+        .frames
+        .iter()
+        .map(|f| f.transform)
+        .collect()
+}
+
+/// A GPU fuse whose job starts during the alignment equals the GPU fuse over the finished
+/// alignment and stays within 1 LSB of the CPU twin outside proven near-ties. Another id starts
+/// the job early; its device tiles still wait for every transform.
+#[test]
+fn overlapped_alignment_gpu_fuse_matches_sequential() {
+    if focusforge_gpu::device::shared_device_or_skip().is_none() {
+        return;
+    }
+    let backend = gpu_backend().expect("gpu backend");
+    let mut frames: Vec<PathBuf> =
+        std::fs::read_dir(crate::common::mantis_512_dir().join("frames"))
+            .expect("the fixture's frames directory exists")
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+    frames.sort();
+    frames.truncate(6);
+    let stack = TiffStack::open_files(&frames).expect("the frames open");
+    let (width, height) = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+
+    for method in ["laplacian", "weighted-average"] {
+        let root = tmp_path(&format!("overlap_gpu_{method}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let control = JobControl::new();
+        let align: &'static HeldAlign = Box::leak(Box::new(HeldAlign {
+            control: Arc::clone(&control),
+            last: frames.len() - 1,
+            held_while_running: AtomicBool::new(false),
+        }));
+        let mut explicit = ParamValues::new();
+        if method == "laplacian" {
+            explicit.insert(
+                "levels".to_string(),
+                ParamValue::Int(i64::from(OVERLAP_LEVELS)),
+            );
+        }
+        let mut align_values = ParamValues::new();
+        align_values.insert(
+            "reference-policy".to_string(),
+            ParamValue::Enum("anchor".to_string()),
+        );
+        align_values.insert(
+            "reference-frame".to_string(),
+            ParamValue::Enum("first".to_string()),
+        );
+        let mut request = FuseRequest {
+            frames: frames.clone(),
+            output: FuseOutput::Hold(root.join("overlapped")),
+            scratch_root: root.join("scratch"),
+            staging_key: format!("overlap_gpu_{method}"),
+            algorithm: Renamed::new(
+                "overlapped-probe",
+                registry::find_stack(method).expect("the method is registered"),
+            ),
+            explicit,
+            align: Some(AlignRequest {
+                algorithm: align,
+                explicit: align_values,
+                lax: false,
+            }),
+            crop: false,
+            equalize: None,
+            defects: None,
+            // Below the 512 px frame, so the job holds several tiles for the
+            // last transform.
+            tile_size: Some(256),
+            max_host_memory: None,
+            backend: Some(backend),
+            align_backend: None,
+            resume: false,
+            cache: true,
+            poll: Duration::from_millis(5),
+            free_space: None,
+            raw_precision: Default::default(),
+        };
+        let cache = StageCache::open(&request.scratch_root).expect("the stage cache opens");
+
+        let overlapped = fuse_held_through_pipeline(&request, &cache, Arc::clone(&control));
+        assert_eq!(overlapped.report.align_source, "computed", "{method}");
+        assert!(
+            align.held_while_running.load(Ordering::SeqCst),
+            "{method}: the fuse job ran while the last frame was unregistered"
+        );
+        assert!(overlapped.report.tiles > 1, "{method}: several tiles");
+        assert!(
+            overlapped.report.device_tiles > 0 && overlapped.report.gpu_fallback.is_none(),
+            "{method}: the device fused the tiles: {:?}",
+            overlapped.report.gpu_fallback
+        );
+
+        // The sequential run: the cached alignment, then the fuse.
+        request.output = FuseOutput::Hold(root.join("sequential"));
+        let sequential = fuse_held_through_pipeline(&request, &cache, JobControl::new());
+        assert_eq!(sequential.report.align_source, "cached", "{method}");
+        assert!(
+            sequential.report.device_tiles > 0 && sequential.report.gpu_fallback.is_none(),
+            "{method}: the device fused the tiles: {:?}",
+            sequential.report.gpu_fallback
+        );
+        assert!(
+            overlapped.composite == sequential.composite,
+            "{method}: composite differs from the sequential GPU fuse"
+        );
+        assert!(
+            overlapped.zmap == sequential.zmap,
+            "{method}: Z-Map differs from the sequential GPU fuse"
+        );
+        let transforms = transforms_of(&overlapped);
+        assert_eq!(
+            transforms
+                .iter()
+                .map(|t| t.m.map(|row| row.map(f64::to_bits)))
+                .collect::<Vec<_>>(),
+            transforms_of(&sequential)
+                .iter()
+                .map(|t| t.m.map(|row| row.map(f64::to_bits)))
+                .collect::<Vec<_>>(),
+            "{method}: stored transforms"
+        );
+
+        // The CPU twin over the same alignment.
+        request.output = FuseOutput::Hold(root.join("cpu"));
+        request.backend = None;
+        let cpu = fuse_held_through_pipeline(&request, &cache, JobControl::new());
+        assert_eq!(cpu.report.align_source, "cached", "{method}");
+        if method == "laplacian" {
+            let reader = WarpingReader::new(&stack, (width, height), spp, transforms);
+            let canvas = Rect::new(0, 0, width, height);
+            let planes = WarpedPlanes::read(&reader, frames.len(), canvas, spp, OVERLAP_LEVELS);
+            let classes = classify_composite_divergence(
+                &planes,
+                &ComparedRegion {
+                    rect: canvas,
+                    cpu: &cpu.composite,
+                    gpu: &overlapped.composite,
+                    cpu_zmap: &cpu.zmap,
+                    gpu_zmap: &overlapped.zmap,
+                    from_gpu_warp: None,
+                },
+            );
+            assert_eq!(
+                classes.zmap_unproven, 0,
+                "{method}: Z-Map pixels differ from the CPU twin where no near-tie is reachable"
+            );
+            assert!(
+                classes.unexplained.worst <= 1,
+                "{method}: composite beyond 1 LSB of the CPU twin at a pixel no near-tie or warp \
+                 noise explains: worst {} at {}",
+                classes.unexplained.worst,
+                classes.unexplained.worst_at
+            );
+        } else {
+            let (worst, over) = delta_figure(&overlapped.composite, &cpu.composite);
+            assert_eq!(
+                over, 0,
+                "{method}: {over} composite samples more than 1 LSB from the CPU twin (worst {worst})"
+            );
+        }
+    }
+}
+
+/// An alignment that takes the whole device budget for each frame, as an ECC
+/// session does, once the fuse job has had time to start its tiles.
+struct BudgetedAlign {
+    control: Arc<JobControl>,
+    budget: Arc<VramBudget>,
+    settled: Once,
+}
+
+impl AlignAlgorithm for BudgetedAlign {
+    fn id(&self) -> &str {
+        "budgeted-align"
+    }
+
+    fn display_name(&self) -> &str {
+        "Budgeted Align"
+    }
+
+    fn params(&self) -> &[ParamDesc] {
+        registry::find_align("pyramidal-ecc")
+            .expect("pyramidal-ecc is registered")
+            .params()
+    }
+
+    fn align_frame(
+        &self,
+        _ctx: &AlignContext<'_>,
+        frame: usize,
+        _cfg: &ParamValues,
+    ) -> Result<AlignOutcome, AlgorithmError> {
+        self.settled.call_once(|| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.control.progress().unit_total == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let _session = self.budget.acquire_owned(self.budget.max_bytes());
+        Ok(AlignOutcome {
+            transform: Transform::translation(0.5 + 0.25 * (frame % 4) as f64, 0.0),
+            status: AlignStatus::Converged,
+            iterations: 1,
+            residual: 1.0,
+        })
+    }
+}
+
+/// Tiles of an overlapped GPU fuse never hold device budget while they wait
+/// for a transform: an alignment that needs the same budget finishes, and the
+/// run with it, instead of every party waiting on another.
+///
+/// Under another id the fuse job starts early; each tile waits for every
+/// transform before it takes its permit.
+#[test]
+fn overlapped_gpu_fuse_leaves_the_budget_to_the_alignment() {
+    if focusforge_gpu::device::shared_device_or_skip().is_none() {
+        return;
+    }
+    let mut frames: Vec<PathBuf> =
+        std::fs::read_dir(crate::common::mantis_512_dir().join("frames"))
+            .expect("the fixture's frames directory exists")
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+    frames.sort();
+    frames.truncate(6);
+    let one_tile = device_bytes_per_tile(512, 512, 3, OVERLAP_LEVELS, true, SampleFormat::U16);
+    let backend: &'static GpuBackend = Box::leak(Box::new(
+        GpuBackend::with_max_device_bytes(one_tile).expect("a backend over the device"),
+    ));
+    let control = JobControl::new();
+    let align: &'static BudgetedAlign = Box::leak(Box::new(BudgetedAlign {
+        control: Arc::clone(&control),
+        budget: backend.budget_handle(),
+        settled: Once::new(),
+    }));
+    let root = tmp_path("overlap_gpu_budget");
+    let _ = std::fs::remove_dir_all(&root);
+    let mut explicit = ParamValues::new();
+    explicit.insert(
+        "levels".to_string(),
+        ParamValue::Int(i64::from(OVERLAP_LEVELS)),
+    );
+    let mut align_values = ParamValues::new();
+    align_values.insert(
+        "reference-policy".to_string(),
+        ParamValue::Enum("anchor".to_string()),
+    );
+    align_values.insert(
+        "reference-frame".to_string(),
+        ParamValue::Enum("first".to_string()),
+    );
+    let request = FuseRequest {
+        frames,
+        output: FuseOutput::Hold(root.join("held")),
+        scratch_root: root.join("scratch"),
+        staging_key: "overlap_gpu_budget".to_string(),
+        algorithm: Renamed::new(
+            "overlapped-probe",
+            registry::find_stack("laplacian").expect("laplacian is registered"),
+        ),
+        explicit,
+        align: Some(AlignRequest {
+            algorithm: align,
+            explicit: align_values,
+            lax: false,
+        }),
+        crop: false,
+        equalize: None,
+        defects: None,
+        // Below the 512 px frame, so several tiles wait for transforms.
+        tile_size: Some(256),
+        max_host_memory: None,
+        backend: Some(backend),
+        align_backend: None,
+        resume: false,
+        cache: true,
+        poll: Duration::from_millis(5),
+        free_space: None,
+        raw_precision: Default::default(),
+    };
+    let cache = StageCache::open(&request.scratch_root).expect("the stage cache opens");
+
+    let (done, finished) = std::sync::mpsc::channel();
+    let run_control = Arc::clone(&control);
+    std::thread::spawn(move || {
+        let outcome = focusforge_core::pipeline::run(&request, &Quiet, run_control, Some(&cache));
+        let _ = done.send(outcome.map(|outcome| match outcome {
+            FuseOutcome::Completed(report) => Some(report),
+            _ => None,
+        }));
+    });
+    let Ok(outcome) = finished.recv_timeout(Duration::from_secs(60)) else {
+        control.cancel();
+        panic!(
+            "the overlapped run did not finish: fuse tiles and the alignment wait on each other"
+        );
+    };
+    let report = outcome
+        .expect("the run completes")
+        .expect("the run was not cancelled");
+    assert_eq!(report.align_source, "computed");
+    assert!(
+        report.device_tiles > 0 && report.gpu_fallback.is_none(),
+        "the device fused the tiles: {:?}",
+        report.gpu_fallback
     );
 }

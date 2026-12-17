@@ -52,6 +52,7 @@ pub mod laplacian;
 pub mod live;
 pub mod metrics;
 pub mod pyramid;
+pub mod range_projection;
 pub(crate) mod sharpness;
 #[cfg(test)]
 mod test_support;

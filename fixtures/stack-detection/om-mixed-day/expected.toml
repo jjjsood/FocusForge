@@ -1,0 +1,59 @@
+[[group]]
+files = ["P5140001.tif", "P5140002.tif", "P5140003.tif", "P5140004.tif", "P5140005.tif", "P5140006.tif", "P5140007.tif", "P5140008.tif", "P5140009.tif", "P5140010.tif", "P5140011.tif", "P5140012.tif", "P5140013.tif", "P5140014.tif", "P5140015.tif"]
+reason = "directory"
+confidence = "confident"
+kind = "focus-bracket"
+
+[[group]]
+files = ["P5140016.tif", "P5140017.tif", "P5140018.tif", "P5140019.tif", "P5140020.tif", "P5140021.tif", "P5140022.tif", "P5140023.tif", "P5140024.tif", "P5140025.tif", "P5140026.tif", "P5140027.tif", "P5140028.tif", "P5140029.tif", "P5140030.tif"]
+reason = "camera-sequence"
+confidence = "confident"
+kind = "focus-bracket"
+
+[[group]]
+files = ["P5140031.tif", "P5140032.tif", "P5140033.tif", "P5140034.tif", "P5140035.tif", "P5140036.tif", "P5140037.tif", "P5140038.tif", "P5140039.tif", "P5140040.tif", "P5140041.tif", "P5140042.tif", "P5140043.tif", "P5140044.tif", "P5140045.tif", "P5140046.tif", "P5140047.tif", "P5140048.tif", "P5140049.tif", "P5140050.tif"]
+reason = "camera-sequence"
+confidence = "confident"
+kind = "burst"
+
+[[group]]
+files = ["P5140051.tif", "P5140052.tif", "P5140053.tif", "P5140054.tif", "P5140055.tif", "P5140056.tif", "P5140057.tif", "P5140058.tif", "P5140059.tif", "P5140060.tif"]
+reason = "camera-sequence"
+confidence = "confident"
+kind = "focus-bracket"
+
+[[group]]
+files = ["P5140061.tif", "P5140062.tif", "P5140063.tif", "P5140064.tif", "P5140065.tif", "P5140066.tif", "P5140067.tif", "P5140068.tif", "P5140069.tif", "P5140070.tif", "P5140071.tif", "P5140072.tif", "P5140073.tif", "P5140074.tif", "P5140075.tif", "P5140076.tif", "P5140077.tif", "P5140078.tif", "P5140079.tif", "P5140080.tif"]
+reason = "camera-sequence"
+confidence = "confident"
+kind = "pro-capture"
+
+[[group]]
+files = ["P5140081.tif", "P5140082.tif", "P5140083.tif", "P5140084.tif", "P5140085.tif", "P5140086.tif", "P5140087.tif", "P5140088.tif", "P5140089.tif", "P5140090.tif", "P5140091.tif", "P5140092.tif", "P5140093.tif", "P5140094.tif", "P5140095.tif", "P5140096.tif", "P5140097.tif", "P5140098.tif", "P5140099.tif", "P5140100.tif"]
+reason = "camera-sequence"
+confidence = "confident"
+kind = "pro-capture"
+
+[[group]]
+files = ["P5140101.tif", "P5140102.tif", "P5140103.tif", "P5140104.tif", "P5140105.tif", "P5140106.tif", "P5140107.tif", "P5140108.tif", "P5140109.tif", "P5140110.tif", "P5140111.tif", "P5140112.tif", "P5140113.tif", "P5140114.tif", "P5140115.tif"]
+reason = "camera-sequence"
+confidence = "confident"
+kind = "focus-bracket"
+
+[[group]]
+files = ["P5140120.tif", "P5140121.tif", "P5140122.tif", "P5140123.tif", "P5140124.tif", "P5140125.tif", "P5140126.tif", "P5140127.tif", "P5140128.tif", "P5140129.tif"]
+reason = "rhythm"
+confidence = "likely"
+kind = "manual"
+
+[[group]]
+files = ["P5140116.tif"]
+reason = "composite"
+confidence = "confident"
+kind = "composite"
+
+[[group]]
+files = ["P5140117.tif", "P5140118.tif", "P5140119.tif"]
+reason = "singles"
+confidence = "likely"
+kind = "singles"

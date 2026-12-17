@@ -9,12 +9,13 @@
 //! this hook be exercised end to end with a stub backend in the default,
 //! GPU-free gate.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::algorithm::{AlgorithmError, TileCtx, TileReader};
-use crate::align::{Transform, WarpingReader};
+use crate::align::{TransformSlots, WarpingReader};
 use crate::fuse::FusionConsumer;
-use crate::gpu::TileBackend;
+use crate::gpu::{FuseMethod, TileBackend};
 use crate::tile::{SampleFormat, TileConsumer, TileJob};
 
 /// Joins a [`TileBackend`] to a [`FusionConsumer`] sink: `consume` calls
@@ -24,18 +25,23 @@ use crate::tile::{SampleFormat, TileConsumer, TileJob};
 ///
 /// A tile whose backend reports its device lost is finished on the host
 /// instead, through [`WarpingReader`] and the sink's own
-/// [`TileConsumer::consume`], and counts in [`Self::fallback_tiles`].
+/// [`TileConsumer::consume`], and counts in [`Self::fallback_tiles`]. A tile
+/// the backend answers with [`AlgorithmError::HostRequired`] is finished the
+/// same way and is not counted: the device is still healthy. A tile the
+/// backend refuses with [`AlgorithmError::DeviceOutOfMemory`] is finished on
+/// the host and counted like a lost one, and so is every later tile.
 pub struct BackendFusionConsumer<'a> {
     backend: &'a dyn TileBackend,
     reader: &'a dyn TileReader,
     frame: (u32, u32),
-    transforms: Vec<Transform>,
+    transforms: &'a TransformSlots,
     samples_per_pixel: u32,
-    levels: u32,
+    method: FuseMethod,
     sink: &'a FusionConsumer,
     fallback_tiles: AtomicUsize,
     first_host_tile: AtomicUsize,
     device_tiles: AtomicUsize,
+    out_of_memory: OnceLock<String>,
 }
 
 impl<'a> BackendFusionConsumer<'a> {
@@ -43,9 +49,9 @@ impl<'a> BackendFusionConsumer<'a> {
         backend: &'a dyn TileBackend,
         reader: &'a dyn TileReader,
         frame: (u32, u32),
-        transforms: Vec<Transform>,
+        transforms: &'a TransformSlots,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
         sink: &'a FusionConsumer,
     ) -> Self {
         BackendFusionConsumer {
@@ -54,11 +60,12 @@ impl<'a> BackendFusionConsumer<'a> {
             frame,
             transforms,
             samples_per_pixel,
-            levels,
+            method,
             sink,
             fallback_tiles: AtomicUsize::new(0),
             first_host_tile: AtomicUsize::new(usize::MAX),
             device_tiles: AtomicUsize::new(0),
+            out_of_memory: OnceLock::new(),
         }
     }
 
@@ -80,6 +87,12 @@ impl<'a> BackendFusionConsumer<'a> {
         }
     }
 
+    /// The detail of the allocation refusal that sent the rest of the run to
+    /// the host, or `None` when the backend never ran out of memory.
+    pub fn out_of_memory(&self) -> Option<&str> {
+        self.out_of_memory.get().map(String::as_str)
+    }
+
     /// How many tiles the backend fused.
     pub fn device_tiles(&self) -> usize {
         self.device_tiles.load(Ordering::Relaxed)
@@ -94,24 +107,31 @@ impl<'a> BackendFusionConsumer<'a> {
     ///
     /// The context reads through a coverage [`TileReader::read`], so
     /// the sink sees the coverage a warp leaves.
-    fn consume_on_host(&self, job: &TileJob<'_>) -> Result<(), AlgorithmError> {
-        let warping = WarpingReader::new(
+    fn finish_on_host(&self, job: &TileJob<'_>) -> Result<(), AlgorithmError> {
+        let warping = WarpingReader::published(
             self.reader,
             self.frame,
             self.samples_per_pixel,
-            self.transforms.clone(),
+            self.transforms,
         );
-        self.fallback_tiles.fetch_add(1, Ordering::Relaxed);
-        self.first_host_tile
-            .fetch_min(job.tile().index(), Ordering::Relaxed);
         let ctx = TileCtx::on_demand(
             job.read_rect(),
             self.transforms.len(),
             self.samples_per_pixel,
             &warping,
-        );
+        )
+        .warp_within(job.tile().cone());
         self.sink
             .consume(&TileJob::new(job.tile(), ctx, job.scratch()))
+    }
+
+    /// [`Self::finish_on_host`] for a tile the device cannot take any more,
+    /// which counts in [`Self::fallback_tiles`].
+    fn consume_on_host(&self, job: &TileJob<'_>) -> Result<(), AlgorithmError> {
+        self.fallback_tiles.fetch_add(1, Ordering::Relaxed);
+        self.first_host_tile
+            .fetch_min(job.tile().index(), Ordering::Relaxed);
+        self.finish_on_host(job)
     }
 }
 
@@ -119,10 +139,17 @@ impl BackendFusionConsumer<'_> {
     /// The device is re-checked on every error, whatever its shape: the first
     /// call after a loss can fail anywhere between allocating a buffer and
     /// reading the result back. An error raised while the device is still
-    /// healthy is a genuine failure and propagates.
+    /// healthy is a genuine failure and propagates, except a tile the device
+    /// reports it cannot reproduce, which the host finishes.
     fn backend_failed(&self, job: &TileJob<'_>, err: AlgorithmError) -> Result<(), AlgorithmError> {
         if self.backend.device_lost() {
             self.consume_on_host(job)
+        } else if let AlgorithmError::DeviceOutOfMemory { detail } = err {
+            tracing::warn!(%detail, "device out of memory at one tile in flight; the host finishes the remaining tiles");
+            let _ = self.out_of_memory.set(detail);
+            self.consume_on_host(job)
+        } else if matches!(err, AlgorithmError::HostRequired { .. }) {
+            self.finish_on_host(job)
         } else {
             Err(err)
         }
@@ -131,17 +158,18 @@ impl BackendFusionConsumer<'_> {
 
 impl TileConsumer for BackendFusionConsumer<'_> {
     fn consume(&self, job: &TileJob<'_>) -> Result<(), AlgorithmError> {
-        if self.backend.device_lost() {
+        if self.backend.device_lost() || self.out_of_memory.get().is_some() {
             return self.consume_on_host(job);
         }
         match self.sink.format() {
             SampleFormat::U16 => match self.backend.warp_fuse_tile(
                 self.reader,
                 self.frame,
-                &self.transforms,
+                self.transforms,
                 job.read_rect(),
+                job.tile().cone(),
                 self.samples_per_pixel,
-                self.levels,
+                self.method,
             ) {
                 Ok(output) => {
                     self.device_tiles.fetch_add(1, Ordering::Relaxed);
@@ -152,10 +180,11 @@ impl TileConsumer for BackendFusionConsumer<'_> {
             SampleFormat::F32 => match self.backend.warp_fuse_tile_f32(
                 self.reader,
                 self.frame,
-                &self.transforms,
+                self.transforms,
                 job.read_rect(),
+                job.tile().cone(),
                 self.samples_per_pixel,
-                self.levels,
+                self.method,
             ) {
                 Ok(output) => {
                     self.device_tiles.fetch_add(1, Ordering::Relaxed);
@@ -177,5 +206,216 @@ impl TileConsumer for BackendFusionConsumer<'_> {
     /// file would stay open on the backend path.
     fn abort(&self) {
         self.sink.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algorithm::{StackAlgorithm, TileOutput};
+    use crate::align::{AlignError, Transform, warp::WarpedTile};
+    use crate::fuse::{FusionGeometry, laplacian::Laplacian};
+    use crate::gpu::BackendInfo;
+    use crate::io::MemStack;
+    use crate::params::{ParamValue, ParamValues, StackContext};
+    use crate::tile::{Rect, TileScheduler, TileSchedulerOptions};
+    use std::sync::atomic::AtomicBool;
+
+    /// What the stub does after it served `healthy` tiles.
+    #[derive(Clone, Copy)]
+    enum Then {
+        RunOutOfMemory,
+        LoseTheDevice,
+        RequireTheHost,
+    }
+
+    /// Fuses on the host for its first `healthy` calls, then answers `then`.
+    struct StubBackend {
+        calls: AtomicUsize,
+        healthy: usize,
+        then: Then,
+        lost: AtomicBool,
+    }
+
+    impl TileBackend for StubBackend {
+        fn info(&self) -> BackendInfo {
+            BackendInfo {
+                name: "stub".into(),
+                backend: "stub".into(),
+                driver: "stub".into(),
+                driver_info: "stub".into(),
+            }
+        }
+
+        fn warp_tile(
+            &self,
+            _reader: &dyn TileReader,
+            _frame_index: usize,
+            _frame: (u32, u32),
+            _samples_per_pixel: u32,
+            _dst: Rect,
+            _transform: &Transform,
+        ) -> Result<WarpedTile, AlignError> {
+            unimplemented!("the consumer fuses through warp_fuse_tile")
+        }
+
+        fn device_lost(&self) -> bool {
+            self.lost.load(Ordering::SeqCst)
+        }
+
+        fn warp_fuse_tile(
+            &self,
+            reader: &dyn TileReader,
+            frame: (u32, u32),
+            transforms: &TransformSlots,
+            rect: Rect,
+            _cone: Rect,
+            samples_per_pixel: u32,
+            _method: FuseMethod,
+        ) -> Result<TileOutput, AlgorithmError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) >= self.healthy {
+                return Err(match self.then {
+                    Then::RunOutOfMemory => AlgorithmError::DeviceOutOfMemory {
+                        detail: "stub refusal".to_string(),
+                    },
+                    Then::LoseTheDevice => {
+                        self.lost.store(true, Ordering::SeqCst);
+                        AlgorithmError::BackendLost {
+                            detail: "stub loss".to_string(),
+                        }
+                    }
+                    Then::RequireTheHost => AlgorithmError::HostRequired {
+                        reason: "stub".to_string(),
+                    },
+                });
+            }
+            let warping = WarpingReader::published(reader, frame, samples_per_pixel, transforms);
+            let ctx = TileCtx::on_demand(rect, transforms.len(), samples_per_pixel, &warping);
+            let mut values = ParamValues::new();
+            values.insert("levels".to_string(), ParamValue::Int(2));
+            Laplacian.fuse(&ctx, &values)
+        }
+    }
+
+    struct Counters {
+        planned: usize,
+        device: usize,
+        host: usize,
+        first_host: Option<usize>,
+        out_of_memory: Option<String>,
+    }
+
+    /// Runs a ragged 300 x 180 plan of 112 px tiles over `backend`.
+    fn run(backend: &StubBackend) -> Counters {
+        let (width, height, frames) = (300u32, 180u32, 2usize);
+        let stack = MemStack::new(
+            width,
+            height,
+            1,
+            (0..frames)
+                .map(|f| {
+                    (0..width * height)
+                        .map(|i| ((i * 37 + f as u32 * 11) % 60_000) as u16)
+                        .collect()
+                })
+                .collect(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut values = ParamValues::new();
+        values.insert("levels".to_string(), ParamValue::Int(2));
+        let mut options = TileSchedulerOptions::new(dir.path().join("scratch"));
+        options.apply_support(Laplacian.tile_support(&values));
+        options.tile_size = 112;
+        let scheduler = TileScheduler::new(
+            &stack,
+            StackContext::new(frames, width, height, 1),
+            1,
+            &options,
+        )
+        .unwrap();
+        let planned = scheduler.plan().len();
+        let sink = FusionConsumer::create(
+            &Laplacian,
+            values,
+            &dir.path().join("composite.tif"),
+            None,
+            FusionGeometry {
+                width,
+                height,
+                samples_per_pixel: 1,
+                frame_count: frames as u32,
+                crop: None,
+                description: None,
+            },
+        )
+        .unwrap();
+        let transforms = TransformSlots::from(vec![Transform::identity(); frames]);
+        let consumer = BackendFusionConsumer::new(
+            backend,
+            &stack,
+            (width, height),
+            &transforms,
+            1,
+            FuseMethod::Laplacian {
+                levels: 2,
+                range_projection: None,
+            },
+            &sink,
+        );
+        scheduler.run(&consumer).expect("the run must finish");
+        let counters = Counters {
+            planned,
+            device: consumer.device_tiles(),
+            host: consumer.fallback_tiles(),
+            first_host: consumer.first_host_tile(),
+            out_of_memory: consumer.out_of_memory().map(str::to_owned),
+        };
+        sink.finish().expect("every tile was written");
+        counters
+    }
+
+    fn stub(healthy: usize, then: Then) -> StubBackend {
+        StubBackend {
+            calls: AtomicUsize::new(0),
+            healthy,
+            then,
+            lost: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn out_of_memory_sends_the_refused_tile_and_every_later_one_to_the_host() {
+        let run = run(&stub(1, Then::RunOutOfMemory));
+        assert!(run.planned > 3, "a ragged plan, got {} tiles", run.planned);
+        assert_eq!(run.device, 1);
+        assert_eq!(
+            run.host,
+            run.planned - 1,
+            "every other tile is finished once"
+        );
+        assert!(run.first_host.is_some(), "the lowest host tile is recorded");
+        assert_eq!(run.out_of_memory.as_deref(), Some("stub refusal"));
+    }
+
+    #[test]
+    fn a_loss_goes_straight_to_the_host_without_an_out_of_memory_report() {
+        let run = run(&stub(1, Then::LoseTheDevice));
+        assert_eq!((run.device, run.host), (1, run.planned - 1));
+        assert_eq!(run.out_of_memory, None);
+    }
+
+    #[test]
+    fn host_required_stays_uncounted_and_keeps_the_device_in_use() {
+        let backend = stub(0, Then::RequireTheHost);
+        let run = run(&backend);
+        assert_eq!(
+            (run.device, run.host, run.first_host, run.out_of_memory),
+            (0, 0, None, None)
+        );
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            run.planned,
+            "every tile still goes to the device first"
+        );
     }
 }

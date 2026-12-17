@@ -5,6 +5,7 @@
 // over wrapped paragraphs and scrolling lists of one-line rows.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
 import { FFSectionHeading } from "ff_section_heading.slint";
 import { FFScrollbar } from "ff_scrollbar.slint";
 import { FFGapCell, GapTag } from "ff_gap_cell.slint";
@@ -29,27 +30,38 @@ export struct RunSummaryGap {
 }
 
 component BodyText inherits Text {
+    // One line takes its type's line height, as the card text boxes do.
+    min-height: Theme.text-body.size * Theme.text-body.line-height;
+    // How far the text's unwrapped width exceeds its box; 0 when it fits or wraps.
+    @testable out property <length> text-overflow: root.wrap == TextWrap.no-wrap ? max(0px, root.preferred-width - root.width) : 0px;
     font-size: Theme.text-body.size;
     font-weight: Theme.text-body.weight;
 }
 
-// `count` rows of `row-height`, of which `shown` are visible and the rest
-// scroll.
+// Rows of at least `row-height`, stacked as tall as they are, at most `shown`
+// rows of `row-height` high; the rest scroll.
 component RowScroller inherits Rectangle {
-    in property <int> count;
     in property <int> shown;
     in property <length> row-height;
     in-out property <length> viewport-y;
     callback scrollbar-pointer(int, length, length, length, length);
     callback scrollbar-dragged(length, length, length);
 
-    height: min(root.count, root.shown) * root.row-height;
+    height: min(rows.preferred-height, root.shown * root.row-height);
 
     scroller := Flickable {
-        content-height: root.count * root.row-height;
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        content-height: rows.preferred-height;
         content-y <=> root.viewport-y;
 
-        @children
+        rows := VerticalLayout {
+            width: parent.width;
+
+            @children
+        }
     }
     FFScrollbar {
         x: parent.width - self.width;
@@ -98,28 +110,46 @@ export component FFRunSummary inherits Rectangle {
     callback gaps-scrollbar-dragged(length, length, length);
     callback positions-scrollbar-dragged(length, length, length);
 
+    // How far the widest row label exceeds its column.
+    @testable out property <length> text-overflow: max(0px, label-fit.preferred-width - root.label-column);
+
     property <bool> is-message: root.title != "" || root.positions.length > 0 || root.lines.length > 0
         || root.gaps.length > 0 || root.closing-lines.length > 0;
 
-    property <length> label-column: 72px;
+    // At least the shared label column; wider when a row's label needs it.
+    property <length> label-column: max(ShellGeometry.row-label-width, label-fit.preferred-width + Theme.space-2);
     property <length> row-height: 20px;
     // Two digits, so the ranges line up.
     property <length> gap-number-width: 14px;
 
     height: layout.preferred-height;
     background: Theme.surface-overlay;
-    border-radius: Theme.radius-md;
+    border-radius: Theme.radius-card;
 
-    // Heading, rows and the empty message each take one `row-height` band; a
-    // message card's heading is shorter and its text sets its own height.
+    // Draws nothing: its width is that of the widest row label.
+    label-fit := VerticalLayout {
+        x: 0px;
+        for row in root.rows: Text {
+            visible: false;
+            text: row.label;
+            font-size: Theme.text-body.size;
+            font-weight: Theme.text-body.weight;
+        }
+    }
+
+    // Rows and the empty message each take one `row-height` band under the
+    // heading; a message card's text sets its own height.
     layout := VerticalLayout {
-        padding: Theme.space-3;
+        padding-left: ShellGeometry.run-card-inset;
+        padding-right: ShellGeometry.run-card-inset;
+        padding-top: ShellGeometry.run-card-pad-top;
+        padding-bottom: ShellGeometry.run-card-pad-bottom;
 
         FFSectionHeading {
-            height: root.is-message ? Theme.space-4 : root.row-height;
+            height: ShellGeometry.run-card-heading-height;
             flat: true;
             label: root.heading;
-            count: root.note;
+            note: root.note;
         }
         for row in root.rows: HorizontalLayout {
             height: root.row-height;
@@ -168,7 +198,6 @@ export component FFRunSummary inherits Rectangle {
             wrap: word-wrap;
         }
         if root.is-message: VerticalLayout {
-            padding-top: Theme.space-2;
             spacing: Theme.space-1;
 
             if root.title != "": HorizontalLayout {
@@ -194,21 +223,19 @@ export component FFRunSummary inherits Rectangle {
                 }
             }
             if root.positions.length > 0: RowScroller {
-                count: root.positions.length;
                 shown: root.positions-shown;
                 row-height: root.row-height;
                 viewport-y <=> root.positions-viewport-y;
                 scrollbar-pointer(kind, y, cy, ch, vh) => { root.positions-scrollbar-pointer(kind, y, cy, ch, vh); }
                 scrollbar-dragged(y, ch, vh) => { root.positions-scrollbar-dragged(y, ch, vh); }
 
-                for position[i] in root.positions: BodyText {
-                    y: i * root.row-height;
+                for position in root.positions: BodyText {
                     width: parent.width;
-                    height: root.row-height;
+                    min-height: root.row-height;
                     text: position;
                     color: Theme.text-muted;
                     vertical-alignment: center;
-                    overflow: elide;
+                    wrap: word-wrap;
                 }
             }
             for line in root.lines: BodyText {
@@ -217,47 +244,40 @@ export component FFRunSummary inherits Rectangle {
                 wrap: word-wrap;
             }
             if root.gaps.length > 0: RowScroller {
-                count: root.gaps.length;
                 shown: root.gap-lines-shown;
                 row-height: root.row-height;
                 viewport-y <=> root.gaps-viewport-y;
                 scrollbar-pointer(kind, y, cy, ch, vh) => { root.gaps-scrollbar-pointer(kind, y, cy, ch, vh); }
                 scrollbar-dragged(y, ch, vh) => { root.gaps-scrollbar-dragged(y, ch, vh); }
 
-                for gap[i] in root.gaps: Rectangle {
-                    y: i * root.row-height;
-                    width: parent.width;
-                    height: root.row-height;
+                for gap in root.gaps: VerticalLayout {
+                    min-height: root.row-height;
 
                     if gap.heading != "": BodyText {
-                        x: 0px;
                         width: parent.width;
-                        height: parent.height;
                         text: gap.heading;
                         color: Theme.text-muted;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                     }
-                    if gap.heading == "": Rectangle {
-                        HorizontalLayout {
-                            alignment: start;
-                            spacing: Theme.space-1;
+                    if gap.heading == "": HorizontalLayout {
+                        alignment: start;
+                        spacing: Theme.space-1;
 
-                            VerticalLayout {
-                                alignment: center;
-                                FFGapCell { dot: true; gap-color: gap.tag.color; }
-                            }
-                            BodyText {
-                                min-width: root.gap-number-width;
-                                text: gap.tag.number;
-                                color: Theme.text-secondary;
-                                vertical-alignment: center;
-                            }
-                            BodyText {
-                                text: gap.range;
-                                color: Theme.text-secondary;
-                                vertical-alignment: center;
-                            }
+                        VerticalLayout {
+                            alignment: center;
+                            FFGapCell { dot: true; gap-color: gap.tag.color; }
+                        }
+                        BodyText {
+                            min-width: root.gap-number-width;
+                            text: gap.tag.number;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        BodyText {
+                            text: gap.range;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
                         }
                     }
                 }

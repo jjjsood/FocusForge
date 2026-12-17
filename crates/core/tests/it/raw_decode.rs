@@ -6,6 +6,7 @@ use focusforge_core::algorithm::{AlgorithmError, ReadBuf, ReadReq, TileReader};
 use focusforge_core::equalize::{EqualizeSettings, UNIT_GAIN};
 use focusforge_core::host::HostFacts;
 use focusforge_core::io::Rect;
+use focusforge_core::io::raw::{binned_read_plan, read_binned};
 use focusforge_core::io::{
     DevelopStore, FrameError, FrameReader, FrameSet, RawError, RawPrecision, RawStack,
     open_frame_set, open_frame_set_with,
@@ -3774,5 +3775,139 @@ fn raw_read_scratch_bytes_counts_the_read_buffer() {
             0,
             "{width}x{height} in memory"
         );
+    }
+}
+
+/// A copy of the LX7 RW2 whose IFD0 Orientation is `value`.
+fn retagged_rw2(dir: &Path, value: u16) -> PathBuf {
+    let mut bytes =
+        std::fs::read(crate::common::fixtures_dir().join("panasonic-lx7-rw2/frame.rw2"))
+            .expect("RW2 fixture");
+    assert_eq!(
+        bytes[410..420],
+        [0x12, 0x01, 3, 0, 1, 0, 0, 0, 1, 0],
+        "IFD0 Orientation entry"
+    );
+    bytes[418..420].copy_from_slice(&value.to_le_bytes());
+    let path = dir.join(format!("orientation-{value}.rw2"));
+    std::fs::write(&path, bytes).expect("write retagged RW2");
+    path
+}
+
+/// The stored pixel that upright pixel `(x, y)` of a `width` x `height` stored
+/// frame shows under EXIF Orientation `value`.
+fn stored_position(
+    value: u16,
+    (x, y): (usize, usize),
+    (width, height): (usize, usize),
+) -> (usize, usize) {
+    match value {
+        3 => (width - 1 - x, height - 1 - y),
+        6 => (y, height - 1 - x),
+        8 => (width - 1 - y, x),
+        _ => (x, y),
+    }
+}
+
+/// Compares `got`, the `tile` of a frame tagged `value`, with `stored`, the
+/// untagged `dims` frame; three samples per pixel.
+fn assert_turned<T: PartialEq + std::fmt::Debug>(
+    got: &[T],
+    tile: Rect,
+    stored: &[T],
+    dims: (u32, u32),
+    value: u16,
+) {
+    let dims = (dims.0 as usize, dims.1 as usize);
+    assert_eq!(got.len(), (tile.width * tile.height) as usize * 3);
+    for (index, pixel) in got.chunks_exact(3).enumerate() {
+        let x = tile.x as usize + index % tile.width as usize;
+        let y = tile.y as usize + index / tile.width as usize;
+        let (sx, sy) = stored_position(value, (x, y), dims);
+        let at = (sy * dims.0 + sx) * 3;
+        assert_eq!(pixel, &stored[at..at + 3], "value {value} at {x},{y}");
+    }
+}
+
+fn assert_opens_turned(tagged: &Path, value: u16, stored: &[u16], dims: (u32, u32)) {
+    let reader = RawStack::open_files(&[tagged.to_path_buf()]).expect("tagged frame opens");
+    let (width, height) = match value {
+        6 | 8 => (dims.1, dims.0),
+        _ => dims,
+    };
+    assert_eq!(reader.dimensions(), (width, height), "value {value}");
+    let tag = if (1..=8).contains(&value) { value } else { 1 };
+    assert_eq!(FrameReader::frame(&reader, 0).orientation, tag);
+    for tile in [
+        Rect::new(0, 0, width, height),
+        Rect::new(3, 5, width - 7, height - 9),
+    ] {
+        let mut got = vec![0; (tile.width * tile.height) as usize * 3];
+        reader
+            .read(ReadReq::plain(0, tile), ReadBuf::U16(&mut got))
+            .expect("tagged frame develops");
+        assert_turned(&got, tile, stored, dims, value);
+    }
+}
+
+#[test]
+fn raw_orientation_reads_upright() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+
+    let rw2 = crate::common::fixtures_dir().join("panasonic-lx7-rw2/frame.rw2");
+    let untagged = RawStack::open_files(&[rw2]).expect("RW2 opens");
+    let dims = untagged.dimensions();
+    let stored = read_whole(&untagged);
+    for value in [1, 0, 9, 3, 6, 8] {
+        assert_opens_turned(&retagged_rw2(dir.path(), value), value, &stored, dims);
+    }
+
+    let samples = (0..24 * 16).map(|i| 100 + (i * 37 % 3900) as u16).collect();
+    let mut spec = tinted_spec(samples, 24, 16, [0, 1, 1, 2]);
+    let untagged = write_dng(&spec, false);
+    let untagged = RawStack::open_files(&[PathBuf::from(untagged.path())]).expect("DNG opens");
+    let dims = untagged.dimensions();
+    assert_ne!(dims.0, dims.1);
+    spec.orientation = Some(8);
+    let tagged = write_dng(&spec, false);
+    assert_opens_turned(tagged.path(), 8, &read_whole(&untagged), dims);
+}
+
+fn assert_binned_turned(untagged: &Path, tagged: &Path, value: u16) {
+    let plan = binned_read_plan(untagged).expect("plan");
+    let turned_plan = binned_read_plan(tagged).expect("tagged plan");
+    assert_eq!(
+        (turned_plan.width, turned_plan.height),
+        (plan.height, plan.width),
+        "value {value}"
+    );
+    let stored = read_binned(untagged).expect("binned read");
+    let turned = read_binned(tagged).expect("tagged binned read");
+    assert_eq!(
+        (turned.width, turned.height),
+        (turned_plan.width / 2, turned_plan.height / 2),
+        "value {value}"
+    );
+    assert_turned(
+        &turned.samples,
+        Rect::new(0, 0, turned.width, turned.height),
+        &stored.samples,
+        (stored.width, stored.height),
+        value,
+    );
+}
+
+#[test]
+fn raw_binned_orientation_reads_upright() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let rw2 = crate::common::fixtures_dir().join("panasonic-lx7-rw2/frame.rw2");
+    let samples = (0..24 * 16).map(|i| 100 + (i * 37 % 3900) as u16).collect();
+    let mut spec = tinted_spec(samples, 24, 16, [0, 1, 1, 2]);
+    let dng = write_dng(&spec, false);
+    for value in [6, 8] {
+        assert_binned_turned(&rw2, &retagged_rw2(dir.path(), value), value);
+        spec.orientation = Some(value);
+        let tagged = write_dng(&spec, false);
+        assert_binned_turned(dng.path(), tagged.path(), value);
     }
 }

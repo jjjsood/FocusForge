@@ -53,7 +53,9 @@ pub fn classify_header(header: &TiffHeader) -> Result<ReaderKind, TiffError> {
     Ok(ReaderKind::Decoded)
 }
 
-fn format_name(path: &Path) -> &'static str {
+/// The file kind of a frame path, by extension: `"RAW"`, `"JPEG"` or
+/// `"TIFF"`. One frame set holds one kind.
+pub(super) fn format_name(path: &Path) -> &'static str {
     if has_extension(path, RAW_EXTENSIONS) {
         "RAW"
     } else if has_extension(path, JPEG_EXTENSIONS) {

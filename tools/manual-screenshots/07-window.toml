@@ -12,7 +12,7 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp", "--open", "fixtures/m
 size  = "1280x1000"
 steps = [
   ["wait-text", "mantis-512-fused", "120"],
-  ["wait-text", "UNSAVED", "120"],
+  ["wait-text", "Unsaved", "120"],
   ["click-id", "FFTab::area", "0"],
   ["wait-text", "Details", "60"],
   ["click-id", "FFImageRow::area", "3"],
@@ -26,7 +26,7 @@ name  = "window-dock"
 args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
-  ["wait-text", "8 frames · 0 excluded", "60"],
+  ["wait-text", "0 excluded", "60"],
   ["pause", "2000"],
 ]
 out   = "assets/manual/window/window-dock.png"
@@ -56,7 +56,7 @@ steps = [
   ["click-id", "FFZoomCluster::zoom-in"],
   ["click-id", "FFZoomCluster::zoom-in"],
   ["click-id", "FFZoomCluster::zoom-in"],
-  ["wait-text", "300 %"],
+  ["wait-text", "300%"],
   ["pause", "2000"],
 ]
 out   = "assets/manual/window/window-zoomed.png"
@@ -104,9 +104,11 @@ window = 1
 name  = "window-step-calculator"
 args  = ["--open", "fixtures/mantis-512/frames"]
 steps = [
-  ["wait-text", "8 frames · 0 excluded", "120"],
+  ["wait-text", "0 excluded", "120"],
   ["click-label", "Step calculator", "AppWindow::icon-bar"],
   ["pause", "1500"],
+  ["click-id", "AppWindow::calculator-overlay"],
+  ["pause", "800"],
 ]
 out   = "assets/manual/window/step-calculator.png"
 crop  = "AppWindow::calculator-overlay"
@@ -116,7 +118,7 @@ crop  = "AppWindow::calculator-overlay"
 name  = "window-analytics"
 args  = ["--open", "fixtures/mantis-512/frames", "--analytics"]
 steps = [
-  ["wait-text", "8 frames · 0 excluded", "120"],
+  ["wait-text", "0 excluded", "120"],
   ["wait-text", "11", "120"],
   ["click-id", "FFImageRow::area", "3"],
   ["wait-text", "03.tif"],
@@ -134,11 +136,11 @@ args  = ["--open", "fixtures/mantis-512/frames"]
 size  = "1280x600"
 config = "seeds/appearance/list.toml"
 steps = [
-  ["wait-text", "8 frames · 0 excluded", "120"],
+  ["wait-text", "0 excluded", "120"],
   ["click-id", "FFImageRow::area", "3"],
   ["wait-id", "FFImageRow::list-exclude-button"],
   ["click-id", "FFImageRow::list-exclude-button", "0"],
-  ["wait-text", "8 frames · 1 excluded"],
+  ["wait-text", "1 excluded"],
   ["pause", "1000"],
 ]
 out   = "assets/manual/images-panel/images-list.png"
@@ -149,7 +151,7 @@ pad   = 6
 name  = "images-image-list"
 args  = ["--open", "fixtures/mantis-512/frames"]
 steps = [
-  ["wait-text", "8 frames · 0 excluded", "120"],
+  ["wait-text", "0 excluded", "120"],
   ["click-id", "FFImageRow::area", "1"],
   ["wait-id", "FFImageRow::image-list-exclude-button"],
   ["pause", "2500"],
@@ -163,7 +165,7 @@ name  = "images-large"
 args  = ["--open", "fixtures/mantis-512/frames"]
 config = "seeds/appearance/large.toml"
 steps = [
-  ["wait-text", "8 frames · 0 excluded", "120"],
+  ["wait-text", "0 excluded", "120"],
   ["pause", "3000"],
 ]
 out   = "assets/manual/images-panel/images-large.png"
@@ -177,7 +179,7 @@ args  = ["--open", "fixtures/mantis-512/frames"]
 size  = "1280x600"
 config = "seeds/appearance/list.toml"
 steps = [
-  ["wait-text", "8 frames · 0 excluded", "120"],
+  ["wait-text", "0 excluded", "120"],
   ["click-id", "FFImagesPanel::sort-button"],
   ["wait-id", "FFMenuList::option-area"],
   ["click-id", "FFMenuList::option-area", "0"],
@@ -196,7 +198,7 @@ name  = "images-remove-warning"
 args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 steps = [
   ["wait-text", "Details", "60"],
-  ["wait-text", "8 frames · 0 excluded", "60"],
+  ["wait-text", "0 excluded", "60"],
   ["click-id", "FFImageRow::area", "1"],
   ["wait-id", "FFImageRow::image-list-remove-button"],
   ["click-id", "FFImageRow::image-list-remove-button", "0"],
@@ -213,7 +215,7 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 config = "seeds/appearance/list.toml"
 steps = [
   ["wait-text", "Details", "60"],
-  ["click-id", "FFModeSwitch::editor-half"],
+  ["click-label", "Editor", "FFDock::mode-switch"],
   ["wait-text", "Pipette", "30"],
   ["click-id", "FFImageRow::area", "5"],
   ["wait-text", "04.tif"],
@@ -230,17 +232,17 @@ args  = ["--open", ".scratch/Mantis/mantis-512-fused.ffp"]
 config = "seeds/appearance/list.toml"
 steps = [
   ["wait-text", "Details", "60"],
-  ["click-id", "FFModeSwitch::editor-half"],
+  ["click-label", "Editor", "FFDock::mode-switch"],
   ["wait-text", "Pipette", "30"],
   ["click-id", "FFImageRow::area", "8"],
   ["wait-text", "07.tif"],
   ["pause", "1000"],
   ["drag-id", "FFCanvas::pane-right", "830", "470"],
   ["pause", "1500"],
-  ["click-label", "Save checkpoint", "AppWindow::editor-toolbar"],
+  ["click-label", "Save checkpoint", "FFCheckpointPanel::save-checkpoint"],
   ["wait-id", "FFCheckpointRow::area", "10"],
   ["pause", "1500"],
-  ["click-id", "FFModeSwitch::stacking-half"],
+  ["click-label", "Stacking", "FFDock::mode-switch"],
   ["wait-id", "FFToolbar::fuse-button", "10"],
   ["click-id", "FFImageRow::area", "1"],
   ["wait-text", "Checkpoint · Details", "60"],

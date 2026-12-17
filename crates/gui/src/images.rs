@@ -15,12 +15,18 @@ use focusforge_core::project::GridMismatch;
 use focusforge_core::timing::{TimingCounter, measurement_scope, record_timing};
 use focusforge_core::zmap::{overlay_table, source_color};
 
+use crate::texts::{Text, TextKey};
+
 /// A frame row's height in the List presentation.
 pub const ROW_HEIGHT: f32 = 26.0;
+/// A Live stack frame row's slot.
+pub const LIVE_ROW_HEIGHT: f32 = 30.0;
+/// A frame row's slot in the Image list presentation.
+pub const IMAGE_LIST_ROW_HEIGHT: f32 = 57.0;
 /// A group heading's height.
-pub const HEADING_HEIGHT: f32 = 26.0;
+pub const HEADING_HEIGHT: f32 = 32.0;
 /// The space above the Frames heading, below the Results group.
-pub const GROUP_GAP: f32 = 12.0;
+pub const GROUP_GAP: f32 = 2.0;
 /// The hidden-checkpoints line when it names one reason.
 pub const HIDDEN_LINE_HEIGHT: f32 = 26.0;
 /// The hidden-checkpoints line when several reasons wrap it onto a second line.
@@ -48,12 +54,15 @@ pub struct ImageRow {
     pub frame: Option<usize>,
     /// A checkpoint row's id, or `"held:<index>"` for one not saved yet.
     pub key: Option<String>,
-    /// A checkpoint row's method name; `name` then carries its label, if set.
+    /// A checkpoint row's algorithm id; `name` then carries its label, if set.
     pub method: String,
-    /// A retouch checkpoint's "· N strokes", empty otherwise.
-    pub strokes: String,
+    /// Brush strokes a checkpoint row's own ops hold.
+    pub strokes: usize,
     /// Role pills of a checkpoint row, in drawing order.
-    pub badges: Vec<String>,
+    pub badges: Vec<TextKey>,
+    /// What a [`RowKind::Hidden`] row names: one entry per reason, counting
+    /// the checkpoints it hides.
+    pub reasons: Vec<Text>,
     /// A group heading whose rows are hidden.
     pub collapsed: bool,
     /// The row's distance from the top of the list.
@@ -62,13 +71,12 @@ pub struct ImageRow {
     /// Stable source identity for background preview lookup.
     pub path: PathBuf,
     pub chip: [u8; 3],
+    /// A frame's file name or a checkpoint's label, empty on the other rows.
     pub name: String,
     /// The recorded capture time in stacking mode, or the row's 1-based
     /// position in legend mode -- verbatim, or empty when a capture time is
     /// absent or the source is unresolved.
     pub trailing_text: String,
-    /// The complete recorded capture timestamp, or empty when unavailable.
-    pub capture_stamp: String,
     pub excluded: bool,
     /// The recorded source is no longer a file on disk.
     pub unresolved: bool,
@@ -80,7 +88,11 @@ pub struct ImageRow {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ImagesModel {
     pub rows: Vec<ImageRow>,
-    pub header_text: String,
+    /// The number of frames the list header counts.
+    pub header_count: usize,
+    /// The number of excluded frames the note after the count names, `None`
+    /// in the legend.
+    pub header_excluded: Option<usize>,
 }
 
 impl ImagesModel {
@@ -117,12 +129,13 @@ pub struct ResultRow {
     pub key: String,
     pub colour: [u8; 3],
     pub label: Option<String>,
+    /// The algorithm id.
     pub method: String,
     /// Local `HH:MM:SS`.
     pub time: String,
     /// Brush strokes among the checkpoint's own ops.
     pub strokes: usize,
-    pub badges: Vec<&'static str>,
+    pub badges: Vec<TextKey>,
 }
 
 /// The editor list's two groups: the compatible checkpoints above the frames.
@@ -145,29 +158,25 @@ pub const MISMATCH_ORDER: [GridMismatch; 4] = [
     GridMismatch::Dimensions,
 ];
 
-/// "2 hidden: different alignment", or "3 hidden: 2 different alignment, 1
-/// different crop" for several reasons; `None` when nothing is hidden.
-fn hidden_text(hidden: &[(GridMismatch, usize)]) -> Option<String> {
-    let reasons: Vec<_> = hidden.iter().filter(|(_, count)| *count > 0).collect();
-    let total: usize = reasons.iter().map(|(_, count)| count).sum();
-    let detail = match reasons.as_slice() {
-        [] => return None,
-        [(reason, _)] => reason.to_string(),
-        many => many
-            .iter()
-            .map(|(reason, count)| format!("{count} {reason}"))
-            .collect::<Vec<_>>()
-            .join(", "),
-    };
-    Some(format!("{total} hidden: {detail}"))
-}
-
-pub(crate) fn stroke_text(strokes: usize) -> String {
-    match strokes {
-        0 => String::new(),
-        1 => "\u{b7} 1 stroke".to_string(),
-        n => format!("\u{b7} {n} strokes"),
-    }
+/// The reasons of the hidden line, in `hidden`'s order, empty when nothing is
+/// hidden. A reason alone is worded without its own number, several each with
+/// theirs.
+fn hidden_reasons(hidden: &[(GridMismatch, usize)]) -> Vec<Text> {
+    let shown = || hidden.iter().filter(|(_, count)| *count > 0);
+    let several = shown().count() > 1;
+    shown()
+        .map(|&(reason, count)| {
+            let (alone, counted) = match reason {
+                GridMismatch::SourceFrames => (TextKey::HiddenFrames, TextKey::HiddenFramesCounted),
+                GridMismatch::Alignment => {
+                    (TextKey::HiddenAlignment, TextKey::HiddenAlignmentCounted)
+                }
+                GridMismatch::Crop => (TextKey::HiddenCrop, TextKey::HiddenCropCounted),
+                GridMismatch::Dimensions => (TextKey::HiddenSize, TextKey::HiddenSizeCounted),
+            };
+            Text::new(if several { counted } else { alone }).count(count)
+        })
+        .collect()
 }
 
 /// What the `Images` list shows about one source file, read once from disk
@@ -235,10 +244,6 @@ fn build_rows(
                     .and_then(|m| m.time.as_ref())
                     .map(|t| time_of_day(&t.text))
                     .unwrap_or_default(),
-                capture_stamp: resolved
-                    .and_then(|m| m.time.as_ref())
-                    .map(|t| t.text.clone())
-                    .unwrap_or_default(),
                 excluded: excluded.get(i).copied().unwrap_or(false),
                 unresolved: resolved.is_none(),
                 selected: selected == Some(i),
@@ -269,7 +274,6 @@ fn build_legend_rows(
             chip: table[i],
             name: file_name(path),
             trailing_text: (i + 1).to_string(),
-            capture_stamp: String::new(),
             excluded: false,
             unresolved: meta.get(path).is_none_or(|m| m.unresolved),
             selected: selected == Some(i),
@@ -288,7 +292,7 @@ pub fn first_included(excluded: &[bool]) -> usize {
 /// The `HH:MM:SS` tail of a `"YYYY:MM:DD HH:MM:SS"` capture time -- the row
 /// shows the time of day, not the date every frame in one stack shares.
 /// Verbatim when `text` does not have that exact 19-byte shape.
-fn time_of_day(text: &str) -> String {
+pub(crate) fn time_of_day(text: &str) -> String {
     if text.len() == 19 {
         text[11..].to_string()
     } else {
@@ -329,33 +333,23 @@ pub fn build_model(
     } else {
         build_rows(frames, excluded, selected, meta)
     };
-    let header_text = if legend {
-        format!(
-            "{} frame{}",
-            frame_rows.len(),
-            if frame_rows.len() == 1 { "" } else { "s" }
-        )
-    } else {
-        let excluded_count = frame_rows.iter().filter(|r| r.excluded).count();
-        format!(
-            "{} frame{} \u{b7} {} excluded",
-            frame_rows.len(),
-            if frame_rows.len() == 1 { "" } else { "s" },
-            excluded_count
-        )
-    };
+    let header_count = frame_rows.len();
+    let header_excluded = (!legend).then(|| frame_rows.iter().filter(|r| r.excluded).count());
     let mut rows = Vec::with_capacity(frame_rows.len());
     let Some(groups) = groups else {
         for row in frame_rows {
             place(&mut rows, row, row_height);
         }
-        return ImagesModel { rows, header_text };
+        return ImagesModel {
+            rows,
+            header_count,
+            header_excluded,
+        };
     };
     place(
         &mut rows,
         ImageRow {
             kind: RowKind::ResultsHeading,
-            name: "Results".to_string(),
             trailing_text: groups.rows.len().to_string(),
             collapsed: groups.results_collapsed,
             ..Default::default()
@@ -371,24 +365,24 @@ pub fn build_model(
                 name: result.label.clone().unwrap_or_default(),
                 method: result.method.clone(),
                 trailing_text: result.time.clone(),
-                strokes: stroke_text(result.strokes),
-                badges: result.badges.iter().map(|b| b.to_string()).collect(),
+                strokes: result.strokes,
+                badges: result.badges.clone(),
                 selected: groups.selected.as_deref() == Some(result.key.as_str()),
                 ..Default::default()
             };
             place(&mut rows, row, row_height);
         }
-        if let Some(text) = hidden_text(&groups.hidden) {
-            let reasons = groups.hidden.iter().filter(|(_, n)| *n > 0).count();
-            let row = ImageRow {
-                kind: RowKind::Hidden,
-                name: text,
-                ..Default::default()
-            };
-            let height = if reasons > 1 {
+        let reasons = hidden_reasons(&groups.hidden);
+        if !reasons.is_empty() {
+            let height = if reasons.len() > 1 {
                 HIDDEN_WRAPPED_HEIGHT
             } else {
                 HIDDEN_LINE_HEIGHT
+            };
+            let row = ImageRow {
+                kind: RowKind::Hidden,
+                reasons,
+                ..Default::default()
             };
             place(&mut rows, row, height);
         }
@@ -397,7 +391,7 @@ pub fn build_model(
         &mut rows,
         ImageRow {
             kind: RowKind::FramesHeading,
-            name: header_text.clone(),
+            trailing_text: header_count.to_string(),
             collapsed: groups.frames_collapsed,
             ..Default::default()
         },
@@ -408,7 +402,11 @@ pub fn build_model(
             place(&mut rows, row, row_height);
         }
     }
-    ImagesModel { rows, header_text }
+    ImagesModel {
+        rows,
+        header_count,
+        header_excluded,
+    }
 }
 
 /// The `Name` / `Capture time` sort menu's two entries -- and nothing else.
@@ -484,10 +482,10 @@ pub enum DefaultButton {
 /// shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameSetWarningCopy {
-    pub title: String,
-    pub body: String,
-    pub info: String,
-    pub confirm_label: String,
+    pub title: Text,
+    pub body: Text,
+    pub info: Option<Text>,
+    pub confirm_label: Text,
     pub default_button: DefaultButton,
     /// `Add`, `Move`, `Sort` and `Remove` offer this as a footer button.
     pub new_project_button: bool,
@@ -500,27 +498,25 @@ pub struct FrameSetWarningCopy {
 impl FrameSetWarningCopy {
     /// The extra footer button's label, placed before the secondary one:
     /// "New project instead" on a question that also offers
-    /// "Exclude instead", empty otherwise.
-    pub fn tertiary_label(&self) -> &'static str {
-        if self.exclude_instead_button && self.new_project_button {
-            "New project instead"
-        } else {
-            ""
-        }
+    /// "Exclude instead", none otherwise.
+    pub fn tertiary_label(&self) -> Option<Text> {
+        (self.exclude_instead_button && self.new_project_button)
+            .then(|| Text::new(TextKey::NewProjectInstead))
     }
 
-    /// The secondary footer button's label -- empty when none applies,
+    /// The secondary footer button's label -- none when no button applies,
     /// which never happens for a real warning.
-    pub fn secondary_label(&self) -> &'static str {
-        if self.keep_existing_button {
-            "Keep existing"
+    pub fn secondary_label(&self) -> Option<Text> {
+        let key = if self.keep_existing_button {
+            TextKey::KeepExisting
         } else if self.exclude_instead_button {
-            "Exclude instead"
+            TextKey::ExcludeInstead
         } else if self.new_project_button {
-            "New project instead"
+            TextKey::NewProjectInstead
         } else {
-            ""
-        }
+            return None;
+        };
+        Some(Text::new(key))
     }
 }
 
@@ -531,51 +527,26 @@ pub fn frame_set_warning_copy(
     kind: FrameSetChangeKind,
     checkpoint_count: usize,
 ) -> FrameSetWarningCopy {
-    let body = if checkpoint_count == 1 {
-        "The stack is fused again from the start. Your 1 checkpoint stays.".to_string()
-    } else {
-        format!(
-            "The stack is fused again from the start. Your {checkpoint_count} checkpoints stay."
-        )
-    };
-    let (title, confirm_label, new_project_button, exclude_instead_button) = match kind {
-        FrameSetChangeKind::Add => (
-            "Add frames and fuse again?".to_string(),
-            "Add and fuse again".to_string(),
-            true,
-            false,
-        ),
-        FrameSetChangeKind::Move => (
-            "Reorder and fuse again?".to_string(),
-            "Move and fuse again".to_string(),
-            true,
-            false,
-        ),
+    let (title, confirm_label) = match kind {
+        FrameSetChangeKind::Add => (TextKey::AddFramesTitle, TextKey::AddConfirm),
+        FrameSetChangeKind::Move => (TextKey::ReorderTitle, TextKey::MoveConfirm),
         FrameSetChangeKind::Sort(order) => (
             match order {
-                FrameSort::Name => "Sort by name and fuse again?",
-                FrameSort::CaptureTime => "Sort by capture time and fuse again?",
-            }
-            .to_string(),
-            "Sort and fuse again".to_string(),
-            true,
-            false,
+                FrameSort::Name => TextKey::SortByNameTitle,
+                FrameSort::CaptureTime => TextKey::SortByTimeTitle,
+            },
+            TextKey::SortConfirm,
         ),
-        FrameSetChangeKind::Remove => (
-            "Remove and fuse again?".to_string(),
-            "Remove and fuse again".to_string(),
-            true,
-            true,
-        ),
+        FrameSetChangeKind::Remove => (TextKey::RemoveTitle, TextKey::RemoveConfirm),
     };
     FrameSetWarningCopy {
-        title,
-        body,
-        info: String::new(),
-        confirm_label,
+        title: Text::new(title),
+        body: Text::new(TextKey::CheckpointsStay).count(checkpoint_count),
+        info: None,
+        confirm_label: Text::new(confirm_label),
         default_button: DefaultButton::Cancel,
-        new_project_button,
-        exclude_instead_button,
+        new_project_button: true,
+        exclude_instead_button: kind == FrameSetChangeKind::Remove,
         keep_existing_button: false,
     }
 }
@@ -583,21 +554,18 @@ pub fn frame_set_warning_copy(
 /// The duplicate question's copy: up to five conflicting frame names, then
 /// "and N more".
 pub fn duplicate_question_copy(names: &[String]) -> FrameSetWarningCopy {
-    let title = format!(
-        "Replace {} existing image{}?",
-        names.len(),
-        if names.len() == 1 { "" } else { "s" }
-    );
     let body = if names.len() <= 5 {
-        names.join(", ")
+        Text::plain(names.join(", "))
     } else {
-        format!("{} and {} more", names[..5].join(", "), names.len() - 5)
+        Text::new(TextKey::NamesAndMore)
+            .value(names[..5].join(", "))
+            .count(names.len() - 5)
     };
     FrameSetWarningCopy {
-        title,
+        title: Text::new(TextKey::ReplaceImagesTitle).count(names.len()),
         body,
-        info: "New images are added either way.".to_string(),
-        confirm_label: "Replace".to_string(),
+        info: Some(Text::new(TextKey::NewImagesAdded)),
+        confirm_label: Text::new(TextKey::Replace),
         default_button: DefaultButton::Cancel,
         new_project_button: false,
         exclude_instead_button: false,
@@ -608,6 +576,7 @@ pub fn duplicate_question_copy(names: &[String]) -> FrameSetWarningCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::texts::english;
 
     fn write_timed(dir: &Path, name: &str, when: Option<&str>) -> PathBuf {
         let path = dir.join(name);
@@ -638,7 +607,6 @@ mod tests {
             None,
         );
         assert_eq!(model.rows.len(), 3);
-        assert_eq!(model.header_text, "3 frames \u{b7} 0 excluded");
         assert_ne!(model.rows[0].chip, model.rows[1].chip);
     }
 
@@ -704,10 +672,11 @@ mod tests {
         assert_eq!(model.rows[0].trailing_text, "");
     }
 
+    // tier: synthetic; layer: GUI controller
     #[test]
-    fn excluding_is_counted_in_the_header() {
+    fn images_header_label_count_note() {
         let dir = tempfile::tempdir().unwrap();
-        let frames: Vec<PathBuf> = (0..2)
+        let frames: Vec<PathBuf> = (0..3)
             .map(|i| {
                 write_timed(
                     dir.path(),
@@ -716,16 +685,34 @@ mod tests {
                 )
             })
             .collect();
+        let meta = read_metadata(&frames);
+        let header = |frames: &[PathBuf], excluded: &[bool], legend: bool| {
+            let model = build_model(frames, excluded, None, legend, &meta, ROW_HEIGHT, None);
+            (model.header_count, model.header_excluded)
+        };
+        assert_eq!(header(&frames, &[false; 3], false), (3, Some(0)));
+        assert_eq!(header(&frames[..2], &[true, false], false), (2, Some(1)));
+        assert_eq!(header(&frames[..1], &[true], false), (1, Some(1)));
+        assert_eq!(header(&frames, &[false; 3], true), (3, None));
+
+        let groups = Groups::default();
         let model = build_model(
             &frames,
-            &[true, false],
+            &[false; 3],
             None,
-            false,
-            &read_metadata(&frames),
+            true,
+            &meta,
             ROW_HEIGHT,
-            None,
+            Some(&groups),
         );
-        assert_eq!(model.header_text, "2 frames \u{b7} 1 excluded");
+        let frames_heading = model
+            .rows
+            .iter()
+            .find(|row| row.kind == RowKind::FramesHeading)
+            .expect("the grouped legend has a Frames heading");
+        assert_eq!(frames_heading.name, "", "a heading is named by its kind");
+        assert_eq!(frames_heading.trailing_text, "3");
+        assert_eq!(model.header_excluded, None);
     }
 
     #[test]
@@ -788,10 +775,10 @@ mod tests {
                 key: "held:0".to_string(),
                 colour: [10, 20, 30],
                 label: None,
-                method: "Details".to_string(),
+                method: "laplacian".to_string(),
                 time: "10:00:00".to_string(),
-                strokes: 0,
-                badges: vec!["BASE"],
+                strokes: 12,
+                badges: vec![TextKey::BadgeBase],
             }],
             hidden: vec![(GridMismatch::Alignment, 1)],
             ..Groups::default()
@@ -819,8 +806,27 @@ mod tests {
         );
         assert_eq!(model.rows[0].trailing_text, "1");
         assert_eq!(model.rows[1].key.as_deref(), Some("held:0"));
-        assert_eq!(model.rows[2].name, "1 hidden: different alignment");
-        assert_eq!(model.rows[3].name, "2 frames \u{b7} 1 excluded");
+        assert_eq!(model.rows[1].strokes, 12);
+        assert_eq!(model.rows[1].badges, [TextKey::BadgeBase]);
+        assert_eq!(
+            model.rows[2].reasons,
+            [Text::new(TextKey::HiddenAlignment).count(1)]
+        );
+        assert_eq!(
+            hidden_reasons(&[
+                (GridMismatch::SourceFrames, 2),
+                (GridMismatch::Crop, 0),
+                (GridMismatch::Dimensions, 1),
+            ]),
+            [
+                Text::new(TextKey::HiddenFramesCounted).count(2),
+                Text::new(TextKey::HiddenSizeCounted).count(1),
+            ],
+            "several reasons are each counted"
+        );
+        assert_eq!(model.rows[0].name, "");
+        assert_eq!(model.rows[3].name, "");
+        assert_eq!(model.rows[3].trailing_text, "2");
         assert_eq!(
             model.rows[4..]
                 .iter()
@@ -830,6 +836,10 @@ mod tests {
         );
     }
 
+    fn label(key: TextKey) -> Option<Text> {
+        Some(Text::new(key))
+    }
+
     // tier: synthetic; layer: GUI controller
     #[test]
     fn remove_offers_exclude_instead_and_a_new_project_button() {
@@ -837,16 +847,15 @@ mod tests {
             let copy = frame_set_warning_copy(FrameSetChangeKind::Remove, count);
             assert_eq!(
                 copy.secondary_label(),
-                "Exclude instead",
+                label(TextKey::ExcludeInstead),
                 "{count} checkpoints"
             );
             assert_eq!(
                 copy.tertiary_label(),
-                "New project instead",
+                label(TextKey::NewProjectInstead),
                 "{count} checkpoints"
             );
-            assert_eq!(copy.info, "");
-            assert!(copy.body.contains(&count.to_string()));
+            assert_eq!(copy.info, None);
             assert_eq!(copy.default_button, DefaultButton::Cancel);
         }
         for kind in [
@@ -856,64 +865,123 @@ mod tests {
             FrameSetChangeKind::Sort(FrameSort::CaptureTime),
         ] {
             let copy = frame_set_warning_copy(kind, 2);
-            assert_eq!(copy.secondary_label(), "New project instead", "{kind:?}");
-            assert_eq!(copy.tertiary_label(), "", "{kind:?}");
+            assert_eq!(
+                copy.secondary_label(),
+                label(TextKey::NewProjectInstead),
+                "{kind:?}"
+            );
+            assert_eq!(copy.tertiary_label(), None, "{kind:?}");
         }
         let duplicate = duplicate_question_copy(&["00.tif".to_string()]);
-        assert_eq!(duplicate.secondary_label(), "Keep existing");
-        assert_eq!(duplicate.tertiary_label(), "");
+        assert_eq!(duplicate.secondary_label(), label(TextKey::KeepExisting));
+        assert_eq!(duplicate.tertiary_label(), None);
     }
 
     // tier: synthetic; layer: GUI controller
     #[test]
-    fn sort_question_title_names_the_chosen_order() {
-        for count in [1, 3] {
-            let by_name = frame_set_warning_copy(FrameSetChangeKind::Sort(FrameSort::Name), count);
-            let by_time =
-                frame_set_warning_copy(FrameSetChangeKind::Sort(FrameSort::CaptureTime), count);
-            assert_eq!(by_name.title, "Sort by name and fuse again?");
-            assert_eq!(by_time.title, "Sort by capture time and fuse again?");
-            assert_eq!(by_name.body, by_time.body);
-            assert_eq!(by_name.confirm_label, "Sort and fuse again");
-            assert_eq!(by_name.confirm_label, by_time.confirm_label);
-            assert_eq!(by_name.secondary_label(), "New project instead");
-            assert_eq!(by_name.secondary_label(), by_time.secondary_label());
-            assert_eq!(by_name.info, by_time.info);
+    fn each_frame_set_kind_has_its_title_and_confirm_label_over_the_counted_body() {
+        use FrameSetChangeKind::{Add, Move, Remove, Sort};
+        let kinds = [
+            (
+                Add,
+                TextKey::AddFramesTitle,
+                TextKey::AddConfirm,
+                "Add frames and fuse again?",
+                "Add and fuse again",
+            ),
+            (
+                Move,
+                TextKey::ReorderTitle,
+                TextKey::MoveConfirm,
+                "Reorder and fuse again?",
+                "Move and fuse again",
+            ),
+            (
+                Sort(FrameSort::Name),
+                TextKey::SortByNameTitle,
+                TextKey::SortConfirm,
+                "Sort by name and fuse again?",
+                "Sort and fuse again",
+            ),
+            (
+                Sort(FrameSort::CaptureTime),
+                TextKey::SortByTimeTitle,
+                TextKey::SortConfirm,
+                "Sort by capture time and fuse again?",
+                "Sort and fuse again",
+            ),
+            (
+                Remove,
+                TextKey::RemoveTitle,
+                TextKey::RemoveConfirm,
+                "Remove and fuse again?",
+                "Remove and fuse again",
+            ),
+        ];
+        for (count, body) in [
+            (
+                1,
+                "The stack is fused again from the start. Your 1 checkpoint stays.",
+            ),
+            (
+                2,
+                "The stack is fused again from the start. Your 2 checkpoints stay.",
+            ),
+        ] {
+            for (kind, title, confirm, title_words, confirm_words) in kinds {
+                let copy = frame_set_warning_copy(kind, count);
+                assert_eq!(copy.title, Text::new(title), "{kind:?}");
+                assert_eq!(
+                    copy.body,
+                    Text::new(TextKey::CheckpointsStay).count(count),
+                    "{kind:?}"
+                );
+                assert_eq!(copy.confirm_label, Text::new(confirm), "{kind:?}");
+                assert_eq!(english(&copy.title), title_words);
+                assert_eq!(english(&copy.body), body);
+                assert_eq!(english(&copy.confirm_label), confirm_words);
+            }
         }
     }
 
+    // tier: synthetic; layer: GUI controller
     #[test]
-    fn add_and_reorder_secondary_label_offers_a_new_project() {
-        let copy = frame_set_warning_copy(FrameSetChangeKind::Add, 1);
-        assert_eq!(copy.secondary_label(), "New project instead");
-    }
-
-    #[test]
-    fn duplicate_question_copy_names_every_conflict_up_to_five() {
-        let names: Vec<String> = (0..5).map(|i| format!("{i:02}.tif")).collect();
-        let copy = duplicate_question_copy(&names);
-        assert_eq!(copy.title, "Replace 5 existing images?");
-        assert_eq!(copy.body, "00.tif, 01.tif, 02.tif, 03.tif, 04.tif");
-        assert!(copy.keep_existing_button);
-        assert_eq!(copy.secondary_label(), "Keep existing");
-    }
-
-    #[test]
-    fn duplicate_question_copy_caps_at_five_with_an_and_more_tail() {
-        let names: Vec<String> = (0..7).map(|i| format!("{i:02}.tif")).collect();
-        let copy = duplicate_question_copy(&names);
-        assert_eq!(copy.title, "Replace 7 existing images?");
-        assert_eq!(
-            copy.body,
-            "00.tif, 01.tif, 02.tif, 03.tif, 04.tif and 2 more"
-        );
-    }
-
-    #[test]
-    fn duplicate_question_copy_singular_wording_names_one() {
-        let copy = duplicate_question_copy(&["00.tif".to_string()]);
-        assert_eq!(copy.title, "Replace 1 existing image?");
-        assert_eq!(copy.body, "00.tif");
+    fn duplicate_question_copy_names_up_to_five_conflicts_then_counts_the_rest() {
+        let five = "00.tif, 01.tif, 02.tif, 03.tif, 04.tif";
+        for (count, title, body) in [
+            (1, "Replace 1 existing image?", "00.tif".to_string()),
+            (5, "Replace 5 existing images?", five.to_string()),
+            (
+                6,
+                "Replace 6 existing images?",
+                format!("{five} and 1 more"),
+            ),
+            (
+                7,
+                "Replace 7 existing images?",
+                format!("{five} and 2 more"),
+            ),
+        ] {
+            let names: Vec<String> = (0..count).map(|i| format!("{i:02}.tif")).collect();
+            let copy = duplicate_question_copy(&names);
+            assert_eq!(
+                copy.title,
+                Text::new(TextKey::ReplaceImagesTitle).count(count)
+            );
+            let listed = if count > 5 {
+                Text::new(TextKey::NamesAndMore)
+                    .value(five)
+                    .count(count - 5)
+            } else {
+                Text::plain(&body)
+            };
+            assert_eq!(copy.body, listed);
+            assert_eq!(copy.info, label(TextKey::NewImagesAdded));
+            assert_eq!(copy.confirm_label, Text::new(TextKey::Replace));
+            assert!(copy.keep_existing_button);
+            assert_eq!(english(&copy.title), title);
+            assert_eq!(english(&copy.body), body);
+        }
     }
 
     #[test]

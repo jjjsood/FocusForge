@@ -2,15 +2,14 @@
 
 //! Process-level coverage of `stack`'s grouping: the printed proposal, the
 //! grouping file and its three rejection modes, the multi-group run's four
-//! observable contracts, and the superset property -- a lone-group proposal
-//! runs identically to an ungrouped run.
+//! observable contracts, the superset property -- a lone-group proposal
+//! runs identically to an ungrouped run -- `--explain`, and the groups a
+//! batch leaves out.
 //!
-//! Every tree here is **built by the test**: no committed fixture frame
-//! carries a capture-time tag, so a tree copied from `fixtures/` would prove
-//! nothing about the time signal. The frames come from
-//! `focusforge_core::io::test_frames`, reachable here because
-//! `crates/cli/Cargo.toml`'s dev-dependency already enables
-//! `focusforge-core/test-algorithms`.
+//! Trees are **built by the test** from `focusforge_core::io::test_frames`,
+//! reachable here because `crates/cli/Cargo.toml`'s dev-dependency already
+//! enables `focusforge-core/test-algorithms`, or are the capture scenarios
+//! under `fixtures/stack-detection/`, which are only read.
 //!
 //! `dummy-stack` everywhere a composite is actually produced: this file is
 //! about the grouping seam, not about fusion numerics, and `laplacian` on a
@@ -29,10 +28,10 @@
 use crate::common;
 use crate::raw_dng;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use focusforge_core::io::TiffStack;
 use focusforge_core::io::test_frames::write_frame_with_capture_time;
+use focusforge_core::io::{GroupSignal, TiffStack, propose};
 use raw_dng::{DngSpec, write_dng};
 
 use common::{CliOutput, bin, export_composite};
@@ -1158,4 +1157,217 @@ fn progress_file_numbers_only_the_selected_groups() {
             "record: {record}"
         );
     }
+}
+
+// --- --explain --------------------------------------------------------------
+
+fn scenario(name: &str) -> PathBuf {
+    common::fixtures_dir().join("stack-detection").join(name)
+}
+
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The frame rows of an `--explain` table, each split into its cells.
+fn rows(stdout: &str) -> Vec<Vec<&str>> {
+    stdout
+        .lines()
+        .filter(|line| line.starts_with("  "))
+        .skip(1) // the column headers
+        .map(|line| {
+            line.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn explain_prints_one_row_per_frame_and_writes_nothing() {
+    let dir = scenario("om-mixed-day");
+    let proposal = propose(&dir).expect("the scenario proposes");
+    let frames: usize = proposal.groups.iter().map(|g| g.frames.len()).sum();
+    let mut cuts: Vec<String> = proposal
+        .boundaries
+        .iter()
+        .map(|b| format!("cut: {}", b.reason))
+        .collect();
+    cuts.sort();
+    assert!(!cuts.is_empty(), "the scenario must hold a cut");
+    let before = listing(&dir);
+
+    let cwd = common::tmp_dir("groups_cli_explain_cwd");
+    let args = ["stack", dir.to_str().unwrap(), "--explain"];
+    let loud = run_cli_in(&cwd, &args);
+    assert!(loud.success, "stderr: {}", loud.stderr);
+    let table = rows(&loud.stdout);
+    assert_eq!(table.len(), frames, "{}", loud.stdout);
+    let mut shown: Vec<&str> = table
+        .iter()
+        .map(|row| *row.last().unwrap())
+        .filter(|decision| decision.starts_with("cut: "))
+        .collect();
+    shown.sort();
+    assert_eq!(shown, cuts, "{}", loud.stdout);
+    assert!(!loud.stderr.contains("grouping "), "{}", loud.stderr);
+
+    let quiet = run_cli_in(&cwd, &[args[0], args[1], args[2], "--quiet"]);
+    assert!(quiet.success, "stderr: {}", quiet.stderr);
+    assert_eq!(quiet.stdout, loud.stdout);
+    assert_eq!(listing(&cwd), Vec::<String>::new());
+    assert_eq!(listing(&dir), before);
+
+    let written = run_cli_in(
+        &cwd,
+        &[args[0], args[1], args[2], "--write-groups", "groups.toml"],
+    );
+    assert!(written.success, "stderr: {}", written.stderr);
+    assert_eq!(listing(&cwd), ["groups.toml"]);
+    assert_eq!(listing(&dir), before);
+}
+
+#[test]
+fn explain_refuses_and_falls_back() {
+    let cwd = common::tmp_dir("groups_cli_explain_refuses_cwd");
+    let untimed = scenario("no-capture-time");
+    let result = run_cli_in(&cwd, &["stack", untimed.to_str().unwrap(), "--explain"]);
+    assert!(result.success, "stderr: {}", result.stderr);
+    assert!(
+        result
+            .stdout
+            .contains("no frame carries a readable capture time"),
+        "{}",
+        result.stdout
+    );
+    let table = rows(&result.stdout);
+    assert!(!table.is_empty(), "{}", result.stdout);
+    for row in table {
+        assert_eq!(row[0], "-", "{}", result.stdout);
+    }
+
+    let empty = common::tmp_dir("groups_cli_explain_empty");
+    for dir in [cwd.join("missing"), empty.to_path_buf()] {
+        let dir = dir.to_str().unwrap();
+        let explained = run_cli_in(&cwd, &["stack", dir, "--explain", "--status", "s.ndjson"]);
+        let run = run_cli_in(
+            &cwd,
+            &["stack", dir, "--algorithm", "dummy-stack", "--dry-run"],
+        );
+        assert_eq!(explained.code, Some(1), "stderr: {}", explained.stderr);
+        assert_eq!(explained.stderr, run.stderr);
+        assert!(explained.stdout.is_empty(), "{}", explained.stdout);
+    }
+
+    for flag in [
+        &["--groups", "g.toml"][..],
+        &["--only", "a"],
+        &["--resume"],
+        &["--dry-run"],
+        &["--json"],
+    ] {
+        let mut args = vec!["stack", untimed.to_str().unwrap(), "--explain"];
+        args.extend(flag);
+        let result = run_cli_in(&cwd, &args);
+        assert_eq!(result.code, Some(2), "{flag:?}: {}", result.stderr);
+        for named in ["--explain", flag[0]] {
+            assert!(result.stderr.contains(named), "{}", result.stderr);
+        }
+    }
+    assert_eq!(listing(&cwd), Vec::<String>::new());
+}
+
+// --- the groups a batch leaves out -------------------------------------------
+
+/// Plans a `stack` run of `dir` and returns the identities it would run, one
+/// per status record, beside the output.
+fn planned(cwd: &Path, dir: &Path, extra: &[&str]) -> (Vec<String>, CliOutput) {
+    let status = cwd.join("status.ndjson");
+    let _ = std::fs::remove_file(&status);
+    let mut args = vec![
+        "stack",
+        dir.to_str().unwrap(),
+        "--algorithm",
+        "dummy-stack",
+        "--dry-run",
+        "--status",
+        "status.ndjson",
+    ];
+    args.extend(extra);
+    let result = run_cli_in(cwd, &args);
+    let identities = std::fs::read_to_string(&status)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let record: serde_json::Value = serde_json::from_str(line).expect("one JSON record");
+            record["identity"]
+                .as_str()
+                .expect("an identity")
+                .to_string()
+        })
+        .collect();
+    (identities, result)
+}
+
+#[test]
+fn batch_skips_singles_and_composites_unless_picked() {
+    for (name, signal, kind) in [
+        ("singles-and-stack", GroupSignal::Singles, "singles"),
+        (
+            "om-in-camera-composite",
+            GroupSignal::CameraComposite,
+            "in-camera stacked",
+        ),
+    ] {
+        let dir = scenario(name);
+        let groups = propose(&dir).expect("the scenario proposes").groups;
+        assert_eq!(groups.len(), 2, "{name}");
+        let (left_out, stacks): (Vec<_>, Vec<_>) = groups.iter().partition(|g| g.signal == signal);
+        let (left_out, stack) = (left_out[0].name.clone(), stacks[0].name.clone());
+        let skip = format!("skipped ({kind}, not a stack): {left_out}");
+        let cwd = common::tmp_dir(&format!("groups_cli_batch_{name}"));
+
+        let (ran, result) = planned(&cwd, &dir, &["--write-groups", "groups.toml"]);
+        assert!(result.success, "stderr: {}", result.stderr);
+        assert_eq!(ran, std::slice::from_ref(&stack), "{}", result.stderr);
+        assert_eq!(result.stderr.matches(&skip).count(), 1, "{}", result.stderr);
+
+        let (ran, result) = planned(&cwd, &dir, &["--quiet"]);
+        assert_eq!(ran, [stack], "{}", result.stderr);
+        assert!(!result.stderr.contains("skipped ("), "{}", result.stderr);
+
+        let (ran, result) = planned(&cwd, &dir, &["--only", &left_out]);
+        assert!(result.success, "stderr: {}", result.stderr);
+        assert_eq!(ran, std::slice::from_ref(&left_out), "{}", result.stderr);
+        assert!(!result.stderr.contains("not a stack"), "{}", result.stderr);
+
+        let (ran, result) = planned(&cwd, &dir, &["--groups", "groups.toml"]);
+        assert!(result.success, "stderr: {}", result.stderr);
+        assert_eq!(ran.len(), 2, "{}", result.stderr);
+        assert!(ran.contains(&left_out), "{ran:?}");
+        assert!(!result.stderr.contains("not a stack"), "{}", result.stderr);
+    }
+
+    // Two shots half an hour apart: nothing here is a stack.
+    let dir = common::tmp_dir("groups_cli_batch_nothing");
+    frame(&dir, "IMG_0001.tif", Some("2026:08:29 18:00:00"));
+    frame(&dir, "IMG_0002.tif", Some("2026:08:29 18:30:00"));
+    let identity = dir.display().to_string();
+    let cwd = common::tmp_dir("groups_cli_batch_nothing_cwd");
+    let (_, result) = planned(&cwd, &dir, &["--quiet"]);
+    assert_eq!(result.code, Some(1), "stderr: {}", result.stderr);
+    assert!(
+        result.stderr.contains(&format!("--only: {identity}")),
+        "{}",
+        result.stderr
+    );
+    let (ran, result) = planned(&cwd, &dir, &["--only", &identity]);
+    assert!(result.success, "stderr: {}", result.stderr);
+    assert_eq!(ran, [identity]);
 }

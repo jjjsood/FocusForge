@@ -112,7 +112,8 @@ fn main() {
         std::process::exit(code);
     }
     let _diagnostics = focusforge_diagnostics::init(&focusforge_diagnostics::Options {
-        data_dir: None,
+        log_dir: None,
+        crash_dir: None,
         verbosity: 0,
     });
 }
@@ -130,7 +131,8 @@ fn writes_a_log_line() {
     }
     let dir = tempfile::tempdir().unwrap();
     focusforge_diagnostics::init(&focusforge_diagnostics::Options {
-        data_dir: Some(dir.path().to_path_buf()),
+        log_dir: Some(dir.path().to_path_buf()),
+        crash_dir: Some(dir.path().to_path_buf()),
         verbosity: 0,
     });
 }
@@ -145,7 +147,8 @@ fn a_test_that_leaves_capture_on_is_refused() {
 fn writes_a_log_line() {
     let dir = tempfile::tempdir().unwrap();
     focusforge_diagnostics::init(&focusforge_diagnostics::Options {
-        data_dir: Some(dir.path().to_path_buf()),
+        log_dir: Some(dir.path().to_path_buf()),
+        crash_dir: Some(dir.path().to_path_buf()),
         verbosity: 0,
     });
 }

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// One entry of the Projects rail's Recent list: the project name with its date
+// note at the right, over its folder.
+
+import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+
+export component FFRecentRow inherits Rectangle {
+    in property <string> name;
+    in property <string> date-text;
+    in property <string> folder;
+    callback triggered();
+    // How far the date exceeds its box; 0 when it fits.
+    @testable out property <length> text-overflow: max(0px, date-label.preferred-width - date-label.width);
+
+    height: ShellGeometry.recent-row-height;
+    accessible-role: button;
+    accessible-enabled: true;
+    accessible-label: root.name;
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.triggered(); }
+    }
+    Text {
+        text: root.name;
+        color: Theme.text-primary;
+        font-size: Theme.text-value.size;
+        font-weight: Theme.text-value.weight;
+        x: ShellGeometry.rail-inset;
+        y: ShellGeometry.recent-name-drop;
+        width: parent.width - 2 * ShellGeometry.rail-inset - date-label.width;
+        height: ShellGeometry.recent-name-height;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    date-label := Text {
+        text: root.date-text;
+        color: Theme.text-muted;
+        font-size: Theme.text-body.size;
+        font-weight: Theme.text-body.weight;
+        x: parent.width - ShellGeometry.rail-inset - self.width;
+        y: ShellGeometry.recent-name-drop;
+        // At least the shared date width; wider when the date is, up to the row.
+        width: min(max(ShellGeometry.recent-date-width, self.preferred-width), parent.width - 2 * ShellGeometry.rail-inset);
+        height: ShellGeometry.recent-name-height;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.folder;
+        color: Theme.text-muted;
+        font-size: Theme.text-caption.size;
+        font-weight: Theme.text-caption.weight;
+        x: ShellGeometry.rail-inset;
+        y: ShellGeometry.recent-name-height;
+        width: parent.width - 2 * ShellGeometry.rail-inset;
+        height: ShellGeometry.recent-folder-height;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}

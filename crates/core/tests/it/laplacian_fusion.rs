@@ -23,6 +23,7 @@ use focusforge_core::fuse::{FusionConsumer, FusionGeometry, build, metrics};
 use focusforge_core::io::{Rect, TiffStack};
 use focusforge_core::params::{self, ParamValue, ParamValues, StackContext};
 use focusforge_core::registry;
+use focusforge_core::test_algorithms::MemStack;
 use focusforge_core::tile::{Tile, TileScheduler, TileSchedulerOptions};
 use focusforge_core::zmap::NO_SOURCE;
 use focusforge_core::zmap::metrics::all_eight_identical_fraction;
@@ -955,4 +956,290 @@ fn narrow_score_window_keeps_faint_detail_next_to_strong_detail() {
         narrow < wide,
         "the default window must misassign fewer pixels than radius 8: {narrow} against {wide}"
     );
+}
+
+const DISC_SIZE: usize = 80;
+const DISC_RADIUS: i64 = 12;
+const DISC_BLURS: [i64; 3] = [0, 5, 11];
+
+/// Three frames of a disc at the centre of an 80 x 80 image, sharp in frame 0
+/// and box-blurred by 5 and 11 px in the others, built with integer
+/// arithmetic only: a horizontal then a vertical edge-clamped box pass, each
+/// divided by the window size and floored.
+fn disc_frames(disc: [i64; 3], ground: [i64; 3]) -> Vec<Vec<u16>> {
+    let n = DISC_SIZE as i64;
+    let centre = n / 2;
+    let blur = |plane: &[i64], radius: i64, horizontal: bool| -> Vec<i64> {
+        (0..n * n)
+            .map(|p| {
+                let (x, y) = (p % n, p / n);
+                let sum: i64 = (-radius..=radius)
+                    .map(|d| {
+                        let (sx, sy) = if horizontal { (x + d, y) } else { (x, y + d) };
+                        plane[(sy.clamp(0, n - 1) * n + sx.clamp(0, n - 1)) as usize]
+                    })
+                    .sum();
+                sum / (2 * radius + 1)
+            })
+            .collect()
+    };
+    let sharp: Vec<Vec<i64>> = (0..3)
+        .map(|c| {
+            (0..n * n)
+                .map(|p| {
+                    let (dx, dy) = (p % n - centre, p / n - centre);
+                    if dx * dx + dy * dy <= DISC_RADIUS * DISC_RADIUS {
+                        disc[c]
+                    } else {
+                        ground[c]
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    DISC_BLURS
+        .iter()
+        .map(|&radius| {
+            let planes: Vec<Vec<i64>> = sharp
+                .iter()
+                .map(|plane| blur(&blur(plane, radius, true), radius, false))
+                .collect();
+            (0..DISC_SIZE * DISC_SIZE)
+                .flat_map(|p| [planes[0][p], planes[1][p], planes[2][p]])
+                .map(|v| v as u16)
+                .collect()
+        })
+        .collect()
+}
+
+/// FNV-1a over the frames' samples as little-endian bytes.
+fn frames_checksum(frames: &[Vec<u16>]) -> u64 {
+    frames
+        .iter()
+        .flatten()
+        .flat_map(|v| v.to_le_bytes())
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, byte| {
+            (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// The values of a checked-in expected image: one row per line after a `#`
+/// header line.
+fn expected_samples(text: &str) -> Vec<f64> {
+    text.lines()
+        .filter(|line| !line.starts_with('#'))
+        .flat_map(str::split_whitespace)
+        .map(|v| v.parse().expect("expected sample must parse"))
+        .collect()
+}
+
+/// The 3-sample disc `frames` in a channel layout: grey is the Rec.601 luma of
+/// each pixel narrowed to `u16`, grey with alpha adds an opaque alpha sample,
+/// and RGBA keeps the colour and adds it.
+fn layout_frames(frames: &[Vec<u16>], spp: usize) -> Vec<Vec<u16>> {
+    const OPAQUE: u16 = 65535;
+    frames
+        .iter()
+        .map(|frame| {
+            frame
+                .chunks_exact(3)
+                .flat_map(|px| {
+                    let [r, g, b] = [px[0], px[1], px[2]].map(f32::from);
+                    let luma = (r * 0.299 + g * 0.587 + b * 0.114).clamp(0.0, 65535.0);
+                    let grey = (luma + 0.5) as u16;
+                    match spp {
+                        1 => vec![grey],
+                        2 => vec![grey, OPAQUE],
+                        4 => vec![px[0], px[1], px[2], OPAQUE],
+                        _ => px.to_vec(),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// `laplacian` over the whole disc image as one tile at 3 levels, with range
+/// projection `on` or off, in `u16` or in `f32`.
+fn fuse_disc(frames: &[Vec<u16>], f32_output: bool, on: bool) -> Vec<f64> {
+    let (n, count) = (DISC_SIZE as u32, frames.len());
+    let spp = (frames[0].len() / (DISC_SIZE * DISC_SIZE)) as u32;
+    let algo = registry::find_stack("laplacian").expect("laplacian must be registered");
+    let mut explicit = ParamValues::new();
+    explicit.insert("levels".to_string(), ParamValue::Int(3));
+    explicit.insert("range-projection".to_string(), ParamValue::Bool(on));
+    let resolved = params::resolve(
+        algo.params(),
+        &explicit,
+        &StackContext::new(count, n, n, spp),
+    )
+    .expect("resolve must succeed");
+    let values = params::resolved_values(&resolved);
+    let rect = Rect::new(0, 0, n, n);
+    if f32_output {
+        let wide = frames
+            .iter()
+            .map(|f| f.iter().map(|&v| f32::from(v)).collect())
+            .collect();
+        let stack = MemStack::new(n, n, spp, wide);
+        let ctx = TileCtx::on_demand(rect, count, spp, &stack);
+        let out = algo
+            .fuse_f32(&ctx, &values)
+            .expect("f32 fusion must succeed");
+        out.tile.samples.iter().map(|&v| f64::from(v)).collect()
+    } else {
+        let stack = MemStack::new(n, n, spp, frames.to_vec());
+        let ctx = TileCtx::on_demand(rect, count, spp, &stack);
+        let out = algo.fuse(&ctx, &values).expect("fusion must succeed");
+        out.tile.samples.iter().map(|&v| f64::from(v)).collect()
+    }
+}
+
+/// Name, disc colour, ground colour, frames checksum, expected `u16` and `f32` composites.
+type DiscScene = (
+    &'static str,
+    [i64; 3],
+    [i64; 3],
+    u64,
+    &'static str,
+    &'static str,
+);
+
+/// A disc image of each polarity, so both luma bounds are taken, fused with
+/// range projection on and compared sample by sample against expected
+/// composites computed independently of this crate: within 1 count in `u16`
+/// and within 1.0 count in `f32`. The frames' checksum guards the generator,
+/// and the projection must change the composite or the check proves nothing.
+#[test]
+fn range_projection_matches_the_reference_expectation() {
+    let scenes: [DiscScene; 2] = [
+        (
+            "bright disc on dark ground",
+            [60000, 52000, 44000],
+            [20000, 16000, 12000],
+            0xcf9d_95b1_b303_4f3d,
+            include_str!("../data/range-projection-bright-disc.txt"),
+            include_str!("../data/range-projection-bright-disc-f32.txt"),
+        ),
+        (
+            "dark disc on bright ground",
+            [6000, 5000, 4000],
+            [56000, 52000, 48000],
+            0xe346_3fe1_9b99_b218,
+            include_str!("../data/range-projection-dark-disc.txt"),
+            include_str!("../data/range-projection-dark-disc-f32.txt"),
+        ),
+    ];
+    for (scene, disc, ground, checksum, u16_text, f32_text) in scenes {
+        let frames = disc_frames(disc, ground);
+        assert_eq!(
+            frames_checksum(&frames),
+            checksum,
+            "{scene}: the generated frames differ from the ones the expectation was made from"
+        );
+        for (format, f32_output, text) in [("u16", false, u16_text), ("f32", true, f32_text)] {
+            assert_projects_to_expectation(&format!("{scene} {format}"), &frames, f32_output, text);
+        }
+    }
+}
+
+/// Fuses `frames` with range projection on and off, requires the projection to
+/// change the composite, and compares the projected one sample by sample with
+/// the expected text: within 1 count in `u16`, 1.0 in `f32`.
+fn assert_projects_to_expectation(label: &str, frames: &[Vec<u16>], f32_output: bool, text: &str) {
+    let on = fuse_disc(frames, f32_output, true);
+    let off = fuse_disc(frames, f32_output, false);
+    let expected = expected_samples(text);
+    assert_eq!(on.len(), expected.len(), "{label}: sample count");
+    assert!(
+        on.iter().zip(&off).any(|(a, b)| a != b),
+        "{label}: range projection changed nothing"
+    );
+    let (index, largest) = on
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .enumerate()
+        .fold(
+            (0, 0.0),
+            |best, (i, d)| if d > best.1 { (i, d) } else { best },
+        );
+    assert!(
+        largest <= 1.0,
+        "{label}: sample {index} is {largest} counts from the expectation"
+    );
+}
+
+/// Name, samples per pixel, then per scene (bright disc, dark disc) the frames'
+/// checksum and the expected `u16` and `f32` composites.
+type LayoutScenes = (&'static str, usize, [(u64, &'static str, &'static str); 2]);
+
+/// The scene colours of the two discs, as in [`range_projection_matches_the_reference_expectation`].
+const LAYOUT_DISCS: [([i64; 3], [i64; 3]); 2] = [
+    ([60000, 52000, 44000], [20000, 16000, 12000]),
+    ([6000, 5000, 4000], [56000, 52000, 48000]),
+];
+
+macro_rules! layout_scene {
+    ($checksum:expr, $name:literal) => {
+        (
+            $checksum,
+            include_str!(concat!("../data/range-projection-", $name, ".txt")),
+            include_str!(concat!("../data/range-projection-", $name, "-f32.txt")),
+        )
+    };
+}
+
+/// Grey, grey with alpha and RGBA stacks derived from the disc scenes project
+/// to the expected composites, alpha sample included: the range and the
+/// violation read the colour samples only, and the blend covers every sample.
+#[test]
+fn range_projection_channel_layouts_match_the_prototype() {
+    let layouts: [LayoutScenes; 3] = [
+        (
+            "grey",
+            1,
+            [
+                layout_scene!(0xe7fb_fa39_c51e_bf09, "grey-bright-disc"),
+                layout_scene!(0x25ee_7e58_ec6c_5e00, "grey-dark-disc"),
+            ],
+        ),
+        (
+            "grey with alpha",
+            2,
+            [
+                layout_scene!(0x1287_c333_b26c_48a1, "grey-alpha-bright-disc"),
+                layout_scene!(0x2361_9b65_d9a1_a7c0, "grey-alpha-dark-disc"),
+            ],
+        ),
+        (
+            "RGBA",
+            4,
+            [
+                layout_scene!(0xfe96_e716_5d09_a705, "rgba-bright-disc"),
+                layout_scene!(0xaaf2_c560_eeea_62d8, "rgba-dark-disc"),
+            ],
+        ),
+    ];
+    for (layout, spp, scenes) in layouts {
+        for (polarity, ((disc, ground), (checksum, u16_text, f32_text))) in ["bright", "dark"]
+            .into_iter()
+            .zip(LAYOUT_DISCS.into_iter().zip(scenes))
+        {
+            let frames = layout_frames(&disc_frames(disc, ground), spp);
+            assert_eq!(
+                frames_checksum(&frames),
+                checksum,
+                "{layout} {polarity} disc: the generated frames differ from the ones the expectation was made from"
+            );
+            for (format, f32_output, text) in [("u16", false, u16_text), ("f32", true, f32_text)] {
+                assert_projects_to_expectation(
+                    &format!("{layout} {polarity} disc {format}"),
+                    &frames,
+                    f32_output,
+                    text,
+                );
+            }
+        }
+    }
 }

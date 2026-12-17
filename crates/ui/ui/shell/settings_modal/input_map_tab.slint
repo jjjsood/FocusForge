@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The Input map section's content: the read-only three-column table, grouped
-// under one heading per task.
+// The Shortcuts section's content: one block per area, a row per action.
 
 import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
 import { FFScrollbar } from "../../components/ff_scrollbar.slint";
 import { FFSettingsSection } from "../../components/ff_settings_section.slint";
 import { FFStatusText } from "../../components/ff_status_text.slint";
-import { FFInputTableRow } from "../../components/ff_input_table_row.slint";
+import { FFShortcutRow } from "../../components/ff_shortcut_row.slint";
 import { Shell } from "../../shell_state.slint";
 
 export component FFInputMapTab inherits Rectangle {
@@ -26,37 +25,32 @@ export component FFInputMapTab inherits Rectangle {
             alignment: start;
 
             VerticalLayout {
-                VerticalLayout {
-                    spacing: ShellGeometry.settings-paragraph-gap;
-                    padding-bottom: Theme.space-3;
+                spacing: ShellGeometry.settings-paragraph-gap;
 
-                    if Shell.input-source != "": FFStatusText {
-                        text: Shell.input-source;
-                        wrap: word-wrap;
-                    }
-
-                    for problem in Shell.input-problems: FFStatusText {
-                        text: problem;
-                        tone: "failure";
-                        wrap: word-wrap;
-                    }
+                if Shell.input-source != "": FFStatusText {
+                    text: Shell.input-source;
+                    wrap: word-wrap;
                 }
 
-                FFInputTableRow {
-                    header: true;
-                    input-label: "INPUT";
-                    stacking-label: "STACKING";
-                    editor-label: "EDITOR";
+                for problem in Shell.input-problems: FFStatusText {
+                    text: problem;
+                    tone: "failure";
+                    wrap: word-wrap;
                 }
             }
 
-            for group in Shell.input-groups: FFSettingsSection {
-                heading: group.heading;
+            for area in Shell.shortcut-areas: FFSettingsSection {
+                heading: area.heading;
 
-                for row in group.rows: FFInputTableRow {
-                    input-label: row.input;
-                    stacking-label: row.stacking;
-                    editor-label: row.editor;
+                for row in area.rows: FFShortcutRow {
+                    label: row.label;
+                    chords: row.chords;
+                    previous: row.previous;
+                    state: row.state;
+                    message: row.message;
+                    clicked => { Shell.shortcut-row-clicked(row.binding); }
+                    applied => { Shell.shortcut-applied(); }
+                    cancelled => { Shell.shortcut-cancelled(); }
                 }
             }
         }

@@ -29,7 +29,7 @@ before you press the shutter.
 
 You can also drag the folder from your file manager onto the start page.
 
-![The window right after opening an eight-frame stack: the tab "frames" with an UNSAVED chip, the Fuse stack button, the first frame in the left pane, a "Not fused yet" card in the right pane, and the frame list on the right reading "8 frames · 0 excluded".](../assets/manual/first-stack/main-window.png)
+![The window right after opening an eight-frame stack: the tab "frames" with an Unsaved chip, the Fuse stack button, the first frame in the left pane, a "Not fused yet" card in the right pane, and the frame list on the right headed Frames 8 with the note 0 excluded.](../assets/manual/first-stack/main-window.png)
 
 *A freshly opened stack, ready to fuse.*
 
@@ -44,7 +44,7 @@ folder will not open: [Opening and fusing in detail](open-and-fuse.md).
 Click **Fuse stack** in the toolbar. The defaults suit most stacks, so there
 is nothing to set first.
 
-![The window during a fuse: the toolbar shows Pause and Cancel, the tab carries a play mark, the Frame pane shows 00.tif and the Composite pane shows the card "Preparing frames", and the bottom bar shows the current stage (Aligning), the frames done (1 of 8) and a progress bar.](../assets/manual/first-stack/fuse-running.png)
+![The window during a fuse: the toolbar shows Pause and Cancel, the Frame pane shows 00.tif and the Composite pane the aligned frame 02.tif in grey, the frame list is dimmed, and the bottom bar reads Aligning, 2 of 8, with a progress bar.](../assets/manual/first-stack/fuse-running.png)
 
 *A fuse in progress.*
 
@@ -61,7 +61,7 @@ When every frame lined up, the result is kept straight away: it becomes
 the project's first [checkpoint](../glossary.md#checkpoint) and the window
 switches to the editor to show it.
 
-![The editor after keeping the result: the fused mantis image in the right pane, the EDITOR half of the switch selected, and one checkpoint in the CHECKPOINTS list.](../assets/manual/intro/landing.png)
+![The editor after keeping the result: the fused mantis image in the right pane, the Editor half of the switch selected, and one checkpoint, Details, in the Checkpoints list, with Save checkpoint and Export image side by side beneath it.](../assets/manual/intro/landing.png)
 
 *The kept result, shown in the editor.*
 
@@ -79,7 +79,7 @@ walks you through it.
 
 ## Save the project
 
-Your result lives in the tab until you save it; the tab's **UNSAVED** chip
+Your result lives in the tab until you save it; the tab's **Unsaved** chip
 reminds you. Press `Ctrl+S` and choose a name. FocusForge writes one project
 file (`.ffp`) and the chip goes away. The project lets you come back later
 and change your mind. More: [Checkpoints and saving](history.md).
@@ -87,12 +87,12 @@ If you close the window first, FocusForge asks whether to save.
 
 ## Export the image
 
-1. Click **Export image** in the heading of the CHECKPOINTS list.
+1. Click **Export image**, beneath the Checkpoints list next to **Save checkpoint**.
 2. Choose a format: **TIFF** to keep every detail for further editing or
    printing, **JPEG** for sharing and the web.
 3. Click **Export**, choose the folder and name, and confirm.
 
-![The Export image dialog with TIFF selected: the lines "mantis-512-fused.ffp · Details" with a date and "Exporting the saved checkpoint you selected.", the Format row with TIFF, PNG, JPEG and DNG, TIFF SETTINGS with Bit depth 16-bit and Compression None, the METADATA switch turned on, and the buttons Cancel and Export](../assets/manual/export/export-tiff.png)
+![The Export image dialog with TIFF selected: the line "Details" with a date and time, the Format row with TIFF, PNG, JPEG and DNG, TIFF settings with Bit depth 16-bit and Compression None, the switch "Keep EXIF and colour profile" turned on, and the buttons Cancel and Export](../assets/manual/export/export-tiff.png)
 
 *The export dialog with the TIFF settings it starts with.*
 

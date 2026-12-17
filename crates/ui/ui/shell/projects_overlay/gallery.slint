@@ -7,55 +7,86 @@ import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
 import { FFProjectCard } from "../../components/ff_project_card.slint";
 import { FFScrollbar } from "../../components/ff_scrollbar.slint";
-import { Shell } from "../../shell_state.slint";
+import { FFSectionHeading } from "../../components/ff_section_heading.slint";
+import { FFStatusText } from "../../components/ff_status_text.slint";
+import { Shell, ProjectCardView } from "../../shell_state.slint";
+
+// A card drawn from its row, shared by the grid and the dragged copy.
+component GalleryCard inherits FFProjectCard {
+    in property <ProjectCardView> card;
+
+    kind: self.card.kind;
+    opened: self.card.opened;
+    current: self.card.current;
+    unsaved: self.card.unsaved;
+    fusing: self.card.fusing;
+    fusing-fraction: self.card.fusing-fraction;
+    project-name: self.card.project-name;
+    meta-text: self.card.meta-text;
+    badge-text: self.card.badge-text;
+    badge-unsure: self.card.badge-unsure;
+    time-span: self.card.time-span;
+    has-picture: self.card.has-picture;
+    picture: self.card.picture;
+    glyph: self.card.kind == "failed" ? @image-url("../../../../../assets/icons/triangle-alert.svg")
+        : self.card.kind == "sources-missing" ? @image-url("../../../../../assets/icons/circle-alert.svg")
+        : self.card.kind == "cancelled" ? @image-url("../../../../../assets/icons/x.svg")
+        : @image-url("../../../../../assets/icons/folder.svg");
+    headline: self.card.headline;
+    stage: self.card.stage;
+    reason: self.card.reason;
+    action-label: self.card.action-label;
+}
 
 export component FFProjectsGallery inherits Rectangle {
     out property <length> viewport-width: viewport.width;
     changed viewport-width => { Shell.gallery-width-changed(self.viewport-width); }
 
-    background: transparent;
+    // The first card row starts one line lower while there is a notice.
+    property <length> grid-top: ShellGeometry.projects-gallery-grid-y + notice.height;
 
-    HorizontalLayout {
-        x: 32px;
-        y: 16px;
-        width: parent.width - 64px;
-        height: 26px;
-
-        Text {
-            text: Shell.gallery-heading;
-            color: Theme.text-primary;
-            font-size: Theme.text-emphasis.size;
-            font-weight: Theme.text-emphasis.weight;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-        }
-        Text {
-            text: Shell.gallery-count-text;
-            color: Theme.text-muted;
-            font-size: Theme.text-body.size;
-            font-weight: Theme.text-body.weight;
-            vertical-alignment: center;
-        }
+    FFSectionHeading {
+        x: ShellGeometry.projects-gallery-inset;
+        y: ShellGeometry.projects-gallery-heading-y;
+        width: parent.width - 2 * ShellGeometry.projects-gallery-inset;
+        group: true;
+        collapsible: false;
+        prominent: true;
+        label: Shell.gallery-heading;
+        count: Shell.gallery-count-text;
+        note: Shell.gallery-note;
     }
 
-    if Shell.project-cards.length == 0: Text {
-        text: "No projects open";
-        x: 32px;
-        y: 52px;
-        width: parent.width - 64px;
-        height: parent.height - 52px;
-        color: Theme.text-muted;
-        font-size: Theme.text-body.size;
-        font-weight: Theme.text-body.weight;
+    // One line, or as many as the text needs; nothing while there is no notice.
+    notice := FFStatusText {
+        text: Shell.gallery-notice;
+        visible: self.text != "";
+        x: ShellGeometry.projects-gallery-inset;
+        y: ShellGeometry.projects-gallery-heading-y + ShellGeometry.group-heading-height;
+        width: parent.width - 2 * ShellGeometry.projects-gallery-inset;
+        height: Shell.gallery-notice == "" ? 0px
+            : max(ShellGeometry.projects-gallery-notice-height, self.preferred-height);
+        wrap: word-wrap;
+    }
+
+    if Shell.project-cards.length == 0: FFStatusText {
+        text: @tr("Projects gallery, empty state" => "No projects open");
+        x: ShellGeometry.projects-gallery-inset;
+        y: root.grid-top;
+        width: parent.width - 2 * ShellGeometry.projects-gallery-inset;
+        height: parent.height - root.grid-top;
         horizontal-alignment: center;
-        vertical-alignment: center;
     }
 
+    // 2 px of slack on every side: `FFProjectCard`'s drop-target ring paints
+    // 2 px outside the card's own box, and a card flush against this clip --
+    // the grid's first row and column always are -- would have it cut off.
     viewport := Rectangle {
-        x: 32px;
-        y: 52px;
-        width: parent.width - 32px - ShellGeometry.scrollbar-width - Theme.space-2 - 32px;
-        height: parent.height - 52px;
+        x: ShellGeometry.projects-gallery-inset - 2px;
+        y: root.grid-top - 2px;
+        width: parent.width - self.x - ShellGeometry.scrollbar-width - Theme.space-2
+            - ShellGeometry.projects-gallery-inset;
+        height: parent.height - self.y;
         clip: true;
         changed height => { Shell.gallery-viewport-height-changed(self.height); }
 
@@ -68,40 +99,30 @@ export component FFProjectsGallery inherits Rectangle {
             }
         }
 
-        // 2 px of slack on every side: `FFProjectCard`'s `current` ring
-        // paints 2 px outside the card's own box, and a card flush against
-        // this viewport's own clip -- the grid's first row and column
-        // always are -- would have that ring cut off with nowhere to go.
         cards-layer := Rectangle {
             x: 2px;
             y: 2px - Shell.gallery-scroll-y;
             width: parent.width - 4px;
             height: Shell.gallery-content-height;
 
-            for card[i] in Shell.project-cards: FFProjectCard {
-                x: card.x;
-                y: card.y;
-                kind: card.kind;
-                opened: card.opened;
-                current: card.current;
-                unsaved: card.unsaved;
-                fusing: card.fusing;
-                fusing-fraction: card.fusing-fraction;
-                project-name: card.project-name;
-                meta-text: card.meta-text;
-                has-picture: card.has-picture;
-                picture: card.picture;
-                glyph: card.kind == "failed" ? @image-url("../../../../../assets/icons/triangle-alert.svg")
-                    : card.kind == "sources-missing" ? @image-url("../../../../../assets/icons/circle-alert.svg")
-                    : card.kind == "cancelled" ? @image-url("../../../../../assets/icons/x.svg")
-                    : @image-url("../../../../../assets/icons/folder.svg");
-                headline: card.headline;
-                stage: card.stage;
-                reason: card.reason;
-                action-label: card.action-label;
+            for row[i] in Shell.project-cards: GalleryCard {
+                card: row;
+                x: row.x;
+                y: row.y;
+                drop-target: i == Shell.gallery-drop-target;
                 clicked => { Shell.projects-card-clicked(i); }
                 action-clicked => { Shell.projects-card-action-clicked(i); }
                 close-clicked => { Shell.projects-card-close-clicked(i); }
+                drag-pointer(kind, x, y) => {
+                    Shell.projects-card-drag-pointer(i, kind, row.x + x, row.y + y);
+                }
+            }
+
+            if Shell.gallery-dragged-card >= 0: GalleryCard {
+                card: Shell.project-cards[Shell.gallery-dragged-card];
+                x: self.card.x + Shell.gallery-drag-offset-x;
+                y: self.card.y + Shell.gallery-drag-offset-y;
+                floating: true;
             }
         }
     }

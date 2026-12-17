@@ -44,7 +44,7 @@ export component FFPane inherits Rectangle {
     callback undock-requested();
 
     background: Theme.surface-canvas;
-    border-radius: Theme.radius-md;
+    border-radius: Theme.radius-row;
 
     // A square clip keeps the pane's contents out of an offscreen layer; the
     // corner caps below restore the rounded outline.
@@ -110,18 +110,17 @@ export component FFPane inherits Rectangle {
             number: mark.number;
             icon-color: mark.anchor.color;
             label: mark.text;
-            bordered: true;
         }
 
         // Fills the four corners outside the rounded outline with the colour
         // behind the pane.
         Rectangle {
-            x: -Theme.radius-md;
-            y: -Theme.radius-md;
-            width: parent.width + 2 * Theme.radius-md;
-            height: parent.height + 2 * Theme.radius-md;
-            border-width: Theme.radius-md;
-            border-radius: 2 * Theme.radius-md;
+            x: -Theme.radius-row;
+            y: -Theme.radius-row;
+            width: parent.width + 2 * Theme.radius-row;
+            height: parent.height + 2 * Theme.radius-row;
+            border-width: Theme.radius-row;
+            border-radius: 2 * Theme.radius-row;
             border-color: Theme.surface-base;
         }
     }
@@ -137,8 +136,8 @@ export component FFPane inherits Rectangle {
     }
 
     pane-undock := FFUndockControl {
-        x: parent.width - ShellGeometry.pane-chrome-inset - self.width;
-        y: ShellGeometry.pane-chrome-inset;
+        x: parent.width - ShellGeometry.undock-inset - self.width;
+        y: ShellGeometry.undock-inset;
         enabled: root.undock-enabled;
         dock-back: root.dock-back;
         visible: (root.project-loaded || root.live-stack) && root.undock-enabled;
@@ -146,7 +145,7 @@ export component FFPane inherits Rectangle {
     }
 
     Rectangle {
-        border-radius: Theme.radius-md;
+        border-radius: Theme.radius-row;
         border-width: root.accent-border ? 1px : 0px;
         border-color: Theme.accent-default;
     }

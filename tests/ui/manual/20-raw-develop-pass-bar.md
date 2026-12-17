@@ -1,13 +1,13 @@
 # Watch the progress bar while a camera-RAW stack is developed, then hand over to alignment
-Start: --open .scratch/develop-bar/frames
+Start: --language en --open .scratch/develop-bar/frames
 The launch is `target/debug/focusforge-gui --open .scratch/develop-bar/frames`.
 Before the first step, make a folder of 20 copies of one real camera RAW file (a Fujifilm X-S10 `.raf` of about 19 MB, about 380 MB in all; it is never part of the repository). Take the file from your local camera-sample folder, `$FOCUSFORGE_RAW_SAMPLES`:
 `mkdir -p .scratch/develop-bar/frames`
 `for i in $(seq -w 1 20); do cp "$FOCUSFORGE_RAW_SAMPLES/fujifilm-x-s10.raf" .scratch/develop-bar/frames/frame-$i.raf; done`
 The window then shows one project named "frame-01-20" with 20 frames. A stack of RAW files first develops every frame once, before the stack moves on to alignment. With 20 copies that pass takes from about 10 to 40 seconds, and the bottom bar shows it: the word "Developing" and a count "<k> of 20". The alignment of 20 RAW frames then runs for minutes, so the journey stops it with **Cancel** and never waits for a fused result. Read the bottom bar (`AppWindow::bottom-bar`) with a screenshot right after each step: the develop pass is short.
 ## The folder before any run
-1. Click **Images** (`FFDockTabs::images-tab`).
-   Expect: the dock header reads "20 frames · 0 excluded".
+1. Click **Images** (`FFDock::dock-tabs`).
+   Expect: the dock header reads "Frames" with the count "20" and the note "0 excluded".
 2. Click the first frame row (`FFImageRow::area` 0).
    Expect: the left pane label (`FFCanvas::pane-left`) reads "frame-01.raf".
 3. Click **Export image** (`FFCheckpointPanel::checkpoint-export`) before any run.
@@ -43,7 +43,7 @@ The window then shows one project named "frame-01-20" with 20 frames. A stack of
 16. Click **Cancel** (`FFToolbar::cancel-button`) while the status text still reads "Developing".
     Expect: (within 120 s) the toolbar shows **Fuse stack** and neither **Pause** nor **Cancel** (read with `buttons AppWindow::toolbar`); the bottom bar shows no status text.
 17. Click **Projects** (`FFTabStrip::projects-button`).
-    Expect: the overlay (`AppWindow::projects-overlay`) shows one card headed "Cancelled" whose stage line reads "STOPPED WHILE DEVELOPING".
+    Expect: the overlay (`AppWindow::projects-overlay`) shows one card headed "Cancelled" whose stage line reads "Stopped while developing".
 18. Click **Projects** (`FFTabStrip::projects-button`) again.
     Expect: the overlay is gone and the toolbar shows **Fuse stack** (`FFToolbar::fuse-button`).
 ## A last look at the develop pass

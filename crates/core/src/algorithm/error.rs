@@ -53,8 +53,36 @@ pub enum AlgorithmError {
     #[error("the accelerator failed: {detail}")]
     BackendLost { detail: String },
 
+    /// An accelerator refused an allocation with a single tile in flight; the
+    /// tile and every later one are finished on the CPU.
+    #[error(
+        "GPU ran out of device memory at one tile in flight: {detail}; finishing on the CPU path"
+    )]
+    DeviceOutOfMemory { detail: String },
+
+    /// A backend cannot reproduce a tile on its device; the tile is finished
+    /// on the host and the device stays in use.
+    #[error("{reason}; finishing the tile on the CPU path")]
+    HostRequired { reason: String },
+
     /// The run's control requested a cancel before every frame was
     /// registered; the driver started no registration after reading it.
     #[error("alignment cancelled")]
     Cancelled,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AlgorithmError;
+
+    #[test]
+    fn host_required_names_the_reason_and_the_host_path() {
+        let error = AlgorithmError::HostRequired {
+            reason: "a score past the window ceiling".to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "a score past the window ceiling; finishing the tile on the CPU path"
+        );
+    }
 }

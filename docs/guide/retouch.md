@@ -15,35 +15,35 @@ edits on top of it: you can undo them one by one, keep them as a
 [checkpoint](../glossary.md#checkpoint), and go back to the untouched result
 at any time (see [Checkpoints and saving](history.md)).
 
-![The FocusForge window in editor mode: the function bar with the Brush and Pipette chips and Undo, Redo and Save checkpoint above the Frame and Composite panes, and the dock with the STACKING / EDITOR switch, the CHECKPOINTS list, the Results group and the list of source frames](../assets/manual/retouch/retouch-editor.png)
+![The FocusForge window in editor mode: the function bar with the Brush and Pipette chips and Undo and Redo above the Frame and Composite panes, and the dock with the Stacking / Editor switch, the Sources tab, the Results group, the list of source frames and, at the bottom, the Checkpoints list with the buttons Save checkpoint and Export image side by side beneath it](../assets/manual/retouch/retouch-editor.png)
 
-*The window in editor mode: the brush in the toolbar, the results and source frames in the dock.*
+*The window in editor mode: the brush in the toolbar, the results, source frames and checkpoints in the dock.*
 
 ## Switch to the editor
 
-The switch at the top of the dock has two halves, **STACKING** and
-**EDITOR**. Click **EDITOR** to retouch the checkpoint selected in **CHECKPOINTS**, and
-**STACKING** to go back to the frame list and the fusion settings.
+The switch at the top of the dock has two halves, **Stacking** and
+**Editor**. Click **Editor** to retouch the checkpoint selected in **Checkpoints**, and
+**Stacking** to go back to the frame list and the fusion settings.
 
 When a fuse finishes and its result is kept (if FocusForge asks "Keep this
 fused result?", by clicking **Keep**), the window switches to the editor by
 itself, as long as you are still looking at that tab. A saved [project](../glossary.md#project) you open
-starts in **STACKING**; click **EDITOR** to retouch it.
+starts in **Stacking**; click **Editor** to retouch it.
 
 In the editor the window changes in three places:
 
 - The toolbar shows the function bar instead of **Fuse stack**: the
-  **Brush** and **Pipette** chips at the left, **Undo**, **Redo** and **Save
-  checkpoint** at the right.
+  **Brush** and **Pipette** chips at the left, **Undo** and **Redo** at the
+  right.
 - The dock's list stops being the place where you arrange frames. It has no
   **Images** and **Settings** tabs. A **Results** group lists your earlier
   results above the frames (see [Paint from an earlier
   result](#paint-from-an-earlier-result)); under the heading with the number
-  of frames (for example "8 frames") every row shows the frame's colour and
+  of frames (for example "Frames 8") every row shows the frame's colour and
   its number. Rows cannot be excluded, removed or dragged here.
 - The **Composite** pane becomes paintable.
 
-**EDITOR** is greyed out, and cannot be selected, when there is nothing to
+**Editor** is greyed out, and cannot be selected, when there is nothing to
 retouch:
 
 - the tab has no fused result yet;
@@ -53,7 +53,7 @@ retouch:
   again (see [Fuse the stack](first-stack.md#fuse-the-stack)) and the editor is
   available for the new result.
 
-Switching to **STACKING** and back keeps your brush settings and any strokes
+Switching to **Stacking** and back keeps your brush settings and any strokes
 you have not saved yet.
 
 ## Choose the frame to paint from
@@ -63,7 +63,7 @@ The brush paints from the selected source: a frame, or an earlier result (see
 pane on the left shows it, with its file name in the pane's label, so you can
 see exactly what the brush will put down.
 
-![The source list in editor mode: each row shows a preview, a colour bar, the file name and the frame's number; the second frame row, 01.tif, is selected and outlined](../assets/manual/retouch/retouch-source-list.png)
+![The source list in editor mode: each row shows a preview, a colour bar, the file name and, beneath it, Frame 1 to Frame 7; the second frame row, 01.tif, is outlined](../assets/manual/retouch/retouch-source-list.png)
 
 *The source list in the editor: the Results group above the frames. The selected frame (here 01.tif, number 2) is outlined; its colour bar matches its colour in the overlay.*
 
@@ -77,7 +77,7 @@ There are four ways to choose it:
   source, and the pipette turns itself off. The click paints nothing. The
   chevron beside **Pipette** opens a short reminder of the gesture.
 - **Alt + click** on a point does the same as the pipette without arming it
-  first. It works in **STACKING** mode too.
+  first. It works in **Stacking** mode too.
 
 While the pipette is armed, or while you hold Alt, the cursor shows the
 colour of the frame under the pointer, so you can see which frame a click
@@ -89,7 +89,7 @@ will pick before you click.
 > through its neighbours with Ctrl + wheel and watch the **Frame** pane.
 
 How the rows look (a compact list, small previews or large previews) is set
-by **Presentation** on the settings window's
+by **Show images as** on the settings window's
 [**Appearance**](settings-window.md#appearance) page.
 
 ## Paint from an earlier result
@@ -115,15 +115,15 @@ A row can carry a small label:
 
 | Label | Meaning |
 |---|---|
-| **BASE** | The checkpoint you are editing. Painting from it takes an area back to how it was before your strokes. |
-| **FUSION** | The fuse the checkpoint you are editing was made from, when that is another row. |
-| **UNSAVED** | A result that is in the window but not in the project file yet. |
+| **Base** | The checkpoint you are editing. Painting from it takes an area back to how it was before your strokes. |
+| **Fusion** | The fuse the checkpoint you are editing was made from, when that is another row. |
+| **Unsaved** | A result that is in the window but not in the project file yet. |
 
 Under the rows, a line such as "2 hidden: different alignment" counts the
 checkpoints that cannot be used and says why. A result is hidden when it was
-made from different source frames ("different source frames"), aligned
+made from different source frames ("different frames"), aligned
 differently ("different alignment"), cropped differently ("different crop")
-or has another size ("different dimensions"): its pixels would not line up
+or has another size ("different size"): its pixels would not line up
 with the ones you are editing.
 
 Good to know:
@@ -176,9 +176,9 @@ bar. The click that closes them does nothing else: it paints no stroke.
 
 Your size, softness, opacity, mode and the Preview switch are remembered when you quit.
 
-![The editor toolbar: the Brush chip reading Normal, the Pipette chip, and at the right Undo, Redo and Save checkpoint](../assets/manual/retouch/retouch-toolbar.png)
+![The editor toolbar: the Brush chip reading Normal, the Pipette chip, and at the right the Undo and Redo arrows, Undo available, Redo dimmed](../assets/manual/retouch/retouch-toolbar.png)
 
-*The toolbar after one stroke: Undo and Save checkpoint are now available.*
+*The toolbar after one stroke: Undo is now available; Save checkpoint, beneath the Checkpoints list, is too.*
 
 Softness decides how a stroke blends in. The inner part of the brush paints
 the source fully; from there to the outer edge it fades out evenly to
@@ -197,8 +197,8 @@ mode: N for Normal, L for Lighten, D for Darken and T for Detail.
 > brush leaves a visible outline unless both frames match exactly there.
 
 **Shift + mouse wheel** over the image changes **Size** without opening the
-settings. The keys and wheel gestures can be changed on the settings window's
-[**Input map**](settings-window.md#input-map) page.
+settings. The keys can be changed under
+[**Shortcuts**](settings-window.md#shortcuts) in the settings window.
 
 ### Blend modes
 
@@ -253,7 +253,7 @@ Some things to know while painting:
   change them before releasing the button.
 - Panning (middle-button drag, or Space + left drag) and zooming (mouse
   wheel) work as usual and do not paint; see [The window](gui.md).
-- Dragging in **STACKING** mode paints nothing.
+- Dragging in **Stacking** mode paints nothing.
 
 ## Undo and redo
 
@@ -267,19 +267,19 @@ time; **Redo** puts back what you undid, in order. A new stroke after an undo
 discards everything **Redo** was holding, so redo first if you want it back.
 
 Both buttons are greyed out when there is nothing to undo or redo. The keys
-work in editor mode only; you can change them on the settings window's
-**Input map** page.
+work in editor mode only; you can change them under
+[**Shortcuts**](settings-window.md#shortcuts).
 
 ## Keep your strokes: Save checkpoint
 
-**Save checkpoint**, at the right end of the toolbar, keeps every stroke you
-have made as a new checkpoint at the top of the CHECKPOINTS list; the new row
+**Save checkpoint**, beneath the Checkpoints list next to **Export image**, keeps every stroke you
+have made as a new checkpoint at the top of the Checkpoints list; the new row
 flashes briefly. The button is available as soon as there is at least one
 stroke that is not in a checkpoint yet.
 
 After saving, **Undo** and **Redo** are greyed out: those strokes now belong
 to the checkpoint. To take them back, click the checkpoint you started from
-in the CHECKPOINTS list.
+in the Checkpoints list.
 
 A new checkpoint is held in the tab until you save the project. Strokes you
 have not saved as a checkpoint are not dropped silently: fusing again,
@@ -316,10 +316,6 @@ background there is clean.
 > **Note:** Retouching can only paint from frames you have. If no frame holds
 > an area sharp, the brush cannot create that detail; see
 > [Focus gaps](../stacking/failure-images.md#focus-gaps).
-
-On a RAW project the result holds unclipped 32-bit float samples: a live
-stroke blends in 32-bit float, and the canvas, the saved view and every export
-clip the result once, to 16 bits.
 
 ## From the command line
 

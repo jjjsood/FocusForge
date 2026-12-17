@@ -8,18 +8,18 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::crash::{crash_dir, read_dir_sorted, rfc3339};
+use crate::crash::{read_dir_sorted, rfc3339, utc_stamp};
 
 /// The marker's extension. It is neither of the two extensions a bundle
 /// collects, so a marker is never bundled and never counted as a crash of
 /// its own.
 const MARKER_EXTENSION: &str = "reported";
 
-/// The file stems of every crash in `data_dir` that carries no reported
+/// The file stems of every crash in `crash_dir` that carries no reported
 /// marker, sorted. No crash file's bytes are read, so a truncated report
 /// still counts; a crash directory that cannot be read yields nothing.
-pub fn unreported(data_dir: &Path) -> Vec<String> {
-    let names: Vec<String> = read_dir_sorted(&crash_dir(data_dir))
+pub fn unreported(crash_dir: &Path) -> Vec<String> {
+    let names: Vec<String> = read_dir_sorted(crash_dir)
         .into_iter()
         .map(|(_, name)| name)
         .collect();
@@ -42,12 +42,11 @@ pub fn unreported(data_dir: &Path) -> Vec<String> {
 /// directory, holding the instant of the marking. Marking a crash twice
 /// overwrites its marker. Every id is attempted, and the first error is
 /// returned once all of them have been.
-pub fn mark_reported(data_dir: &Path, crashes: &[String]) -> std::io::Result<()> {
+pub fn mark_reported(dir: &Path, crashes: &[String]) -> std::io::Result<()> {
     if crashes.is_empty() {
         return Ok(());
     }
-    let dir = crash_dir(data_dir);
-    let mut failure = std::fs::create_dir_all(&dir).err();
+    let mut failure = std::fs::create_dir_all(dir).err();
     let marked_at = rfc3339(focusforge_core::project::seal::now_unix());
     for id in crashes {
         if let Err(e) = std::fs::write(dir.join(format!("{id}.{MARKER_EXTENSION}")), &marked_at) {
@@ -61,18 +60,54 @@ pub fn mark_reported(data_dir: &Path, crashes: &[String]) -> std::io::Result<()>
 }
 
 /// The crash ids among `paths`: the stems of those lying directly in
-/// `data_dir`'s crash directory and ending in `.json` or `.dmp`, sorted.
-/// Every other path, a collected log file included, yields nothing.
-pub fn crash_ids(data_dir: &Path, paths: &[PathBuf]) -> Vec<String> {
-    let dir = crash_dir(data_dir);
+/// `crash_dir` and ending in `.json` or `.dmp`, sorted. Every other path, a
+/// collected log file included, yields nothing.
+pub fn crash_ids(crash_dir: &Path, paths: &[PathBuf]) -> Vec<String> {
     paths
         .iter()
-        .filter(|path| path.parent() == Some(dir.as_path()))
+        .filter(|path| path.parent() == Some(crash_dir))
         .filter_map(|path| path.file_name()?.to_str().and_then(evidence_stem))
         .map(str::to_string)
         .collect::<BTreeSet<String>>()
         .into_iter()
         .collect()
+}
+
+/// The crash files in `dir` (evidence and `.reported` markers) whose stem
+/// time is at or after `since`, and those before it, as (after, before). A
+/// file whose name carries no `YYYYMMDDTHHMMSSZ` stem prefix, any other
+/// file and any folder is in neither.
+pub fn split_at(dir: &Path, since: i64) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let cut = utc_stamp(since);
+    let marker_suffix = format!(".{MARKER_EXTENSION}");
+    read_dir_sorted(dir)
+        .into_iter()
+        .filter_map(|(path, name)| {
+            let stem = evidence_stem(&name).or_else(|| name.strip_suffix(&marker_suffix))?;
+            let stamp = stem.get(..16).filter(|stamp| is_stamp(stamp))?;
+            Some((path, stamp >= cut.as_str()))
+        })
+        .fold(
+            (Vec::new(), Vec::new()),
+            |(mut after, mut before), (path, late)| {
+                if late {
+                    after.push(path)
+                } else {
+                    before.push(path)
+                }
+                (after, before)
+            },
+        )
+}
+
+/// Whether `text` is shaped like [`utc_stamp`]'s `YYYYMMDDTHHMMSSZ`.
+fn is_stamp(text: &str) -> bool {
+    text.len() == 16
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 => b == b'T',
+            15 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        })
 }
 
 /// The stem of a crash evidence file name, or `None` for anything that is
@@ -112,7 +147,7 @@ mod tests {
         seed(&crate::crash::crash_dir(dir.path()));
 
         assert_eq!(
-            unreported(dir.path()),
+            unreported(&crate::crash::crash_dir(dir.path())),
             vec![
                 "20260918T010203Z-focusforge-cli-7".to_string(),
                 "20260918T010204Z-focusforge-cli-8".to_string(),
@@ -128,7 +163,7 @@ mod tests {
         std::fs::write(crashes.join("frame.tif"), b"II*\0").unwrap();
         std::fs::write(crashes.join("notes.txt"), b"hello").unwrap();
 
-        assert!(unreported(dir.path()).is_empty());
+        assert!(unreported(&crate::crash::crash_dir(dir.path())).is_empty());
     }
 
     #[test]
@@ -139,7 +174,7 @@ mod tests {
         std::fs::write(crashes.join("20260918T010203Z-focusforge-cli-7.json"), b"").unwrap();
 
         assert_eq!(
-            unreported(dir.path()),
+            unreported(&crate::crash::crash_dir(dir.path())),
             vec!["20260918T010203Z-focusforge-cli-7".to_string()]
         );
     }
@@ -148,7 +183,7 @@ mod tests {
     fn a_missing_crash_directory_holds_no_crash() {
         let dir = tempfile::tempdir().unwrap();
 
-        assert!(unreported(dir.path()).is_empty());
+        assert!(unreported(&crate::crash::crash_dir(dir.path())).is_empty());
         assert!(unreported(&dir.path().join("absent")).is_empty());
     }
 
@@ -158,14 +193,10 @@ mod tests {
         let crashes = crate::crash::crash_dir(dir.path());
         seed(&crashes);
 
-        mark_reported(
-            dir.path(),
-            &["20260918T010204Z-focusforge-cli-8".to_string()],
-        )
-        .unwrap();
+        mark_reported(&crashes, &["20260918T010204Z-focusforge-cli-8".to_string()]).unwrap();
 
         assert_eq!(
-            unreported(dir.path()),
+            unreported(&crate::crash::crash_dir(dir.path())),
             vec!["20260918T010203Z-focusforge-cli-7".to_string()]
         );
         assert!(
@@ -186,11 +217,11 @@ mod tests {
         seed(&crate::crash::crash_dir(dir.path()));
         let ids = vec!["20260918T010203Z-focusforge-cli-7".to_string()];
 
-        mark_reported(dir.path(), &ids).unwrap();
-        mark_reported(dir.path(), &ids).unwrap();
+        mark_reported(&crate::crash::crash_dir(dir.path()), &ids).unwrap();
+        mark_reported(&crate::crash::crash_dir(dir.path()), &ids).unwrap();
 
         assert_eq!(
-            unreported(dir.path()),
+            unreported(&crate::crash::crash_dir(dir.path())),
             vec!["20260918T010204Z-focusforge-cli-8".to_string()]
         );
     }
@@ -201,11 +232,7 @@ mod tests {
         let crashes = crate::crash::crash_dir(dir.path());
         seed(&crashes);
 
-        mark_reported(
-            dir.path(),
-            &["20260918T010203Z-focusforge-cli-7".to_string()],
-        )
-        .unwrap();
+        mark_reported(&crashes, &["20260918T010203Z-focusforge-cli-7".to_string()]).unwrap();
 
         let marker =
             std::fs::read_to_string(crashes.join("20260918T010203Z-focusforge-cli-7.reported"))
@@ -221,7 +248,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         seed(&crate::crash::crash_dir(dir.path()));
         mark_reported(
-            dir.path(),
+            &crate::crash::crash_dir(dir.path()),
             &[
                 "20260918T010203Z-focusforge-cli-7".to_string(),
                 "20260918T010204Z-focusforge-cli-8".to_string(),
@@ -230,7 +257,8 @@ mod tests {
         .unwrap();
 
         let manifest = crate::bundle::manifest(&crate::bundle::Options {
-            data_dir: Some(dir.path().to_path_buf()),
+            log_dir: None,
+            crash_dir: Some(crate::crash::crash_dir(dir.path())),
             config_dir: None,
             include_minidumps: true,
         });
@@ -251,7 +279,7 @@ mod tests {
         let crashes = crate::crash::crash_dir(dir.path());
 
         let ids = crash_ids(
-            dir.path(),
+            &crashes,
             &[
                 dir.path().join("logs/focusforge.jsonl"),
                 dir.path().join("logs/focusforge.1.jsonl"),
@@ -268,6 +296,46 @@ mod tests {
             vec![
                 "20260918T010203Z-focusforge-cli-7".to_string(),
                 "20260918T010204Z-focusforge-cli-8".to_string(),
+            ]
+        );
+    }
+
+    // tier: synthetic; layer: core unit
+    #[test]
+    fn crash_files_split_at_the_cut_off_and_foreign_names_stay_out() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "20260918T010203Z-focusforge-cli-7.json",
+            "20260918T010203Z-focusforge-cli-7.reported",
+            "20260918T010204Z-focusforge-cli-8.dmp",
+            "20260918T010205Z-focusforge-cli-9.json",
+            "notes.txt",
+            "short.json",
+            "2026091XT010203Z-focusforge-cli-1.json",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("20260918T010206Z-dir.json")).unwrap();
+        let names = |paths: Vec<PathBuf>| -> Vec<String> {
+            paths
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        // 2026-09-18T01:02:04Z
+        let (after, before) = split_at(dir.path(), 1_789_693_324);
+        assert_eq!(
+            names(before),
+            vec![
+                "20260918T010203Z-focusforge-cli-7.json",
+                "20260918T010203Z-focusforge-cli-7.reported"
+            ]
+        );
+        assert_eq!(
+            names(after),
+            vec![
+                "20260918T010204Z-focusforge-cli-8.dmp",
+                "20260918T010205Z-focusforge-cli-9.json"
             ]
         );
     }

@@ -7,7 +7,7 @@
 //! this, and a copy living in a test file would be rewritten twice.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::algorithm::{AlgorithmError, Sharpness, StackAlgorithm, TileOutput};
@@ -48,8 +48,9 @@ pub struct FusionConsumer {
     composite: Mutex<Option<TiffWriter>>,
     zmap: Mutex<Option<ZMapWriter>>,
     /// The Z-Map's frame count when a Z-Map is written: the bound its indices
-    /// are validated against before the Z-Map lock is taken.
-    zmap_frames: Option<u32>,
+    /// are validated against before the Z-Map lock is taken. Set once, when
+    /// the outputs open.
+    zmap_frames: OnceLock<Option<u32>>,
     /// Encode buffers, one per `write_output` call in flight, reused across
     /// calls.
     buffers: Mutex<Vec<Vec<u8>>>,
@@ -60,17 +61,42 @@ pub struct FusionConsumer {
     /// `None` means both outputs are declared at the full frame extent;
     /// `Some(rect)` means both are declared at `rect`'s dimensions, and
     /// every written tile is clipped to `rect` and translated by
-    /// `-(rect.x, rect.y)` before it reaches either writer.
-    crop: Option<Rect>,
-    /// Folded each written tile when a front end subscribed to the
-    /// composite preview.
-    preview: Option<Arc<PreviewMosaic>>,
+    /// `-(rect.x, rect.y)` before it reaches either writer. Set once, when
+    /// the outputs open.
+    crop: OnceLock<Option<Rect>>,
+    /// What a front end subscribed to; set once, before the outputs open.
+    preview: OnceLock<Preview>,
+    /// Whether the outputs are open, so a write that arrives first can wait.
+    gate: Mutex<Gate>,
+    opened: Condvar,
+}
+
+/// The previews a front end subscribed to.
+struct Preview {
+    /// Folded each written tile.
+    composite: Option<Arc<PreviewMosaic>>,
     /// How the composite preview narrows an `f32` RAW composite to 16 bits;
     /// `None` clamps each sample.
     clip: Option<HighlightClip>,
-    /// Folded each written tile when a front end subscribed to the heat
-    /// preview, with the score that maps to the hottest value.
+    /// Folded each written tile with the score that maps to the hottest
+    /// value.
     heat: Option<(Arc<PreviewMosaic>, f64)>,
+}
+
+#[derive(Default)]
+struct Gate {
+    phase: Phase,
+    /// Writes parked until the outputs open.
+    #[cfg(test)]
+    parked: usize,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Pending,
+    Open,
+    Aborted,
 }
 
 /// The frame extent and count [`FusionConsumer::create_as`] needs to size both
@@ -132,6 +158,47 @@ impl FusionConsumer {
         geometry: FusionGeometry,
         format: SampleFormat,
     ) -> Result<Self, AlgorithmError> {
+        let consumer = Self::pending(algorithm, values, format);
+        consumer.open_outputs(composite_path, zmap_path, geometry)?;
+        Ok(consumer)
+    }
+
+    /// A consumer whose output files do not exist yet: a write waits in
+    /// [`Self::write_output`] until [`Self::open_outputs`] ran, and fails with
+    /// [`AlgorithmError::Cancelled`] once [`TileConsumer::abort`] ran.
+    pub fn pending(
+        algorithm: &'static dyn StackAlgorithm,
+        values: ParamValues,
+        format: SampleFormat,
+    ) -> Self {
+        FusionConsumer {
+            algorithm,
+            values,
+            composite: Mutex::new(None),
+            zmap: Mutex::new(None),
+            zmap_frames: OnceLock::new(),
+            buffers: Mutex::new(Vec::new()),
+            format,
+            crop: OnceLock::new(),
+            preview: OnceLock::new(),
+            gate: Mutex::new(Gate::default()),
+            opened: Condvar::new(),
+        }
+    }
+
+    /// [`Self::create_as`] on a [`Self::pending`] consumer: creates the files
+    /// at `geometry`'s output extent and releases the writes waiting for
+    /// them. Opens once; a consumer already aborted refuses with
+    /// [`AlgorithmError::Cancelled`] before it creates anything.
+    pub fn open_outputs(
+        &self,
+        composite_path: &Path,
+        zmap_path: Option<&Path>,
+        geometry: FusionGeometry,
+    ) -> Result<(), AlgorithmError> {
+        if self.gate.lock().unwrap().phase == Phase::Aborted {
+            return Err(AlgorithmError::Cancelled);
+        }
         let out_rect = geometry.out_rect();
         let FusionGeometry {
             samples_per_pixel,
@@ -146,30 +213,42 @@ impl FusionConsumer {
             samples_per_pixel,
             description,
         };
-        let composite = TiffWriter::create_as(composite_path, spec, format)?;
+        let composite = TiffWriter::create_as(composite_path, spec, self.format)?;
         let zmap = match zmap_path {
             Some(zmap_path) => {
                 let zmap_info = ZMapInfo::new(out_rect.width, out_rect.height, frame_count)
-                    .map_err(algorithm_error(algorithm.id()))?;
+                    .map_err(algorithm_error(self.algorithm.id()))?;
                 let writer = ZMapWriter::create(zmap_path, zmap_info)
-                    .map_err(algorithm_error(algorithm.id()))?;
+                    .map_err(algorithm_error(self.algorithm.id()))?;
                 Some(writer)
             }
             None => None,
         };
-        Ok(FusionConsumer {
-            algorithm,
-            values,
-            composite: Mutex::new(Some(composite)),
-            zmap_frames: zmap.is_some().then_some(frame_count),
-            zmap: Mutex::new(zmap),
-            buffers: Mutex::new(Vec::new()),
-            format,
-            crop,
-            preview: None,
-            clip: None,
-            heat: None,
-        })
+        self.install(composite, zmap, frame_count, crop)
+    }
+
+    /// Hands the opened writers over and releases the waiting writes.
+    fn install(
+        &self,
+        composite: TiffWriter,
+        zmap: Option<ZMapWriter>,
+        frame_count: u32,
+        crop: Option<Rect>,
+    ) -> Result<(), AlgorithmError> {
+        let mut gate = self.gate.lock().unwrap();
+        if gate.phase == Phase::Aborted {
+            return Err(AlgorithmError::Cancelled);
+        }
+        assert!(gate.phase == Phase::Pending, "the outputs open once");
+        self.zmap_frames
+            .set(zmap.is_some().then_some(frame_count))
+            .expect("set once, under the gate");
+        self.crop.set(crop).expect("set once, under the gate");
+        *self.composite.lock().unwrap() = Some(composite);
+        *self.zmap.lock().unwrap() = zmap;
+        gate.phase = Phase::Open;
+        self.opened.notify_all();
+        Ok(())
     }
 
     /// Reopens both output files a previous, interrupted [`Self::create_as`]
@@ -224,19 +303,9 @@ impl FusionConsumer {
             }
             None => None,
         };
-        Ok(FusionConsumer {
-            algorithm,
-            values,
-            composite: Mutex::new(Some(composite)),
-            zmap_frames: zmap.is_some().then_some(frame_count),
-            zmap: Mutex::new(zmap),
-            buffers: Mutex::new(Vec::new()),
-            format,
-            crop,
-            preview: None,
-            clip: None,
-            heat: None,
-        })
+        let consumer = Self::pending(algorithm, values, format);
+        consumer.install(composite, zmap, frame_count, crop)?;
+        Ok(consumer)
     }
 
     /// [`Self::resume_as`] for a `u16` composite.
@@ -335,15 +404,51 @@ impl FusionConsumer {
     /// `None` keeps the consumer free of that preview work. `clip` narrows an
     /// `f32` RAW composite for the preview as the export does.
     pub fn with_preview(
-        mut self,
+        self,
         composite: Option<Arc<PreviewMosaic>>,
         clip: Option<HighlightClip>,
         heat: Option<(Arc<PreviewMosaic>, f64)>,
     ) -> Self {
-        self.preview = composite;
-        self.clip = clip;
-        self.heat = heat;
+        self.set_preview(composite, clip, heat);
         self
+    }
+
+    /// [`Self::with_preview`] on a shared consumer; takes effect only when it
+    /// runs before the outputs open, and only the first call counts.
+    pub fn set_preview(
+        &self,
+        composite: Option<Arc<PreviewMosaic>>,
+        clip: Option<HighlightClip>,
+        heat: Option<(Arc<PreviewMosaic>, f64)>,
+    ) {
+        let _ = self.preview.set(Preview {
+            composite,
+            clip,
+            heat,
+        });
+    }
+
+    /// Waits until the outputs are open and returns the crop they were opened
+    /// with; [`AlgorithmError::Cancelled`] if the consumer is aborted.
+    fn await_open(&self) -> Result<Option<Rect>, AlgorithmError> {
+        let mut gate = self.gate.lock().unwrap();
+        if gate.phase == Phase::Pending {
+            #[cfg(test)]
+            {
+                gate.parked += 1;
+            }
+            while gate.phase == Phase::Pending {
+                gate = self.opened.wait(gate).unwrap();
+            }
+            #[cfg(test)]
+            {
+                gate.parked -= 1;
+            }
+        }
+        match gate.phase {
+            Phase::Open => Ok(*self.crop.get().expect("set before the gate opens")),
+            _ => Err(AlgorithmError::Cancelled),
+        }
     }
 
     /// The write tail: clips `output` against this consumer's crop (if any)
@@ -357,6 +462,7 @@ impl FusionConsumer {
         job: &TileJob<'_>,
         output: &TileOutput<S>,
     ) -> Result<(), AlgorithmError> {
+        let crop = self.await_open()?;
         let interior = job.interior();
 
         // Clip this job's interior against the crop, in absolute frame
@@ -364,7 +470,7 @@ impl FusionConsumer {
         // outputs were declared at the crop's dimensions in `create`, so
         // there is nowhere for it to go), and a tile straddling the crop's
         // edge writes only its inside part.
-        let target = match self.crop {
+        let target = match crop {
             Some(crop) => match interior.intersect(crop) {
                 Some(clipped) => clipped,
                 None => return Ok(()),
@@ -373,7 +479,7 @@ impl FusionConsumer {
         };
 
         let mut buffer = self.buffers.lock().unwrap().pop().unwrap_or_default();
-        let written = self.write_planes(job, output, target, &mut buffer);
+        let written = self.write_planes(job, output, target, crop, &mut buffer);
         self.buffers.lock().unwrap().push(buffer);
         written
     }
@@ -390,6 +496,7 @@ impl FusionConsumer {
         job: &TileJob<'_>,
         output: &TileOutput<S>,
         target: Rect,
+        crop: Option<Rect>,
         buffer: &mut Vec<u8>,
     ) -> Result<(), AlgorithmError> {
         let id = self.algorithm.id();
@@ -398,7 +505,7 @@ impl FusionConsumer {
         // The same arithmetic `reopen`'s coverage-seeding uses, via the one
         // shared `written_rect` function -- never a second, independently
         // written `translate_for_crop` call here.
-        let target_written = written_rect(job.interior(), self.crop)
+        let target_written = written_rect(job.interior(), crop)
             .expect("interior already clipped to the crop above, target is non-empty");
 
         encode_window(
@@ -416,7 +523,8 @@ impl FusionConsumer {
             .expect("composite writer present")
             .write_encoded(target_written, S::FORMAT, buffer)?;
 
-        if let Some(mosaic) = &self.preview {
+        let preview = self.preview.get();
+        if let Some(mosaic) = preview.and_then(|p| p.composite.as_ref()) {
             // The preview narrows as the export does.
             let start = Instant::now();
             let mut cropped =
@@ -425,7 +533,7 @@ impl FusionConsumer {
                 .tile
                 .crop_into(target, &mut cropped)
                 .map_err(algorithm_error(id))?;
-            let shown: Vec<u16> = match &self.clip {
+            let shown: Vec<u16> = match preview.and_then(|p| p.clip.as_ref()) {
                 Some(clip) => {
                     let wide: Vec<f32> = cropped.iter().map(|s| s.widen()).collect();
                     let mut shown = vec![0u16; wide.len()];
@@ -440,7 +548,7 @@ impl FusionConsumer {
             mosaic.charge(start.elapsed());
             mosaic.fold(target_written, &shown);
         }
-        if let Some((mosaic, max_score)) = &self.heat
+        if let Some((mosaic, max_score)) = preview.and_then(|p| p.heat.as_ref())
             && let Some(sharpness) = &output.sharpness
         {
             let start = Instant::now();
@@ -449,7 +557,7 @@ impl FusionConsumer {
             mosaic.fold(target_written, &heat);
         }
 
-        if let Some(frame_count) = self.zmap_frames {
+        if let Some(frame_count) = self.zmap_frames.get().copied().flatten() {
             let read = job.read_rect();
             encode_window(&output.zmap, read, 1, target, buffer).map_err(algorithm_error(id))?;
             for y in target.y..target.y + target.height {
@@ -545,12 +653,18 @@ impl TileConsumer for FusionConsumer {
         }
     }
 
-    /// Takes both writers out of their mutexes and drops them: called only
+    /// Takes both writers out of their mutexes and drops them, and fails every
+    /// later or waiting write with [`AlgorithmError::Cancelled`]: called only
     /// after a genuine error, never on pause or cancel, so no half-covered
     /// file stays open and a later `finish()` cannot be attempted against
     /// it. Removing the `.partial` files themselves stays with the caller
     /// -- a job neither creates nor deletes output files.
     fn abort(&self) {
+        {
+            let mut gate = self.gate.lock().unwrap();
+            gate.phase = Phase::Aborted;
+            self.opened.notify_all();
+        }
         self.composite.lock().unwrap().take();
         self.zmap.lock().unwrap().take();
     }
@@ -583,5 +697,119 @@ mod tests {
         let interior = Rect::new(0, 0, 4, 4);
         let crop = Rect::new(100, 100, 10, 10);
         assert_eq!(written_rect(interior, Some(crop)), None);
+    }
+
+    use crate::tile::{PlannedTile, TilePlan};
+    use std::time::Duration;
+
+    const FRAME: u32 = 16;
+
+    fn pending_consumer() -> FusionConsumer {
+        let algorithm = crate::registry::find_stack("depth-map").unwrap();
+        FusionConsumer::pending(algorithm, ParamValues::new(), SampleFormat::U16)
+    }
+
+    /// A 16 px frame in four 8 px tiles: tile 0 is the top-left quadrant,
+    /// tile 3 the bottom-right one.
+    fn quadrants() -> TilePlan {
+        TilePlan::new(FRAME, FRAME, 8, 0u32).unwrap()
+    }
+
+    fn output_for(tile: &PlannedTile) -> TileOutput<u16> {
+        let read = tile.read();
+        let pixels = read.width as usize * read.height as usize;
+        TileOutput {
+            tile: crate::tile::Tile {
+                rect: read,
+                samples_per_pixel: 1,
+                samples: vec![7; pixels],
+            },
+            zmap: vec![0; pixels],
+            sharpness: None,
+        }
+    }
+
+    fn write(consumer: &FusionConsumer, tile: &PlannedTile) -> Result<(), AlgorithmError> {
+        let job = TileJob::without_frame_tiles(tile, Path::new("."));
+        consumer.write_output(&job, &output_for(tile))
+    }
+
+    /// Runs one `write_output` per tile on its own thread, waits until every
+    /// one is parked in `write_output`, then runs `release` and returns the
+    /// writes' results.
+    fn parked_writes(
+        consumer: &FusionConsumer,
+        plan: &TilePlan,
+        tiles: &[usize],
+        release: impl FnOnce(),
+    ) -> Vec<Result<(), AlgorithmError>> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = tiles
+                .iter()
+                .map(|&index| scope.spawn(move || write(consumer, &plan.tiles()[index])))
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while consumer.gate.lock().unwrap().parked < tiles.len() {
+                assert!(
+                    handles.iter().all(|handle| !handle.is_finished()),
+                    "a write returned before the outputs opened"
+                );
+                assert!(Instant::now() < deadline, "the writes never parked");
+                std::thread::yield_now();
+            }
+            release();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_write_parked_before_open_lands_at_the_cropped_extent() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = quadrants();
+        let consumer = pending_consumer();
+        // The crop is the bottom-right quadrant: tile 3 lands in it whole,
+        // tile 0 lies wholly outside and writes nothing.
+        let geometry = FusionGeometry {
+            width: FRAME,
+            height: FRAME,
+            samples_per_pixel: 1,
+            frame_count: 2,
+            crop: Some(Rect::new(8, 8, 8, 8)),
+            description: None,
+        };
+        let results = parked_writes(&consumer, &plan, &[3, 0], || {
+            consumer
+                .open_outputs(
+                    &dir.path().join("composite.tif"),
+                    Some(&dir.path().join("zmap.bin")),
+                    geometry,
+                )
+                .unwrap();
+        });
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        // The file is declared at the crop's 8 px extent, so `finish` only
+        // accepts it once tile 3 covered all of it.
+        consumer.finish().unwrap();
+    }
+
+    #[test]
+    fn a_write_parked_before_open_is_released_by_abort() {
+        let plan = quadrants();
+        let consumer = pending_consumer();
+        let results = parked_writes(&consumer, &plan, &[0, 3], || consumer.abort());
+        for result in results {
+            assert!(
+                matches!(result, Err(AlgorithmError::Cancelled)),
+                "{result:?}"
+            );
+        }
+        // A write that arrives after the abort is refused the same way.
+        assert!(matches!(
+            write(&consumer, &plan.tiles()[0]),
+            Err(AlgorithmError::Cancelled)
+        ));
     }
 }

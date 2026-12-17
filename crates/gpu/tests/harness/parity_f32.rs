@@ -10,11 +10,11 @@ use focusforge_core::algorithm::{
     AlgorithmError, ReadBuf, ReadReq, StackAlgorithm, TileCtx, TileOutput, TileReader,
 };
 use focusforge_core::align::warp::warp_tile_samples;
-use focusforge_core::align::{CpuMomentSession, Transform, WarpingReader};
+use focusforge_core::align::{CpuMomentSession, Transform, TransformSlots, WarpingReader};
 use focusforge_core::fuse::laplacian::Laplacian;
-use focusforge_core::gpu::{EccRetain, EccSessionRequest, TileBackend};
+use focusforge_core::gpu::{EccRetain, EccSessionRequest, FuseMethod, TileBackend};
 use focusforge_core::params::{ParamValue, ParamValues};
-use focusforge_core::tile::{Rect, SampleFormat};
+use focusforge_core::tile::{Rect, Sample, SampleFormat};
 use focusforge_gpu::budget::device_bytes_per_tile;
 use focusforge_gpu::device::shared_device_or_skip;
 use focusforge_gpu::harness::{GpuBackend, gpu_backend};
@@ -24,7 +24,8 @@ use focusforge_gpu::warp::{WarpPipelines, warp_tile_f32_gpu};
 
 use crate::budget_gpu::sample_allocator;
 use crate::common::{
-    MantisF32, assert_matches_cpu_outside_near_ties, texture, worst_ecc_sample_delta,
+    MantisF32, assert_matches_cpu_outside_near_ties, assert_range_projection_parity, open_stack,
+    texture, worst_ecc_sample_delta,
 };
 
 /// Offsets that push `mantis-512` above 65535 and below 0.
@@ -354,7 +355,18 @@ fn fuse_both(
         .expect("cpu f32 fuse");
     let gpu = gpu_backend()
         .expect("gpu backend")
-        .warp_fuse_tile(reader, (w, h), transforms, rect, spp, FUSE_LEVELS)
+        .warp_fuse_tile(
+            reader,
+            (w, h),
+            &TransformSlots::from(transforms),
+            rect,
+            rect,
+            spp,
+            FuseMethod::Laplacian {
+                levels: FUSE_LEVELS,
+                range_projection: None,
+            },
+        )
         .expect("gpu f32 fuse");
     (
         cpu,
@@ -403,7 +415,18 @@ fn parity_f32_fuse_keeps_headroom() {
         .expect("cpu f32 fuse");
     let gpu = gpu_backend()
         .expect("gpu backend")
-        .warp_fuse_tile_f32(&reader, (w, h), &transforms, rect, spp, FUSE_LEVELS)
+        .warp_fuse_tile_f32(
+            &reader,
+            (w, h),
+            &TransformSlots::from(transforms.as_slice()),
+            rect,
+            rect,
+            spp,
+            FuseMethod::Laplacian {
+                levels: FUSE_LEVELS,
+                range_projection: None,
+            },
+        )
         .expect("gpu f32 fuse");
 
     let mut scratch = vec![0f32; rect.width as usize * rect.height as usize * spp as usize];
@@ -497,10 +520,14 @@ fn parity_f32_fuse_clips_once_at_the_quantize() {
         .warp_fuse_tile(
             &ClippedAtRead(&reader),
             (w, h),
-            &transforms,
+            &TransformSlots::from(transforms.as_slice()),
+            rect,
             rect,
             spp,
-            FUSE_LEVELS,
+            FuseMethod::Laplacian {
+                levels: FUSE_LEVELS,
+                range_projection: None,
+            },
         )
         .expect("gpu u16 fuse");
     let worst = gpu
@@ -612,12 +639,32 @@ fn parity_f32_budget_shortfall_at_the_model_bytes() {
 
     let at_budget = GpuBackend::with_max_device_bytes(bytes).expect("gpu backend");
     assert_eq!(
-        at_budget.tile_budget_shortfall(512, 512, 3, BUDGET_LEVELS, &transforms, SampleFormat::F32),
+        at_budget.tile_budget_shortfall(
+            512,
+            512,
+            3,
+            FuseMethod::Laplacian {
+                levels: BUDGET_LEVELS,
+                range_projection: None
+            },
+            &transforms,
+            SampleFormat::F32
+        ),
         None
     );
     let below = GpuBackend::with_max_device_bytes(bytes - 1).expect("gpu backend");
     let message = below
-        .tile_budget_shortfall(512, 512, 3, BUDGET_LEVELS, &transforms, SampleFormat::F32)
+        .tile_budget_shortfall(
+            512,
+            512,
+            3,
+            FuseMethod::Laplacian {
+                levels: BUDGET_LEVELS,
+                range_projection: None,
+            },
+            &transforms,
+            SampleFormat::F32,
+        )
         .expect("a budget one byte short is a shortfall");
     assert!(message.contains(&format!("needs {bytes} B")), "{message}");
 
@@ -629,12 +676,32 @@ fn parity_f32_budget_shortfall_at_the_model_bytes() {
     assert!(f32_identity < u16_identity);
     let between = GpuBackend::with_max_device_bytes(f32_identity).expect("gpu backend");
     assert_eq!(
-        between.tile_budget_shortfall(512, 512, 3, BUDGET_LEVELS, &identity, SampleFormat::F32),
+        between.tile_budget_shortfall(
+            512,
+            512,
+            3,
+            FuseMethod::Laplacian {
+                levels: BUDGET_LEVELS,
+                range_projection: None
+            },
+            &identity,
+            SampleFormat::F32
+        ),
         None
     );
     assert!(
         between
-            .tile_budget_shortfall(512, 512, 3, BUDGET_LEVELS, &identity, SampleFormat::U16)
+            .tile_budget_shortfall(
+                512,
+                512,
+                3,
+                FuseMethod::Laplacian {
+                    levels: BUDGET_LEVELS,
+                    range_projection: None
+                },
+                &identity,
+                SampleFormat::U16
+            )
             .is_some()
     );
 }
@@ -656,12 +723,33 @@ fn parity_f32_budget_tile_runs_at_its_model_bytes() {
     let bytes = device_bytes_per_tile(256, 256, spp, BUDGET_LEVELS, true, SampleFormat::F32);
     let backend = GpuBackend::with_max_device_bytes(bytes).expect("gpu backend");
     assert_eq!(
-        backend.tile_budget_shortfall(256, 256, spp, BUDGET_LEVELS, &transforms, SampleFormat::F32),
+        backend.tile_budget_shortfall(
+            256,
+            256,
+            spp,
+            FuseMethod::Laplacian {
+                levels: BUDGET_LEVELS,
+                range_projection: None
+            },
+            &transforms,
+            SampleFormat::F32
+        ),
         None
     );
     let (sample, output) = sample_allocator(shared, || {
         backend
-            .warp_fuse_tile(&reader, (w, h), &transforms, rect, spp, BUDGET_LEVELS)
+            .warp_fuse_tile(
+                &reader,
+                (w, h),
+                &TransformSlots::from(transforms.as_slice()),
+                rect,
+                rect,
+                spp,
+                FuseMethod::Laplacian {
+                    levels: BUDGET_LEVELS,
+                    range_projection: None,
+                },
+            )
             .expect("an f32 tile at its model bytes runs on the device")
     });
     assert_eq!(output.zmap.len(), 256 * 256);
@@ -675,5 +763,81 @@ fn parity_f32_budget_tile_runs_at_its_model_bytes() {
             sample.peak.saturating_sub(sample.baseline),
         ),
         None => println!("f32 allocator report unavailable on this backend; model={bytes}"),
+    }
+}
+
+/// Fuses a 256 px rect of `reader` at 5 levels as `f32` with range projection
+/// at `radius` through the GPU and the CPU twin and asserts the projection's
+/// parity contract; `S` is the reader's own sample type.
+fn assert_range_projection_matches_cpu<S: Sample>(
+    label: &str,
+    reader: &dyn TileReader,
+    frame: (u32, u32),
+    spp: u32,
+    radius: u32,
+) {
+    let (levels, rect) = (5, Rect::new(96, 96, 256, 256));
+    let transforms = [Transform::identity(); 3];
+    let warping = WarpingReader::new(reader, frame, spp, transforms.to_vec());
+    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping);
+    let cfg = |on: bool| {
+        let mut cfg = laplacian_config(levels);
+        cfg.insert("range-projection".to_string(), ParamValue::Bool(on));
+        cfg.insert(
+            "range-projection-radius".to_string(),
+            ParamValue::Int(i64::from(radius)),
+        );
+        cfg
+    };
+    let cpu = |on| Laplacian.fuse_f32(&ctx, &cfg(on)).expect("cpu fuse");
+    let backend = gpu_backend().expect("gpu backend");
+    let gpu = |range_projection| {
+        backend
+            .warp_fuse_tile_f32(
+                reader,
+                frame,
+                &TransformSlots::from(transforms.as_slice()),
+                rect,
+                rect,
+                spp,
+                FuseMethod::Laplacian {
+                    levels,
+                    range_projection,
+                },
+            )
+            .expect("gpu fuse")
+    };
+    assert_range_projection_parity::<S, f32>(
+        label,
+        &ctx,
+        radius,
+        (&cpu(true), &cpu(false)),
+        (&gpu(Some(radius)), &gpu(None)),
+    );
+}
+
+#[test]
+fn range_projection_matches_cpu_from_an_f32_reader() {
+    let Some(_shared) = shared_device_or_skip() else {
+        return;
+    };
+    let reader = MantisF32::open(30_000.0);
+    let frame = reader.stack.dimensions();
+    let spp = reader.stack.header(0).samples_per_pixel;
+    for radius in [2, 4, 8] {
+        assert_range_projection_matches_cpu::<f32>("f32 reader", &reader, frame, spp, radius);
+    }
+}
+
+#[test]
+fn range_projection_matches_cpu_from_a_u16_reader_read_back_as_f32() {
+    let Some(_shared) = shared_device_or_skip() else {
+        return;
+    };
+    let stack = open_stack();
+    let frame = stack.dimensions();
+    let spp = stack.header(0).samples_per_pixel;
+    for radius in [2, 4, 8] {
+        assert_range_projection_matches_cpu::<u16>("u16 reader", &stack, frame, spp, radius);
     }
 }

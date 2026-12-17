@@ -1,24 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// One key of a key combination (`Alt`, `Click`): a small outlined label.
+// One key of a key combination (`Alt`, `Click`): a small filled label with a
+// 1 px edge. `disabled` mutes the label.
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 
 export component FFKeyCap inherits Rectangle {
     in property <string> text;
+    in property <bool> disabled: false;
 
     height: ShellGeometry.key-cap-height;
     width: label.preferred-width + 2 * (ShellGeometry.key-cap-padding + self.border-width);
+    background: Theme.surface-overlay;
     border-width: 1px;
     border-color: Theme.key-cap-edge;
+    border-radius: Theme.radius-chip;
 
     label := Text {
         text: root.text;
-        color: Theme.text-secondary;
-        font-size: Theme.text-key-cap.size;
-        font-weight: Theme.text-key-cap.weight;
-        letter-spacing: Theme.text-key-cap.letter-spacing;
+        color: root.disabled ? Theme.text-muted : Theme.text-secondary;
+        font-size: Theme.text-pill.size;
+        font-weight: Theme.text-pill.weight;
+        letter-spacing: Theme.text-pill.letter-spacing;
         horizontal-alignment: center;
         vertical-alignment: center;
         width: 100%;

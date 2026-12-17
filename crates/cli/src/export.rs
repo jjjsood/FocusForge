@@ -2,9 +2,8 @@
 
 //! `focusforge-cli export`: a project in, an image file out.
 //!
-//! This is the **only** thing in the workspace that writes a TIFF from a
-//! stack result. `stack` prepares projects for review; turning one into an
-//! image is a separate, explicit step.
+//! `stack --image` writes without a project, with this module's format and
+//! metadata defaults.
 //!
 //! Two properties this module exists to keep:
 //!
@@ -158,7 +157,7 @@ fn on_off(id: &str, text: &str) -> Result<&'static str, String> {
 /// Resolves `args`' four metadata flags into a validated `MetadataOptions`,
 /// the same `on|off`-through-`ParamValue::parse` shape
 /// `resolve_export_options` uses for its own flags.
-fn resolve_metadata_options(args: &FormatArgs) -> Result<MetadataOptions, String> {
+pub(crate) fn resolve_metadata_options(args: &FormatArgs) -> Result<MetadataOptions, String> {
     let given: [Option<&str>; 4] = [
         args.exif.as_deref(),
         args.icc.as_deref(),
@@ -232,7 +231,10 @@ impl From<&MetadataOutcome> for MetadataReport {
 /// every given flag is parsed and range-checked through its own
 /// `ParamDesc` before `ExportOptions::from_values` fills the rest from that
 /// format's defaults.
-fn resolve_export_options(output: &Path, args: &FormatArgs) -> Result<ExportOptions, String> {
+pub(crate) fn resolve_export_options(
+    output: &Path,
+    args: &FormatArgs,
+) -> Result<ExportOptions, String> {
     let format = resolve_format(output, args.format.as_deref())?;
     let schema = params_for(format);
     let given: [Option<&str>; 6] = [

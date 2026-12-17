@@ -38,7 +38,7 @@ struct Params {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let p = global_id.x;
+    let p = linear_index(global_id);
     let total = params.width * params.height;
     if (p >= total) {
         return;
@@ -50,6 +50,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             best_level[base + c] = current_level[base + c];
         }
         best[p].score = current_score[p];
-        best[p].winner = params.frame;
+        // Bit 31 is a host flag a caller may set; a later winner keeps it.
+        best[p].winner = (best[p].winner & 0x80000000u) | params.frame;
     }
 }

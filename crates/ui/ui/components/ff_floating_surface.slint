@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// The ground of a surface that floats above the window: the overlay tone, a
+// light edge inside its box and a dark contour just outside it. Content goes
+// in as children; `border-radius` sets the corner.
+
+import { Theme } from "../theme.slint";
+
+export component FFFloatingSurface inherits Rectangle {
+    background: Theme.surface-overlay;
+    border-radius: Theme.radius-field;
+    border-width: 1px;
+    border-color: Theme.elevation-edge-light;
+
+    Rectangle {
+        x: -1px;
+        y: -1px;
+        width: parent.width + 2px;
+        height: parent.height + 2px;
+        border-radius: parent.border-radius + 1px;
+        border-width: 1px;
+        border-color: Theme.elevation-edge-dark;
+    }
+
+    @children
+}

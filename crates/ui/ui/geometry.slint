@@ -14,90 +14,119 @@ export global ShellGeometry {
 
     // The three horizontal bands.
     out property <length> strip-height: 36px;
-    out property <length> toolbar-height: 40px;
+    // The toolbar band and the icon bar count their 1 px line inside their size.
+    out property <length> toolbar-height: 45px;
     out property <length> bottom-bar-height: 44px;
-    out property <length> dock-width: 260px;
+    out property <length> dock-width: 301px;
 
-    // The canvas region's two panes. The divider sits
-    // centred *inside* the gutter, never added on top of it:
-    // 1132 - 3*16 = 1084, /2 = 542 (base); 892 - 3*16 = 844, /2 = 422 (min).
-    out property <length> pane-gutter: 16px;
+    // The canvas region's two panes: inset from the region's edges and apart
+    // from each other, with no line between them.
+    out property <length> pane-inset: 12px;
+    out property <length> pane-gap: 10px;
     out property <length> pane-divider: 2px;
     out property <length> pane-placeholder-width: 220px;
     out property <length> pane-chrome-inset: 10px;
-    out property <length> pane-label-width: 120px;
     out property <length> pane-label-max-width: 300px;
-    out property <length> pane-label-height: 22px;
-    // The colour square leading a frame label.
-    out property <length> pane-label-swatch-side: 10px;
+    // A pane label is a pill: this high, with this padding at each end.
+    out property <length> pane-label-height: 24px;
+    out property <length> pane-label-padding: 11px;
+    // The round dot leading a frame label, and the gap before its text.
+    out property <length> pane-label-dot: 8px;
+    out property <length> pane-label-dot-gap: 6px;
+    // The round undock control and its inset from the pane's top-right corner.
     out property <length> undock-control-width: 26px;
-    out property <length> undock-control-height: 22px;
+    out property <length> undock-control-height: 26px;
+    out property <length> undock-inset: 9px;
 
     // The comparison window's thin native-like frame.
     out property <length> comparison-window-bar-height: 28px;
     out property <length> comparison-window-control-width: 28px;
     out property <length> comparison-window-title-inset: 10px;
 
-    // The dock's three insets, drawn separately, not collapsed to one.
-    out property <length> dock-band-inset: 6px;
-    out property <length> dock-content-inset: 8px;
+    // The dock's insets, drawn separately, not collapsed to one; each is
+    // measured from the dock's inner edge, right of its divider.
+    out property <length> dock-divider-width: 1px;
+    out property <length> dock-band-inset: 8px;
+    out property <length> dock-content-inset: 12px;
+    out property <length> dock-title-inset: 14px;
     out property <length> dock-scrollbar-inset: 4px;
+    // The mode switch's distance from the dock's top, and its height.
+    out property <length> dock-top-inset: 10px;
+    out property <length> mode-switch-height: 34px;
 
     // The tab strip's window glyphs.
     out property <length> glyph-pitch: 36px;
-    out property <length> glyph-first-x: 1335px; // 1342 - 7
+    out property <length> glyph-first-x: 1332px;
 
     // Every box on the tab strip -- the projects button, the scroll arrows,
     // each tab and "+" -- shares one top edge and one height: boxes span
-    // strip y 6..36, so they sit flush on the strip's bottom edge and
+    // strip y 5..36, so they sit flush on the strip's bottom edge and
     // connect into the toolbar.
-    out property <length> strip-box-height: 30px;
-    out property <length> strip-box-top: 6px;
-    // The square boxes (projects button, scroll arrows, "+") -- 30 wide.
-    out property <length> strip-box-width: 30px;
+    out property <length> strip-box-height: 31px;
+    out property <length> strip-box-top: 5px;
+    // The square boxes (projects button, scroll arrows, "+") -- 36 wide.
+    out property <length> strip-box-width: 36px;
 
-    // The four-square Projects-overlay button at the tab strip's far left,
-    // centred over the icon bar's column below it (button x 9..39). The slot
-    // is everything left of the tabs: the first tab's left frame sits on the
-    // icon bar's 1 px right rule (first tab x 47).
-    out property <length> projects-button-inset: (icon-bar-width - strip-box-width) / 2;
+    // The four-square Projects-overlay button at the tab strip's far left:
+    // the slot is everything left of the tabs, over the icon bar's column.
     out property <length> projects-button-slot: icon-bar-width - 1px;
 
     // The gap between neighbouring strip boxes: a tab and the next, a scroll
     // arrow and the tabs viewport, the right arrow and the pinned "+".
-    out property <length> strip-box-gap: Theme.space-1;
+    out property <length> strip-box-gap: 0px;
     // The clear gap between the strip's right-hand group (the last tab and
     // "+", or the right arrow and the pinned "+" on overflow) and the window
     // glyphs -- roughly one "+" width.
     out property <length> strip-cluster-gap: Theme.space-8;
 
     // Dock rows.
-    // The checkpoint panel's heading row: `CHECKPOINTS` and `Export image`.
-    out property <length> checkpoint-heading-height: 28px;
-    out property <length> checkpoint-row-height: 40px;
-    // A day separator's own row: an uppercase label over a hairline rule.
+    // The checkpoint panel's heading band under its rule, and the heading's
+    // distance from that band's top.
+    out property <length> checkpoint-heading-height: 36px;
+    out property <length> checkpoint-heading-top: 5px;
+    // The space between the checkpoint list and the action row.
+    out property <length> checkpoint-actions-gap: 10px;
+    // The checkpoint list shows this many rows before it scrolls.
+    out property <int> checkpoint-list-rows: 4;
+    // A checkpoint row's slot; its band sits inside, `row-gap` shorter.
+    out property <length> checkpoint-row-height: 50px;
+    // The list's viewport width, and the band inside it (the rest is the
+    // scrollbar column).
+    out property <length> checkpoint-list-width: 288px;
+    out property <length> checkpoint-band-width: 284px;
+    // The checkpoint glyph's and the text column's distance from the band's left edge.
+    out property <length> checkpoint-glyph-x: 10px;
+    out property <length> checkpoint-text-x: 34px;
+    // The space between neighbouring row bands.
+    out property <length> row-gap: 2px;
+    // How far a heading in a row list sits in from the rows' left and right.
+    out property <length> row-edge-inset: 10px;
+    // A day separator's own row: a sentence-case label over a hairline rule.
     out property <length> day-separator-height: 16px;
-    out property <length> tab-width: 224px;
-    out property <length> tab-pitch: 228px;
+    out property <length> tab-width: 246px;
+    out property <length> tab-pitch: 246px;
 
     // Source presentation variants.
     out property <length> image-row-height: 26px;
-    out property <length> image-row-band-width: 248px;
+    // A Live frame row's slot; its band sits inside, `row-gap` shorter.
+    out property <length> live-row-height: 30px;
+    out property <length> image-row-band-width: 284px;
     out property <length> image-row-content-width: 232px;
     out property <length> image-row-content-inset: 8px;
     out property <length> image-chip-size: 14px;
-    out property <length> image-header-height: 24px;
-    out property <length> image-list-row-height: 120px;
+    // An image-list row's slot; its band sits inside, `row-gap` shorter.
+    out property <length> image-list-row-height: 57px;
+    // The band's width, the thumbnail, the colour bar and the gap between
+    // thumbnail, bar and text.
+    out property <length> image-list-preview-width: 64px;
+    out property <length> image-list-preview-height: 43px;
+    out property <length> image-list-color-width: 22px;
+    out property <length> image-list-color-height: 6px;
+    out property <length> image-list-gap: 10px;
+    // The space between a row's name and the line under it.
+    out property <length> image-list-line-gap: 4px;
     out property <length> large-preview-row-height: 200px;
     out property <length> image-preview-inset: 8px;
-    out property <length> image-list-preview-width: 136px;
-    out property <length> image-list-preview-height: 90px;
-    out property <length> image-list-details-x: 152px;
-    out property <length> image-list-details-width: 88px;
-    out property <length> image-list-name-y: 32px;
-    out property <length> image-list-name-height: 20px;
-    out property <length> image-list-time-height: 36px;
-    out property <length> image-list-color-height: 16px;
     out property <length> large-preview-width: 224px;
     out property <length> large-preview-height: 149px;
     out property <length> large-preview-y: Theme.space-3;
@@ -105,9 +134,24 @@ export global ShellGeometry {
     out property <length> image-row-action-gap: 4px;
     out property <length> image-row-action-inset: Theme.space-4;
     out property <length> image-row-action-pad: 0px;
-    out property <length> badge-height: 16px;
-    out property <length> group-heading-height: 26px;
-    out property <length> group-gap: Theme.space-3;
+    // A role pill beside a row's name, and a round step badge's diameter.
+    out property <length> badge-pill-height: 18px;
+    // The check inside a filled round step badge.
+    out property <length> badge-glyph-size: 10px;
+    // The large badge: the overlap legend's pill, and the taller proposal
+    // pill with its fill.
+    out property <length> badge-large-height: 22px;
+    out property <length> badge-proposal-height: 24px;
+    out property <length> badge-large-inset: 10px;
+    out property <length> badge-swatch-size: 6px;
+    out property <length> badge-swatch-gap: 6px;
+    out property <length> group-heading-height: 32px;
+    // The space above a group's heading, below the group before it.
+    out property <length> group-gap: 2px;
+    // A collapsible group heading sits this far below its band's centre: the
+    // label's glyph rows, and the chevron's.
+    out property <length> group-heading-label-drop: 2px;
+    out property <length> group-heading-chevron-drop: 4px;
     out property <length> hidden-line-height: 26px;
     out property <length> hidden-line-wrapped-height: 44px;
     out property <length> tooltip-width: 248px;
@@ -132,7 +176,7 @@ export global ShellGeometry {
     // section's first field -- one grid step: without it the sticky
     // overlay's own rule sits flush against whatever comes next.
     out property <length> section-heading-bottom-gap: 8px;
-    out property <length> panel-content-width: 228px;
+    out property <length> panel-content-width: 274px;
     // The panel's own bottom-of-list reset control -- two grid steps above
     // it, clear of FINISH's own last field, its own height below.
     out property <length> reset-all-top-gap: 32px;
@@ -142,23 +186,34 @@ export global ShellGeometry {
     out property <length> more-height: 32px;
     out property <length> more-gap: 12px;
 
-    // The settings modal's flat rows and nav rail: a row is 34 px over a 1 px
-    // rule, its label column 140 px, its content 446 px wide.
-    out property <length> settings-content-width: 446px;
-    out property <length> settings-rail-width: 190px;
-    out property <length> settings-rail-entry-height: 32px;
+    // The settings modal's flat rows and nav rail: a row is 40 px over a 1 px
+    // rule, its label column 140 px, its content 450 px wide.
+    out property <length> settings-panel-width: 700px;
+    out property <length> settings-panel-height: 520px;
+    out property <length> settings-content-width: 450px;
+    out property <length> settings-rail-width: 200px;
+    out property <length> settings-rail-entry-height: 34px;
     out property <length> settings-rail-top-inset: 12px;
-    out property <length> settings-rail-icon-x: 16px;
-    out property <length> settings-rail-label-x: 40px;
+    out property <length> settings-rail-icon-x: 18px;
+    out property <length> settings-rail-label-x: 42px;
+    // The selected entry's box: inset from the rail's sides, 1 px from its row's top and bottom.
+    out property <length> settings-rail-box-inset: 9px;
     // The notification center and the left icon bar beside it.
     out property <length> notification-center-width: 380px;
-    out property <length> icon-bar-width: 48px;
+    out property <length> icon-bar-width: 45px;
+    // The toast's left edge, and its distance above the jog bar.
+    out property <length> toast-left: 68px;
+    out property <length> toast-bar-gap: 10px;
     out property <length> settings-row-height: 34px;
+    // A row of the Settings dialog: 40 px of content, then its 1 px rule.
+    out property <length> settings-dialog-row-height: 40px;
     out property <length> settings-label-width: 140px;
     // A section heading's own height, down to the top of its first row.
     out property <length> settings-heading-height: 26px;
-    out property <length> settings-section-gap: 22px;
-    out property <length> settings-field-width: 136px;
+    // How far a section's heading text sits below the top of its band.
+    out property <length> settings-heading-drop: 4px;
+    out property <length> settings-section-gap: 15px;
+    out property <length> settings-field-width: 170px;
     // A number and its unit: 112 px number, 4 px gap, 60 px unit menu.
     out property <length> settings-size-field-width: 176px;
     out property <length> settings-action-button-width: 112px;
@@ -171,12 +226,19 @@ export global ShellGeometry {
     // then the gap above the first row.
     out property <length> settings-table-header-height: 18px;
     out property <length> settings-table-header-gap: 3px;
-    // The modal's header band, and the insets of the content under it: with
-    // `settings-content-width` they fill the content host's width.
-    out property <length> settings-header-height: 60px;
-    out property <length> settings-header-inset-x: 20px;
-    out property <length> settings-content-inset-left: 20px;
-    out property <length> settings-content-inset-right: 24px;
+    // The title row over the navigation column, its inset from the left, and
+    // how far the first entry sits below the column's top less
+    // `settings-rail-top-inset`.
+    out property <length> settings-title-height: 60px;
+    out property <length> settings-title-inset-x: 19px;
+    out property <length> settings-rail-title-inset: 44px;
+    // The round close button's inset from the dialog's top and right edges,
+    // and the content host's top edge under it. The content insets fill the
+    // host's width with `settings-content-width`.
+    out property <length> settings-close-inset: 15px;
+    out property <length> settings-content-top: 30px;
+    out property <length> settings-content-inset-left: 25px;
+    out property <length> settings-content-inset-right: 25px;
     out property <length> settings-content-inset-top: 16px;
     out property <length> settings-content-inset-bottom: 16px;
 
@@ -185,53 +247,100 @@ export global ShellGeometry {
     out property <length> scrollbar-width: 6px; // `FFScrollbar`'s own width.
     out property <length> field-height: 28px; // `FFField`'s own height.
 
+    // Pills and tabs: a button's height and side padding, the inset of a
+    // segmented control's thumb, the warning pill's height, the gap between a
+    // section title and its count, and between two underline tabs.
+    out property <length> button-height: 28px;
+    out property <length> button-padding: 14px;
+    out property <length> segment-inset: 3px;
+    // A chip switch: the track's inset around the chosen chip and the room
+    // either side of each label.
+    out property <length> chip-segment-inset: 2px;
+    out property <length> chip-segment-padding: 11px;
+    // Room either side of a bar button's label.
+    out property <length> bar-button-padding: 9.5px;
+    // A bar menu's chevron distance from the field's right edge.
+    out property <length> bar-menu-chevron-inset: 9px;
+    // A floating bar's height, its inset and the space between its controls.
+    out property <length> floating-bar-height: 40px;
+    out property <length> floating-bar-inset: 6px;
+    // The label column of a label/value row (run card, rig status).
+    out property <length> row-label-width: 96px;
+    // The gap under a large readout, before the rows that follow it.
+    out property <length> readout-large-gap: 10px;
+    // A run card's side inset, the space above and below its content and its
+    // heading band, whose text sits on the top edge.
+    out property <length> run-card-inset: 14px;
+    out property <length> run-card-pad-top: 13px;
+    out property <length> run-card-pad-bottom: 10px;
+    out property <length> run-card-heading-height: 23px;
+    // The Live stack's connection block, its rule on the last row: the block's
+    // height, the pill's height, the status dot's and the two text lines' tops,
+    // and the text column's left edge.
+    out property <length> connection-height: 61px;
+    out property <length> connection-button-height: 26px;
+    out property <length> connection-dot-y: 26px;
+    out property <length> connection-name-y: 13px;
+    out property <length> connection-status-y: 32px;
+    out property <length> connection-text-x: 33px;
+    // The rig status block under the frame list: its height with the rule on
+    // the first row, the heading's distance under the rule and the first
+    // readout's top.
+    out property <length> rig-status-height: 149px;
+    out property <length> rig-status-heading-top: 5px;
+    out property <length> rig-status-rows-top: 40.4px;
+    out property <length> pill-height: 18px;
+    out property <length> section-title-count-gap: 6px;
+    out property <length> tab-gap: 20px;
+
     // The toolbar's transport buttons and the bottom bar's progress track,
     // measured at 1440px width.
     out property <length> toolbar-button-height: 26px;
-    out property <length> toolbar-button-width: 116px;
     out property <length> toolbar-button-gap: 10px;
     out property <length> progress-bar-height: 4px;
+    // The bottom bar: the gap between its controls and its progress track's
+    // thickness.
+    out property <length> bottom-bar-gap: 14px;
+    out property <length> bottom-bar-progress-height: 3px;
+    // The gap between a compact slider's track and its readout.
+    out property <length> slider-readout-gap: 14px;
+    // The width of a compact slider's readout text.
+    out property <length> slider-readout-width: 48px;
     // The loading band's width as a share of the field it crosses, and the
     // share of the band that fades in at each end.
     out property <float> sweep-band-share: 0.35;
     out property <float> sweep-band-edge: 0.3;
 
     // The bottom bar's overlay cluster, right of the progress track and left
-    // of the zoom cluster. Its left edge sits at this inset from the bar's
-    // right edge; everything else in the cluster is an offset from that edge:
-    // mode selector | 12 | toggle 132 | 12 | track 180
-    // (`overlay-track-width` wide) with the readout after it, then a 1 px
-    // rule 338 past the cluster's left edge, 21 px before the zoom cluster.
+    // of the zoom cluster: the selector's list is at least
+    // `overlay-selector-width` wide, the slider's track `overlay-track-width`.
     out property <length> overlay-selector-width: 120px;
-    out property <length> overlay-cluster-inset: 588px;
-    out property <length> overlay-toggle-offset: 132px;
-    out property <length> overlay-track-offset: 180px;
-    out property <length> overlay-track-width: 100px;
-    out property <length> overlay-rule-offset: 338px;
+    out property <length> overlay-track-width: 120px;
 
-    // The editor toolbar's row: chips from the inset, 8 px apart, a flexible
-    // gap, then Undo, Redo and Save checkpoint. Every control shares
-    // `toolbar-button-height`/`toolbar-height` above.
+    // The editor toolbar's row: chips from the inset, 10 px apart, a flexible
+    // gap, then Undo and Redo. Every control shares `toolbar-button-height`/`toolbar-height` above.
     out property <length> editor-toolbar-inset: 12px;
-    out property <length> editor-toolbar-chip-spacing: 8px;
+    out property <length> editor-toolbar-chip-spacing: 10px;
     out property <length> editor-toolbar-icon-gap: 5px;
     out property <length> editor-toolbar-tail-gap: 8px;
-    out property <length> editor-toolbar-icon-width: 27px;
-    out property <length> editor-toolbar-save-checkpoint-right-inset: 13px;
-    out property <length> editor-toolbar-save-checkpoint-width: 163px;
-    out property <length> editor-toolbar-save-checkpoint-narrow-width: 132px;
-    // Below this toolbar width Save checkpoint draws its narrow width.
-    out property <length> editor-toolbar-save-narrow-below: 984px;
+    out property <length> editor-toolbar-right-inset: 13px;
+    // The Projects overlay's header: its height and the title's inset.
+    out property <length> projects-header-height: 56px;
+    out property <length> projects-header-inset: 24px;
     // The step calculator's summary band and its columns.
     out property <length> summary-band-height: 84px;
-    out property <length> summary-cell-width: 102px;
+    out property <length> summary-cell-width: 116px;
     // A violation line under a calculator field: its height and its gap to the box
     // and to the caption below. A caption below moves down by their sum.
     out property <length> violation-line-height: 16px;
     out property <length> violation-line-gap: 2px;
-    out property <length> summary-cells-x: 199px;
+    out property <length> summary-cells-x: 198px;
+    // The gap between a summary cell's caption and its value.
+    out property <length> summary-value-gap: 2px;
     out property <length> summary-title-x: 111px;
     // The calculator's inset card.
+    out property <length> calculator-legend-swatch-width: 24px;
+    out property <length> calculator-legend-swatch-height: 16px;
     out property <length> calculator-inset-width: 415px;
     out property <length> calculator-inset-height: 159px;
     // The calculator's drawing board (the overlay body at the smallest window), the
@@ -243,55 +352,72 @@ export global ShellGeometry {
     out property <length> calculator-drawing-width: 809.5px;
     out property <length> calculator-drawing-height: 435px;
     out property <float> calculator-max-scale: 1.3;
-    // The icon bar's top group: one button slot's height.
-    out property <length> icon-bar-slot-height: 40px;
-    // The Analytics rows: pitch, the inset from the overlay's edges, the
-    // name column (chip and gap before it excluded), the optional rail
-    // column, the right-aligned count column, and the bar's thickness.
+    // The icon bar's 32 px buttons: the top group starts this far below the
+    // bar's top edge, one slot apart; the bottom group stacks up from this
+    // far above the window's bottom edge, this far apart; both sit this far
+    // from the bar's left edge.
+    out property <length> icon-bar-slot-height: 38px;
+    out property <length> icon-bar-side-inset: 6px;
+    out property <length> icon-bar-top-inset: 10px;
+    out property <length> icon-bar-bottom-inset: 10px;
+    out property <length> icon-bar-spacing: 6px;
+    // The Analytics rows: the band height, the chip's left inset and size,
+    // the name column (chip and gap before it excluded), the rail column
+    // present only on rows with a position, the right-aligned count column
+    // and the bar's thickness.
     out property <length> analytics-row-height: 32px;
-    out property <length> analytics-row-inset: 24px;
-    out property <length> analytics-name-width: 120px;
-    out property <length> analytics-mm-width: 100px;
-    out property <length> analytics-count-width: 56px;
-    out property <length> analytics-bar-height: 10px;
+    out property <length> analytics-row-inset: 10px;
+    out property <length> analytics-chip-width: 22px;
+    out property <length> analytics-chip-height: 6px;
+    out property <length> analytics-name-width: 162px;
+    out property <length> analytics-mm-width: 82px;
+    out property <length> analytics-count-width: 48px;
+    out property <length> analytics-bar-height: 6px;
+    out property <length> analytics-row-gap: 2px;
+    // The Analytics overlay's headings: the top of the first heading, the
+    // extra drop of the overlap block's heading, a subtitle's drop below its
+    // heading, the proposal pill's top, the
+    // rows' top below the overlay's header, and the gap between the overlap block and the next
+    // heading.
+    out property <length> analytics-heading-y: 16px;
+    out property <length> analytics-overlap-heading-drop: 3px;
+    out property <length> analytics-subtitle-gap: 20px;
+    out property <length> analytics-proposal-y: 31px;
+    out property <length> analytics-list-y: 65px;
+    out property <length> analytics-block-gap: 11px;
     // The overlap bar block: its height, the bar's top and thickness inside
     // it, the gap between segments, the numbered and the plain boundary tick,
     // the top of the number band, the box a number is centred in, the least
     // distance between two shown numbers, a boundary's click column and its
     // pressed line, the selected boundary's triangle and its gap above the
     // bar, the segment widths from which the percent text and the no-data
-    // dash show, and the legend chip.
-    out property <length> overlap-block-height: 102px;
-    out property <length> overlap-bar-y: 66px;
-    out property <length> overlap-legend-y: 32px;
-    out property <length> overlap-bar-height: 20px;
-    out property <length> overlap-segment-gap: 1px;
+    // dash show, and the gap between legend pills.
+    out property <length> overlap-block-height: 122px;
+    out property <length> overlap-bar-y: 81px;
+    out property <length> overlap-legend-y: 33px;
+    out property <length> overlap-bar-height: 22px;
+    out property <length> overlap-segment-gap: 3px;
     out property <length> overlap-tick-width: 1px;
     out property <length> overlap-tick-height: 3px;
     out property <length> overlap-plain-tick-height: 2px;
-    out property <length> overlap-number-y: 88px;
+    out property <length> overlap-number-y: 108px;
     out property <length> overlap-number-width: 24px;
     out property <length> overlap-number-spacing: 40px;
     out property <length> overlap-boundary-target-width: 6px;
     out property <length> overlap-boundary-line-width: 2px;
-    out property <length> overlap-marker-width: 12px;
-    out property <length> overlap-marker-height: 9px;
-    out property <length> overlap-marker-gap: 1px;
+    out property <length> overlap-marker-width: 10px;
+    out property <length> overlap-marker-height: 7px;
+    out property <length> overlap-marker-gap: 3px;
     out property <length> overlap-text-from: 40px;
     out property <length> overlap-dash-from: 24px;
-    out property <length> overlap-legend-chip-height: 18px;
-    out property <length> overlap-legend-chip-inset: 6px;
-    out property <length> overlap-legend-chip-gap: 5px;
-    out property <length> overlap-legend-swatch: 8px;
+    out property <length> overlap-legend-gap: 6px;
     // The brush cursor's mode chip: a square of this side.
     out property <length> brush-tag-side: 16px;
-    // A function chip: its height, the inset before the glyph and after the
-    // chevron, the glyph box (the size dot is centred in it), the gap between
+    // A function chip: the glyph box (the size dot is centred in its own,
+    // `function-chip-dot-box` wide, and may overhang it), the gap between
     // parts, the chevron's box, and the dot's smallest and largest diameter.
-    out property <length> function-chip-height: 26px;
-    out property <length> function-chip-inset-left: 9px;
-    out property <length> function-chip-inset-right: 7px;
     out property <length> function-chip-glyph-box: 16px;
+    out property <length> function-chip-dot-box: 8px;
     out property <length> function-chip-gap: 6px;
     out property <length> function-chip-chevron: 12px;
     out property <length> function-chip-dot-min: 2px;
@@ -301,9 +427,48 @@ export global ShellGeometry {
     out property <length> function-chip-dash-off: 2px;
     // A key cap: its height, its side padding, the gap between the caps of one
     // key combination.
-    out property <length> key-cap-height: 16px;
-    out property <length> key-cap-padding: 4px;
+    out property <length> key-cap-height: 20px;
+    out property <length> key-cap-padding: 6px;
     out property <length> key-cap-gap: 3px;
+    // The Projects rail: a row's height, the glyph's and label's left edges,
+    // the inset of the key cap and of the Recent texts from the rail's sides, the
+    // room the key cap keeps clear of the label, and a Recent row's date column
+    // and its two lines.
+    out property <length> rail-row-height: 34px;
+    out property <length> rail-icon-x: 19px;
+    out property <length> rail-label-x: 45px;
+    out property <length> rail-inset: 20px;
+    out property <length> rail-cap-room: 56px;
+    out property <length> recent-row-height: 46px;
+    out property <length> recent-date-width: 60px;
+    out property <length> recent-name-height: 18px;
+    // How far the name and date sit below their line's top.
+    out property <length> recent-name-drop: 1px;
+    out property <length> recent-folder-height: 16px;
+    // The Projects overlay's rail width (its upright rule sits just right of
+    // it). The y values are measured from the top of the body under the header
+    // rule: the rail's first action, its rule and inset, the Recent heading
+    // and its first row; the gallery's inset from the rail, its heading, the
+    // top of the first card row and the line a notice adds.
+    out property <length> projects-rail-width: 289px;
+    out property <length> projects-rail-rule-width: 1px;
+    out property <length> projects-rail-actions-y: 14px;
+    out property <length> projects-rail-rule-y: 164px;
+    out property <length> projects-rail-rule-inset: 10px;
+    out property <length> projects-recent-heading-y: 180px;
+    out property <length> projects-recent-rows-y: 207px;
+    out property <length> projects-gallery-inset: 28px;
+    out property <length> projects-gallery-heading-y: 11px;
+    out property <length> projects-gallery-grid-y: 51px;
+    out property <length> projects-gallery-notice-height: 26px;
+    // A project card: 1 px edge, the picture, then the meta band (name line 22,
+    // two meta lines 20, 8 above and below).
+    out property <length> project-card-width: 310px;
+    out property <length> project-card-picture-height: 170px;
+    // The least width the card's name keeps: one glyph and the ellipsis.
+    out property <length> project-card-name-min-width: 24px;
+    out property <length> project-card-band-height: 78px;
+    out property <length> project-card-height: 2px + project-card-picture-height + project-card-band-height;
     // The upright rule between the search field and Undo.
     out property <length> editor-toolbar-divider-height: 20px;
     // The closed search field: its width, and the inset of its glyph and key

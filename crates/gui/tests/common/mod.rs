@@ -4,7 +4,7 @@
 //! from `CARGO_MANIFEST_DIR`, the idiom `crates/core/tests/common/mod.rs`
 //! already established -- never a literal `../..` string.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -17,6 +17,7 @@ use focusforge_core::tile::SampleFormat;
 use focusforge_gui::function_registry::FunctionId;
 use focusforge_gui::job::Op;
 use focusforge_gui::settings_panel::slider_fraction;
+use focusforge_gui::texts::{self, Text};
 use focusforge_gui::{AppController, AppWindow, OpenAs, OpenOutcome, ShellEvent, ShellMode};
 use i_slint_backend_testing::{ElementHandle, ElementQuery};
 use slint::ComponentHandle;
@@ -93,8 +94,11 @@ pub fn strip_line_comments(contents: &str) -> String {
 /// architecture scans enforce shipped code, not fixture identifiers.
 #[allow(dead_code)]
 pub fn production_rust_source(contents: &str) -> &str {
-    contents
-        .split_once("\n#[cfg(test)]\nmod tests {")
+    ["", "pub(crate) "]
+        .iter()
+        .find_map(|visibility| {
+            contents.split_once(&format!("\n#[cfg(test)]\n{visibility}mod tests {{"))
+        })
         .map_or(contents, |(production, _)| production)
 }
 
@@ -516,6 +520,14 @@ pub fn searchable_editor_controller(name: &str) -> AppController {
     controller
 }
 
+/// Names the functions for the search as the English window does, for a
+/// controller no window is installed over.
+#[allow(dead_code)]
+pub fn install_english_function_names(controller: &mut AppController) {
+    let names = FunctionId::ALL.map(|id| (id, texts::english(&Text::new(id.entry().label))));
+    controller.set_function_search_words(names.to_vec());
+}
+
 /// A controller over three `mantis-64` frames, brightness equalization on
 /// with target 0.5 and max gain 1.25 (so every frame clamps), `excluded`
 /// frame left out, and one fuse started and settled.
@@ -561,19 +573,11 @@ pub fn record_events(controller: &mut AppController) -> Arc<Mutex<Vec<ShellEvent
     events
 }
 
-/// Installs the headless testing backend on this thread once; a second
-/// `init_no_event_loop` call on one thread panics.
+/// Installs the headless testing backend on this thread once and shows the
+/// English window.
 #[allow(dead_code)]
 pub fn init_window_backend() {
-    thread_local! {
-        static INIT: Cell<bool> = const { Cell::new(false) };
-    }
-    INIT.with(|done| {
-        if !done.get() {
-            i_slint_backend_testing::init_no_event_loop();
-            done.set(true);
-        }
-    });
+    focusforge_gui::window_language::init_test_window();
 }
 
 /// Upper bound on a hang for [`settle_all`] and [`every_frame_clamps`]: a debug
@@ -761,6 +765,26 @@ pub fn rewrite_changed(path: &Path) {
         .unwrap()
         .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
         .unwrap();
+}
+
+/// A copy of `fixtures/<set>` named `name` under `CARGO_TARGET_TMPDIR`.
+#[allow(dead_code)]
+pub fn fixture_copy(set: &str, name: &str) -> PathBuf {
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let dest = tree(name);
+    copy_dir(&workspace_root().join("fixtures").join(set), &dest);
+    dest
 }
 
 /// Answers the pending grouping question, blocks until its worker finishes,
@@ -1287,11 +1311,31 @@ pub struct Headless {
     _installed: focusforge_gui::bridge::Installed,
 }
 
+/// The accessible label of the first element matching `id` -- a `Text`'s is
+/// its `text`.
+#[allow(dead_code)]
+pub fn label(app: &AppWindow, id: &str) -> String {
+    ElementQuery::from_root(app)
+        .match_id(id)
+        .find_first()
+        .unwrap_or_else(|| panic!("no element matched id {id:?}"))
+        .accessible_label()
+        .unwrap_or_else(|| panic!("{id}: no accessible label"))
+        .to_string()
+}
+
 #[allow(dead_code)]
 pub fn headless(controller: AppController) -> Headless {
+    headless_at(controller, slint::PhysicalSize::new(1440, 900))
+}
+
+/// [`headless`] with the window sized to `size` before the bridge installs,
+/// as the running app is.
+#[allow(dead_code)]
+pub fn headless_at(controller: AppController, size: slint::PhysicalSize) -> Headless {
     init_window_backend();
     let app = AppWindow::new().unwrap();
-    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    app.window().set_size(size);
     let controller = Arc::new(Mutex::new(controller));
     let installed = focusforge_gui::bridge::install(
         &app,
@@ -1555,4 +1599,30 @@ pub fn assert_scrollbar_pane<C>(c: &mut C, pane: &ScrollbarPane<C>, label: &str)
         0.0,
         "a resize that fits the content re-clamps",
     );
+}
+
+/// The length in pixels of `out property <length> <name>: <n>px;` in
+/// `geometry.slint`.
+///
+/// `#[allow(dead_code)]`: not every test binary that compiles this module
+/// reads `geometry.slint`.
+#[allow(dead_code)]
+pub fn geometry_px(name: &str) -> f32 {
+    let source = std::fs::read_to_string(ui_dir().join("geometry.slint")).unwrap();
+    geometry_px_in(&source, name)
+}
+
+/// [`geometry_px`] over an already read `source`.
+#[allow(dead_code)]
+pub fn geometry_px_in(source: &str, name: &str) -> f32 {
+    let declaration = format!("property <length> {name}:");
+    let start = source
+        .find(&declaration)
+        .unwrap_or_else(|| panic!("geometry.slint declares no `{name}`"))
+        + declaration.len();
+    let value = source[start..].split(';').next().unwrap().trim();
+    value
+        .strip_suffix("px")
+        .and_then(|px| px.parse().ok())
+        .unwrap_or_else(|| panic!("`{name}` is not a plain pixel length: {value}"))
 }

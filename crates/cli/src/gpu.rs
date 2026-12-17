@@ -8,39 +8,35 @@
 //! module, and none of it is compiled.
 
 use focusforge_core::gpu::{AlignBackend, TileBackend};
+use focusforge_gpu::DeviceRequest;
 use focusforge_gpu::harness::{align_backend_for, backend_for};
 
-use crate::stack::{AlignBackendChoice, BackendChoice, DeviceBudgetReport};
+use crate::stack::{AlignBackendChoice, BackendChoice};
 
-/// `no_gpu` (`--cpu`'s value) forces the CPU path unconditionally;
-/// `max_vram` (`--max-vram`'s value) caps the probed device budget. Prints
-/// a required fallback reason to stderr.
-/// Returns the backend plus its settled budget report and budget
-/// handle on the GPU path, `BackendChoice::cpu()` on the CPU path.
+/// `request` (`--cpu`, `--gpu` or neither) picks the path or leaves it to the
+/// run's measured verdict; `max_vram` (`--max-vram`'s value) caps the probed
+/// device budget. Prints a required fallback reason to stderr.
+/// Returns the backend plus its budget handle on the GPU path,
+/// `BackendChoice::cpu()` on the CPU path, and the adapter failure as the
+/// error when `--gpu` finds no usable adapter.
 pub fn resolve_backend(
     algorithm_id: &str,
-    no_gpu: bool,
+    request: DeviceRequest,
     max_vram: Option<u64>,
     quiet: bool,
-) -> BackendChoice {
-    let (backend, message) = backend_for(algorithm_id, no_gpu, max_vram);
+) -> Result<BackendChoice, String> {
+    let data_dir = focusforge_diagnostics::data_dir_from_env();
+    let (backend, message) = backend_for(algorithm_id, request, max_vram, data_dir.as_deref())?;
     if !message.is_empty() && (!quiet || message.contains("continuing on the CPU")) {
         eprintln!("{message}");
     }
-    match backend {
-        Some(backend) => {
-            let device_budget = backend.device_budget();
-            BackendChoice {
-                backend: Some(backend as &dyn TileBackend),
-                device_budget: Some(DeviceBudgetReport {
-                    max_device_bytes: device_budget.bytes(),
-                    provenance: device_budget.provenance(),
-                }),
-                device_peak: Some(backend.budget()),
-            }
-        }
+    Ok(match backend {
+        Some(backend) => BackendChoice {
+            backend: Some(backend as &dyn TileBackend),
+            device_peak: Some(backend.gpu().budget()),
+        },
         None => BackendChoice::cpu(),
-    }
+    })
 }
 
 /// [`resolve_backend`] for the align stage: prints the one-line reason to

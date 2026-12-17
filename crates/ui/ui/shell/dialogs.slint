@@ -26,37 +26,58 @@ import { FFSegmented } from "../components/ff_segmented.slint";
 import { FFTestStepRow } from "../components/ff_test_step_row.slint";
 import { FFOutcomeBand } from "../components/ff_outcome_band.slint";
 import { FFUnfold } from "../components/ff_unfold.slint";
+import { FFWidestText } from "../components/ff_widest_text.slint";
 import { Shell } from "../shell_state.slint";
 
 export component FFGroupingQuestion inherits FFDialog {
     open: Shell.question-open;
     tone: "caution";
-    title: "This folder holds more than one stack";
+    title: @tr("Several stacks dialog, title" => "This folder holds more than one stack");
     panel-width: 480px;
-    panel-height: 200px;
+    panel-height: 224px;
     closable: false;
-    secondary-label: "Open as one project";
-    confirm-label: "Open as " + Shell.question-project-count + " projects";
+    secondary-label: Shell.question-mixed-kinds ? "" : @tr("Several stacks dialog, secondary button" => "Open as one project");
+    confirm-label: @tr("Several stacks dialog, confirm button" => "Open as {n} project" | "Open as {n} projects" % Shell.question-project-count);
+    secondary-tooltip: @tr("Several stacks dialog, secondary tooltip" => "Put every image of the folder into one project");
+    confirm-tooltip: @tr("Several stacks dialog, confirm tooltip" => "Give each stack its own project");
     secondary-pressed => { Shell.question-open-as-one(); }
     confirmed => { Shell.question-open-as-many(); }
     body: Shell.question-body;
     cancelled => { Shell.question-cancelled(); }
 }
 
-// An entry or run refusal; the controller supplies the title, the body and
-// whichever button labels the refusal offers. An empty `confirm-label`
-// leaves the dismiss button alone, and `Esc` closes it either way.
+// Asked before one project's frames move into another and its tab closes; the
+// controller supplies the title and the body naming both.
+export component FFMergeQuestion inherits FFDialog {
+    open: Shell.merge-open;
+    divider: false;
+    panel-width: 480px;
+    panel-height: 200px;
+    title: Shell.merge-title;
+    body: Shell.merge-body;
+    confirm-label: @tr("Merge dialog, confirm button" => "Merge");
+    confirm-tooltip: @tr("Merge dialog, confirm tooltip" => "Move the images into the other project and close this tab");
+    cancelled => { Shell.merge-cancelled(); }
+    confirmed => { Shell.merge-confirmed(); }
+}
+
+// An entry, run or merge refusal; the controller supplies the title, the body
+// and whichever button labels the refusal offers. An empty `confirm-label`
+// leaves the dismiss button alone, and `Esc` closes it either way. A refusal
+// answered with OK also has the close control.
 export component FFRefusalDialog inherits FFDialog {
     tone: "caution";
     panel-width: 540px;
     panel-height: 220px;
-    closable: false;
+    closable: Shell.refusal-closable;
     confirm-kind: "primary";
     open: Shell.refusal-open;
     title: Shell.refusal-title;
     body: Shell.refusal-body;
     cancel-label: Shell.refusal-dismiss-label;
     confirm-label: Shell.refusal-confirm-label;
+    cancel-tooltip: Shell.refusal-dismiss-tooltip;
+    confirm-tooltip: Shell.refusal-confirm-tooltip;
     cancelled => { Shell.refusal-dismissed(); }
     confirmed => { Shell.refusal-confirmed(); }
 }
@@ -68,11 +89,13 @@ export component FFDriverConfirm inherits FFDialog {
     tone: "caution";
     panel-width: 560px;
     panel-height: 244px;
-    title: "Run this driver?";
-    body: "It runs with your rights. Run only drivers you trust.";
-    cancel-label: "Decline";
-    confirm-label: "Run and connect";
+    title: @tr("Driver confirm dialog, title" => "Run this driver?");
+    body: @tr("Driver confirm dialog, body" => "It runs with your rights. Run only drivers you trust.");
+    cancel-label: @tr("Driver confirm dialog, cancel button" => "Decline");
+    confirm-label: @tr("Driver confirm dialog, confirm button" => "Run and connect");
     confirm-kind: "primary";
+    cancel-tooltip: @tr("Driver confirm dialog, cancel tooltip" => "Do not run the driver");
+    confirm-tooltip: @tr("Driver confirm dialog, confirm tooltip" => "Start the driver program and connect to the rig");
     cancelled => { Shell.rig-driver-declined(); }
     confirmed => { Shell.rig-driver-confirmed(); }
 
@@ -81,7 +104,7 @@ export component FFDriverConfirm inherits FFDialog {
         spacing-vertical: Theme.space-1;
 
         Row {
-            FFRowText { text: "Driver"; muted: true; }
+            FFRowText { text: @tr("Driver confirm dialog, row label" => "Driver"); muted: true; }
             FFRowText { text: Shell.rig.driver-path; horizontal-stretch: 1; overflow: elide; }
         }
     }
@@ -92,9 +115,10 @@ export component FFConnectionTest inherits FFDialog {
     open: Shell.rig-test.open && Shell.live-stack-selected;
     panel-width: 480px;
     panel-height: Shell.rig-test.refusal != "" ? 171px : 320px;
-    title: "Connection test";
-    cancel-label: "Close";
+    title: @tr("Connection test dialog, title" => "Connection test");
+    cancel-label: @tr("Connection test dialog, cancel button" => "Close");
     confirm-label: "";
+    cancel-tooltip: @tr("Connection test dialog, cancel tooltip" => "Leave the connection test");
     cancelled => { Shell.rig-test-closed(); }
 
     if Shell.rig-test.refusal != "": FFErrorRow {
@@ -116,7 +140,7 @@ export component FFConnectionTest inherits FFDialog {
 
     if Shell.rig-test.refusal == "" && Shell.rig-test.outcome != "": FFOutcomeBand {
         tone: Shell.rig-test.outcome-tone;
-        label: "Result";
+        label: @tr("Connection test dialog, outcome label" => "Result");
         value: Shell.rig-test.outcome;
     }
 
@@ -138,6 +162,9 @@ export component FFFrameSetWarning inherits FFDialog {
     confirm-label: Shell.frame-warning-confirm-label;
     secondary-label: Shell.frame-warning-secondary-label;
     tertiary-label: Shell.frame-warning-tertiary-label;
+    confirm-tooltip: Shell.frame-warning-confirm-tooltip;
+    secondary-tooltip: Shell.frame-warning-secondary-tooltip;
+    tertiary-tooltip: Shell.frame-warning-tertiary-tooltip;
     cancelled => { Shell.frame-warning-cancelled(); }
     secondary-pressed => { Shell.frame-warning-secondary-pressed(); }
     tertiary-pressed => { Shell.frame-warning-tertiary-pressed(); }
@@ -148,20 +175,22 @@ export component FFFrameSetWarning inherits FFDialog {
 // its checkpoint is committed; the body names those frames.
 export component FFDivergenceWarning inherits FFDialog {
     tone: "warning";
-    title: "Keep this fused result?";
+    title: @tr("Divergence dialog, title" => "Keep this fused result?");
     closable: false;
-    cancel-label: "Discard";
-    confirm-label: "Keep";
+    cancel-label: @tr("Divergence dialog, cancel button" => "Discard");
+    confirm-label: @tr("Divergence dialog, confirm button" => "Keep");
     confirm-kind: "primary";
     open: Shell.divergence-open;
     body: Shell.divergence-body;
+    cancel-tooltip: @tr("Divergence dialog, cancel tooltip" => "Throw this result away without a checkpoint");
+    confirm-tooltip: @tr("Divergence dialog, confirm tooltip" => "Store this result as a checkpoint");
     cancelled => { Shell.divergence-discarded(); }
     confirmed => { Shell.divergence-kept(); }
 }
 
 // Asked before closing a tab, or the window, with checkpoints no project
 // file contains; `AppController::pending_close` supplies the close-a-tab
-// title, context, body and info, `pending_quit_copy` the quit-the-window
+// title, context and body, `pending_quit_copy` the quit-the-window
 // ones, whichever is pending.
 export component FFCloseGuard inherits FFDialog {
     tone: "save";
@@ -170,9 +199,10 @@ export component FFCloseGuard inherits FFDialog {
     title: Shell.close-guard-title;
     context: Shell.close-guard-context;
     body: Shell.close-guard-body;
-    info: Shell.close-guard-info;
     secondary-label: Shell.close-guard-secondary-label;
     confirm-label: Shell.close-guard-confirm-label;
+    secondary-tooltip: Shell.close-guard-secondary-tooltip;
+    confirm-tooltip: Shell.close-guard-confirm-tooltip;
     cancelled => { Shell.close-guard-cancelled(); }
     secondary-pressed => { Shell.close-guard-secondary-pressed(); }
     confirmed => { Shell.close-guard-confirmed(); }
@@ -186,8 +216,79 @@ export component FFCheckpointDelete inherits FFDialog {
     divider: false;
     panel-width: 560px;
     panel-height: 316px;
-    title: "Delete this checkpoint?";
-    confirm-label: "Delete";
+    title: @tr("Checkpoint delete dialog, title" => "Delete this checkpoint?");
+    confirm-label: @tr("Checkpoint delete dialog, confirm button" => "Delete");
+    confirm-tooltip: @tr("Checkpoint delete dialog, confirm tooltip" => "Remove this checkpoint from the project");
+    confirm-kind: "danger";
+}
+
+// Asked before the working folder changes: the new path as context, the body
+// and the free-space line come from the caller. The two action buttons say
+// what happens to the files in the current folder.
+export component FFWorkingFolderChange inherits FFDialog {
+    tone: "plain";
+    divider: false;
+    panel-width: 560px;
+    panel-height: 316px;
+    title: @tr("Working folder dialog, title" => "Change the working folder?");
+    secondary-label: @tr("Working folder dialog, keep button" => "Keep old files");
+    secondary-tooltip: @tr("Working folder dialog, keep tooltip" => "Use the new folder from the next start and leave the current folder's files where they are");
+    confirm-label: @tr("Working folder dialog, delete button" => "Delete old files");
+    confirm-tooltip: @tr("Working folder dialog, delete tooltip" => "Use the new folder from the next start and delete the current folder's files then");
+    confirm-kind: "danger";
+}
+
+// Asked before the log folder changes: the same footer as the working folder.
+export component FFLogFolderChange inherits FFDialog {
+    tone: "plain";
+    divider: false;
+    panel-width: 560px;
+    panel-height: 316px;
+    title: @tr("Log folder dialog, title" => "Change the log folder?");
+    secondary-label: @tr("Log folder dialog, keep button" => "Keep old logs");
+    secondary-tooltip: @tr("Log folder dialog, keep tooltip" => "Use the new folder from the next start and leave the old logs where they are");
+    confirm-label: @tr("Log folder dialog, delete button" => "Delete old logs");
+    confirm-tooltip: @tr("Log folder dialog, delete tooltip" => "Use the new folder from the next start and delete the old logs then");
+    confirm-kind: "danger";
+}
+
+// Asked before the crash report folder changes; `info` says how many
+// reports have not been sent.
+export component FFCrashFolderChange inherits FFDialog {
+    tone: "plain";
+    divider: false;
+    panel-width: 560px;
+    panel-height: 316px;
+    title: @tr("Crash report folder dialog, title" => "Change the crash report folder?");
+    secondary-label: @tr("Crash report folder dialog, keep button" => "Keep old reports");
+    secondary-tooltip: @tr("Crash report folder dialog, keep tooltip" => "Use the new folder from the next start and leave the old reports where they are");
+    confirm-label: @tr("Crash report folder dialog, delete button" => "Delete old reports");
+    confirm-tooltip: @tr("Crash report folder dialog, delete tooltip" => "Use the new folder from the next start and delete the old reports then");
+    confirm-kind: "danger";
+}
+
+// Asked before the settings move to another folder.
+export component FFSettingsMove inherits FFDialog {
+    tone: "plain";
+    divider: false;
+    panel-width: 560px;
+    panel-height: 316px;
+    title: @tr("Settings folder dialog, title" => "Move your settings?");
+    confirm-label: @tr("Settings folder dialog, move button" => "Move settings");
+    confirm-tooltip: @tr("Settings folder dialog, move tooltip" => "Move your settings to this folder at the next start");
+}
+
+// Asked when the folder the settings move to already holds settings.
+export component FFSettingsExisting inherits FFDialog {
+    tone: "plain";
+    divider: false;
+    panel-width: 560px;
+    panel-height: 316px;
+    title: @tr("Settings folder dialog, title when the folder holds settings" => "This folder already holds settings");
+    secondary-label: @tr("Settings folder dialog, use button" => "Use its settings");
+    secondary-tooltip: @tr("Settings folder dialog, use tooltip" => "Use the settings in this folder from the next start and replace your current ones");
+    confirm-label: @tr("Settings folder dialog, keep mine button" => "Keep my settings");
+    confirm-tooltip: @tr("Settings folder dialog, keep mine tooltip" => "Keep your current settings and overwrite the ones in this folder at the next start");
     confirm-kind: "danger";
 }
 
@@ -233,8 +334,9 @@ component FFChoiceRowsDialog inherits FFDialog {
 // `AppController::resume_list` supplies the rows, newest first: start time,
 // a key, and progress with the folder's name.
 export component FFResumeRuns inherits FFChoiceRowsDialog {
-    title: "Resume which run?";
-    confirm-label: "Resume";
+    title: @tr("Resume run dialog, title" => "Resume which run?");
+    confirm-label: @tr("Resume run dialog, confirm button" => "Resume");
+    confirm-tooltip: @tr("Resume run dialog, confirm tooltip" => "Continue the selected run");
     row-picked(id) => { Shell.resume-list-picked(id); }
     open: Shell.resume-list-open;
     titles: Shell.resume-list-titles;
@@ -252,8 +354,9 @@ export component FFResumeRuns inherits FFChoiceRowsDialog {
 // `AppController` supplies the rows in the order found: the value, a key and
 // the device's detail.
 export component FFDeviceChoice inherits FFChoiceRowsDialog {
-    title: "Choose a device";
-    confirm-label: "Choose";
+    title: @tr("Device dialog, title" => "Choose a device");
+    confirm-label: @tr("Device dialog, confirm button" => "Choose");
+    confirm-tooltip: @tr("Device dialog, confirm tooltip" => "Use the selected device");
     row-picked(id) => { Shell.device-choice-picked(id); }
     open: Shell.device-choice-open;
     titles: Shell.device-choice-titles;
@@ -276,14 +379,16 @@ export component FFFingerprintMismatch inherits FFDialog {
     tone: "warning";
     panel-width: 600px;
     panel-height: 362px;
-    title: "These frames have changed";
-    secondary-label: "Find frames…";
-    confirm-label: "Open anyway";
+    title: @tr("Changed frames dialog, title" => "These frames have changed");
+    secondary-label: @tr("Changed frames dialog, secondary button" => "Find frames…");
+    confirm-label: @tr("Changed frames dialog, confirm button" => "Open anyway");
     confirm-kind: "danger";
     open: Shell.mismatch-open;
     context: Shell.mismatch-context;
     body: Shell.mismatch-body;
     confirmed => { Shell.mismatch-open-anyway(); }
+    secondary-tooltip: @tr("Changed frames dialog, find tooltip" => "Pick the folder that holds the original frames");
+    confirm-tooltip: @tr("Changed frames dialog, confirm tooltip" => "Open the project with the frames as they are now");
     secondary-pressed => { Shell.mismatch-locate-frames(); }
     cancelled => { Shell.mismatch-cancelled(); }
 }
@@ -295,13 +400,15 @@ export component FFSourcesMissing inherits FFDialog {
     tone: "caution";
     panel-width: 540px;
     panel-height: 330px;
-    title: "The frames are no longer there";
-    cancel-label: "Close";
-    confirm-label: "Find frames…";
+    title: @tr("Missing frames dialog, title" => "The frames are no longer there");
+    cancel-label: @tr("Missing frames dialog, cancel button" => "Close");
+    confirm-label: @tr("Missing frames dialog, confirm button" => "Find frames…");
     confirm-kind: "default";
     open: Shell.sources-missing-open;
     context: Shell.sources-missing-context;
     body: Shell.sources-missing-body;
+    cancel-tooltip: @tr("Missing frames dialog, cancel tooltip" => "Keep the project open without the frames");
+    confirm-tooltip: @tr("Missing frames dialog, find tooltip" => "Pick the folder that holds the missing frames");
     confirmed => { Shell.sources-missing-locate-frames(); }
     cancelled => { Shell.sources-missing-closed(); }
 }
@@ -325,6 +432,22 @@ export component FFExportDialog inherits FFModalPanel {
     close-dimmed: Shell.export-stage == "writing";
     close-requested => { Shell.export-cancelled(); }
 
+    // Leaving the ready stage removes the control that may hold the focus.
+    private property <string> stage: Shell.export-stage;
+    changed stage => {
+        if Shell.export-open && root.stage != "ready" {
+            root.focus-end-stop();
+        }
+    }
+
+    // The slider forwards its own keys, so only Escape is left to hand on.
+    panel-key-pressed(event) => {
+        if event.text == Key.Escape {
+            return root.other-key-pressed(event);
+        }
+        return reject;
+    }
+
     FFStatusGlyph {
         x: Theme.space-4;
         y: Theme.space-4;
@@ -336,7 +459,7 @@ export component FFExportDialog inherits FFModalPanel {
         y: Theme.space-4;
         width: 500px - root.close-reserve;
         height: 22px;
-        text: "Export image";
+        text: @tr("Export dialog, title" => "Export image");
     }
 
     context-text := FFRowText {
@@ -365,23 +488,30 @@ export component FFExportDialog inherits FFModalPanel {
         height: 0px;
     }
 
-    if Shell.export-stage == "ready": Rectangle {
+    if Shell.export-stage == "ready": export-form := Rectangle {
         x: Theme.space-4;
         y: content-top.y;
         width: 528px;
         height: 184px;
 
+        // One label column for every format, so the controls stay put when the
+        // format changes.
+        property <length> label-column: max(128px,
+            max(label-fit.preferred-width, format-fit.preferred-width) + Theme.space-1);
+        label-fit := FFWidestText { texts: Shell.export-labels; }
+        format-fit := FFWidestText { texts: [@tr("Export dialog, row label" => "Format")]; }
+
         format-label := FFRowText {
             x: 0px;
             y: 0px;
-            width: 120px;
+            width: export-form.label-column - Theme.space-1;
             height: 28px;
-            text: "Format";
+            text: @tr("Export dialog, row label" => "Format");
         }
         FFSegmented {
-            x: 128px;
+            x: export-form.label-column;
             y: 0px;
-            width: 336px;
+            width: min(336px, export-form.width - export-form.label-column);
             segments: Shell.export-format-segments;
             selected: Shell.export-format-selected;
             segment-selected(label) => { Shell.export-format-chosen(label); }
@@ -424,13 +554,14 @@ export component FFExportDialog inherits FFModalPanel {
 
                 FFRowText {
                     x: 0px;
-                    width: 120px;
+                    width: export-form.label-column - Theme.space-1;
                     height: 28px;
                     text: row.label;
+                    tooltip: row.help;
                 }
                 FFMenu {
                     name: row.label;
-                    x: 128px;
+                    x: export-form.label-column;
                     width: 110px;
                     label: row.value-text;
                     choices: row.choices;
@@ -447,14 +578,15 @@ export component FFExportDialog inherits FFModalPanel {
             FFRowText {
                 x: 0px;
                 y: rows-top.y;
-                width: 120px;
+                width: export-form.label-column - Theme.space-1;
                 height: 28px;
                 text: Shell.export-rows[0].label;
+                tooltip: Shell.export-rows[0].help;
             }
             FFSlider {
-                x: 128px;
+                x: export-form.label-column;
                 y: rows-top.y + 1px;
-                width: 210px;
+                width: min(210px, export-form.width - export-form.label-column);
                 fraction: Shell.export-rows[0].fraction;
                 value-text: Shell.export-rows[0].value-text;
                 fraction-changed(fraction) => { Shell.export-quality-changed(fraction); }
@@ -464,17 +596,19 @@ export component FFExportDialog inherits FFModalPanel {
             FFRowText {
                 x: 0px;
                 y: rows-top.y + 28px + Theme.space-2;
-                width: 120px;
+                width: export-form.label-column - Theme.space-1;
                 height: 28px;
                 text: Shell.export-rows[1].label;
+                tooltip: Shell.export-rows[1].help;
             }
             FFSegmented {
-                x: 128px;
+                x: export-form.label-column;
                 y: rows-top.y + 28px + Theme.space-2;
                 width: 168px;
                 segments: Shell.export-rows[1].choices;
-                selected: Shell.export-rows[1].value-text;
-                segment-selected(label) => { Shell.export-chroma-chosen(Shell.export-rows[1].id, label); }
+                segment-ids: Shell.export-rows[1].choice-ids;
+                selected: Shell.export-rows[1].selected;
+                segment-selected(variant) => { Shell.export-option-chosen(Shell.export-rows[1].id, variant); }
             }
         }
 
@@ -483,10 +617,10 @@ export component FFExportDialog inherits FFModalPanel {
             y: rows-top.y + 2 * (28px + Theme.space-2) - Theme.space-2 + Theme.space-3;
             width: 484px;
             height: 24px;
-            text: "Keep EXIF and colour profile";
+            text: @tr("Export dialog, toggle label" => "Keep EXIF and colour profile");
         }
         FFToggle {
-            name: "Keep EXIF and colour profile";
+            name: @tr("Export dialog, toggle label" => "Keep EXIF and colour profile");
             x: 0px;
             // 2px above the label's own top: a toggle's knob sits taller
             // than a text row's cap-height, so this aligns their centers.
@@ -500,7 +634,7 @@ export component FFExportDialog inherits FFModalPanel {
         if !Shell.export-slider-group: Rectangle {
             for row[i] in Shell.export-rows: Rectangle {
                 FFUnfold {
-                    x: 128px;
+                    x: export-form.label-column;
                     y: rows-top.y + i * (28px + Theme.space-2) + 28px;
                     width: 110px;
                     shown: row.open;
@@ -534,7 +668,7 @@ export component FFExportDialog inherits FFModalPanel {
             y: 0px;
             width: 500px;
             height: 22px;
-            text: "Exporting…";
+            text: @tr("Export dialog, progress heading" => "Exporting…");
         }
         FFProgressBar {
             x: 0px;
@@ -557,7 +691,7 @@ export component FFExportDialog inherits FFModalPanel {
             height: 18px;
             tone: "failure";
             size: "body";
-            text: "Can't export this image";
+            text: @tr("Export dialog, refusal heading" => "Can't export this image");
         }
         VerticalLayout {
             x: 0px;
@@ -577,9 +711,17 @@ export component FFExportDialog inherits FFModalPanel {
         y: content-top.y + 184px;
         width: 528px;
         dimmed: Shell.export-stage == "writing";
-        cancel-label: Shell.export-stage == "refused" ? "Close" : "Cancel";
-        confirm-label: Shell.export-stage == "refused" ? (Shell.export-can-locate ? "Find frames…" : "") : "Export";
+        cancel-label: Shell.export-stage == "refused"
+            ? @tr("Export dialog, cancel button" => "Close")
+            : @tr("Export dialog, cancel button" => "Cancel");
+        confirm-label: Shell.export-stage == "refused"
+            ? (Shell.export-can-locate ? @tr("Export dialog, confirm button" => "Find frames…") : "")
+            : @tr("Export dialog, confirm button" => "Export");
         confirm-kind: Shell.export-stage == "refused" ? "default" : "primary";
+        cancel-tooltip: Shell.export-stage == "refused" ? @tr("Export dialog, dismiss tooltip" => "Go back to the project")
+            : @tr("Export dialog, cancel tooltip" => "Leave without exporting");
+        confirm-tooltip: Shell.export-stage == "refused" ? @tr("Missing frames dialog, find tooltip" => "Pick the folder that holds the missing frames")
+            : @tr("Export dialog, confirm tooltip" => "Choose where to save the image");
         cancelled => { Shell.export-cancelled(); }
         confirmed => { Shell.export-confirmed(); }
     }

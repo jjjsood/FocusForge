@@ -40,6 +40,7 @@ const TAG_ROWS_PER_STRIP: u16 = 278;
 const TAG_STRIP_BYTE_COUNTS: u16 = 279;
 const TAG_PLANAR_CONFIG: u16 = 284;
 const TAG_PREDICTOR: u16 = 317;
+const TAG_EXTRA_SAMPLES: u16 = 338;
 const TAG_SAMPLE_FORMAT: u16 = 339;
 
 /// A strip's on-disk encoding. `StripWriter`'s own compression tag values,
@@ -68,6 +69,22 @@ impl StripCompression {
             StripCompression::None => 1,
             StripCompression::Lzw | StripCompression::Deflate => 2,
         }
+    }
+}
+
+/// How many of `spp` samples lie past the photometric's colour channels (one
+/// for grey, three for RGB): the samples an `ExtraSamples` entry describes.
+fn extra_sample_count(spp: u32) -> u32 {
+    spp.saturating_sub(if spp >= 3 { 3 } else { 1 })
+}
+
+/// An `ExtraSamples` entry marking `count` samples as unspecified data.
+fn extra_samples_entry(count: u32) -> TagEntry {
+    TagEntry {
+        tag: TAG_EXTRA_SAMPLES,
+        field_type: 3,
+        count,
+        value: shorts(&vec![0u16; count as usize]),
     }
 }
 
@@ -425,6 +442,9 @@ impl StripWriter {
                 value: shorts(&vec![1u16; spp as usize]),
             },
         ];
+        if extra_sample_count(spp) > 0 {
+            entries.push(extra_samples_entry(extra_sample_count(spp)));
+        }
         for entry in &self.metadata.ifd0 {
             match entries.iter_mut().find(|e| e.tag == entry.tag) {
                 Some(built_in) => *built_in = entry.clone(),
@@ -963,8 +983,9 @@ pub(crate) fn file_len(
     let (strips, samples) = (4 * u64::from(height), 2 * u64::from(spp));
     // Width, length, bits per sample, compression, photometric, description,
     // strip offsets, samples per pixel, rows per strip, strip byte counts,
-    // planar configuration, sample format.
-    let lens = [
+    // planar configuration, extra samples (past the colour channels only),
+    // sample format.
+    let mut lens = vec![
         4,
         4,
         samples,
@@ -978,14 +999,18 @@ pub(crate) fn file_len(
         2,
         samples,
     ];
+    let extra = extra_sample_count(spp);
+    if extra > 0 {
+        lens.insert(11, 2 * u64::from(extra));
+    }
     let (_, pixel_start) = header_layout(lens.into_iter());
     pixel_start.checked_add(pixels)
 }
 
 impl TiffWriter {
     /// Build the header and both strip-offset tables now: 12 IFD entries
-    /// in tag order, header -> IFD -> out-of-line values ->
-    /// pixels, every out-of-line value word-aligned.
+    /// (13 with `ExtraSamples`) in tag order, header -> IFD -> out-of-line
+    /// values -> pixels, every out-of-line value word-aligned.
     fn new(
         mut sink: File,
         path: &Path,
@@ -1048,6 +1073,16 @@ impl TiffWriter {
                 shorts(&vec![sample_format_code(format); spp as usize]),
             ),
         ];
+        let extra = extra_sample_count(spp);
+        if extra > 0 {
+            let TagEntry {
+                tag,
+                field_type,
+                count,
+                value,
+            } = extra_samples_entry(extra);
+            entries.insert(entries.len() - 1, (tag, field_type, count, value));
+        }
 
         let n = entries.len() as u32;
         let (offsets, pixel_start) = header_layout(entries.iter().map(|e| e.3.len() as u64));
@@ -1389,6 +1424,34 @@ fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result
 }
 
 #[cfg(test)]
+mod probe {
+    /// Tag, count and SHORT values (empty for another type) of every IFD0 entry
+    /// of a little-endian TIFF, in file order.
+    pub(super) fn ifd0(bytes: &[u8]) -> Vec<(u16, u32, Vec<u16>)> {
+        let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let ifd = u32_at(4) as usize;
+        (0..usize::from(u16_at(ifd)))
+            .map(|i| {
+                let entry = ifd + 2 + 12 * i;
+                let count = u32_at(entry + 4);
+                let shorts = if u16_at(entry + 2) == 3 {
+                    let data = if count <= 2 {
+                        entry + 8
+                    } else {
+                        u32_at(entry + 8) as usize
+                    };
+                    (0..count as usize).map(|k| u16_at(data + 2 * k)).collect()
+                } else {
+                    Vec::new()
+                };
+                (u16_at(entry), count, shorts)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::io::tiff::header::TiffHeader;
@@ -1419,10 +1482,32 @@ mod tests {
     }
 
     #[test]
+    fn extra_samples_mark_the_samples_past_the_colour_channels() {
+        let base = [
+            256u16, 257, 258, 259, 262, 270, 273, 277, 278, 279, 284, 339,
+        ];
+        for format in [SampleFormat::U16, SampleFormat::F32] {
+            for spp in 1..=4u32 {
+                let (_dir, writer) = scratch_writer(spec(2, 2, spp), format);
+                let tags = probe::ifd0(&file_bytes(&writer));
+                let numbers: Vec<u16> = tags.iter().map(|t| t.0).collect();
+                let mut expected = base.to_vec();
+                if spp == 2 || spp == 4 {
+                    expected.insert(11, 338);
+                }
+                assert_eq!(numbers, expected, "spp {spp} {format:?}");
+                if spp == 2 || spp == 4 {
+                    assert_eq!(tags[11], (338, 1, vec![0]), "spp {spp} {format:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn file_len_matches_the_written_file() {
         for width in [1u32, 5, 8] {
             for height in [1u32, 3] {
-                for spp in [1u32, 3, 4] {
+                for spp in [1u32, 2, 3, 4] {
                     for format in [SampleFormat::U16, SampleFormat::F32] {
                         for description in ["", "abc", "FocusForge 1.2.3 align=x"] {
                             let (_dir, mut writer) = scratch_writer(
@@ -2345,6 +2430,31 @@ mod strip_writer_tests {
         assert_eq!(n_entries, 13, "the fixed 13-tag layout, no extras");
         assert_eq!(header.width, width);
         assert_eq!(header.height, height);
+    }
+
+    #[test]
+    fn extra_samples_mark_the_samples_past_the_colour_channels() {
+        for compression in [StripCompression::None, StripCompression::Deflate] {
+            for spp in 1..=4u32 {
+                let (_dir, mut writer) = scratch_writer(strip_spec(2, 2, spp, 16, compression));
+                writer
+                    .write_rows(&vec![0u8; 2 * 2 * spp as usize * 2])
+                    .unwrap();
+                let tags = probe::ifd0(&finished_bytes(writer));
+                let extra = tags.iter().find(|t| t.0 == 338);
+                if spp == 2 || spp == 4 {
+                    assert_eq!(extra, Some(&(338, 1, vec![0])), "spp {spp} {compression:?}");
+                    assert_eq!(tags.len(), 14, "spp {spp} {compression:?}");
+                } else {
+                    assert_eq!(extra, None, "spp {spp} {compression:?}");
+                    assert_eq!(tags.len(), 13, "spp {spp} {compression:?}");
+                }
+                assert!(
+                    tags.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                    "tags stay sorted, spp {spp} {compression:?}"
+                );
+            }
+        }
     }
 
     #[test]

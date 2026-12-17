@@ -22,7 +22,7 @@ struct Params {
 // per pixel (row sums) into `dst`.
 @compute @workgroup_size(64)
 fn rows(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+    let i = linear_index(global_id);
     let total = params.width * params.height;
     if (i >= total) {
         return;
@@ -46,7 +46,7 @@ fn rows(@builtin(global_invocation_id) global_id: vec3<u32>) {
 // `rows`, writes the final per-pixel score.
 @compute @workgroup_size(64)
 fn cols(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+    let i = linear_index(global_id);
     let total = params.width * params.height;
     if (i >= total) {
         return;

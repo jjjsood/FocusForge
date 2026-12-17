@@ -295,3 +295,143 @@ fn spans_nest() {
         "no log line carries a tile span: {contents}"
     );
 }
+
+/// A run of the built CLI with no data directory of its own, whose default
+/// settings folder is `<home>/focusforge` (Linux resolves it through
+/// `XDG_CONFIG_HOME`).
+fn run_at_default_location(home: &Path, args: &[&str]) -> std::process::Output {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_focusforge-cli"));
+    command
+        .args(args)
+        .current_dir(home)
+        .env_remove("FOCUSFORGE_DATA_DIR")
+        .env_remove("FOCUSFORGE_CONFIG_DIR");
+    for variable in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        command.env(variable, home);
+    }
+    command.output().expect("failed to run binary")
+}
+
+fn quoted(path: &Path) -> String {
+    toml::Value::String(path.display().to_string()).to_string()
+}
+
+/// A default location whose pointer names `settings`, whose `[storage]`
+/// names `logs` and `crashes`, and one unsent crash report in `crashes`.
+fn pointed_folders(home: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let (settings, logs, crashes) = (
+        home.join("moved settings"),
+        home.join("my logs"),
+        home.join("my crashes"),
+    );
+    std::fs::create_dir_all(home.join("focusforge")).unwrap();
+    std::fs::write(
+        home.join("focusforge/settings.toml"),
+        format!("[storage]\nsettings_folder = {}\n", quoted(&settings)),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("settings.toml"),
+        format!(
+            "[storage]\nlog_folder = {}\ncrash_folder = {}\n",
+            quoted(&logs),
+            quoted(&crashes)
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&crashes).unwrap();
+    std::fs::write(
+        crashes.join("20260918T010203Z-focusforge-cli-7.json"),
+        "{\"format\":1,\"payload\":\"boom\"}",
+    )
+    .unwrap();
+    (settings, logs, crashes)
+}
+
+fn on_linux() -> bool {
+    let linux = cfg!(target_os = "linux");
+    if !linux {
+        eprintln!("skipped: the default settings folder moves with XDG_CONFIG_HOME on Linux only");
+    }
+    linux
+}
+
+// tier: synthetic; layer: CLI
+#[test]
+fn storage_folders_log_crash_and_bundle_follow_the_keys_through_the_pointer() {
+    if !on_linux() {
+        return;
+    }
+    let home = common::tmp_dir("storage folders cli");
+    let (_, logs, crashes) = pointed_folders(&home);
+    let fixture = fixture();
+
+    let info = run_at_default_location(&home, &["info", fixture.to_str().unwrap()]);
+    assert!(info.status.success(), "{info:?}");
+    let log = std::fs::read_to_string(logs.join("focusforge.jsonl")).unwrap();
+    assert!(log.contains("starting"), "{log}");
+    let stderr = String::from_utf8_lossy(&info.stderr);
+    assert!(stderr.contains("1 earlier run crashed"), "{stderr}");
+
+    let bundle = home.join("bundle.zip");
+    let packed = run_at_default_location(&home, &["diagnostics", "-o", bundle.to_str().unwrap()]);
+    assert!(packed.status.success(), "{packed:?}");
+    let stdout = String::from_utf8_lossy(&packed.stdout);
+    assert!(
+        stdout.contains("crashes/20260918T010203Z-focusforge-cli-7.json"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("logs/focusforge.jsonl"), "{stdout}");
+    assert!(
+        crashes
+            .join("20260918T010203Z-focusforge-cli-7.reported")
+            .is_file()
+    );
+
+    let again = run_at_default_location(&home, &["info", fixture.to_str().unwrap()]);
+    assert!(!String::from_utf8_lossy(&again.stderr).contains("earlier run"));
+}
+
+// tier: synthetic; layer: CLI
+#[test]
+fn storage_folders_are_ignored_while_the_data_directory_is_pinned() {
+    if !on_linux() {
+        return;
+    }
+    let home = common::tmp_dir("storage folders cli pinned");
+    let (_, logs, _) = pointed_folders(&home);
+    let data = home.join("pinned data");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_focusforge-cli"))
+        .args(["info", fixture().to_str().unwrap()])
+        .current_dir(&*home)
+        .env("FOCUSFORGE_DATA_DIR", &data)
+        .env_remove("FOCUSFORGE_CONFIG_DIR")
+        .env("HOME", &*home)
+        .env("XDG_CONFIG_HOME", &*home)
+        .output()
+        .expect("failed to run binary");
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(log_path(&data).is_file());
+    assert!(!logs.exists(), "the configured log folder is never created");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("earlier run"));
+}
+
+// tier: synthetic; layer: CLI
+#[test]
+fn storage_folders_capture_profile_list_reads_the_pointed_folder() {
+    if !on_linux() {
+        return;
+    }
+    let home = common::tmp_dir("storage folders cli profiles");
+    let (settings, _, _) = pointed_folders(&home);
+    std::fs::create_dir_all(settings.join("capture-profiles")).unwrap();
+    std::fs::write(settings.join("capture-profiles/probe.toml"), "").unwrap();
+
+    let listed = run_at_default_location(&home, &["capture", "profile", "list"]);
+
+    assert!(listed.status.success(), "{listed:?}");
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "probe");
+}

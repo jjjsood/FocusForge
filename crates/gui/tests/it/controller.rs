@@ -21,8 +21,10 @@ use focusforge_gui::canvas::{FrameSource, PaneSource};
 use focusforge_gui::editor_settings;
 use focusforge_gui::function_registry::FunctionId;
 use focusforge_gui::source_previews::PreviewSource;
+use focusforge_gui::texts::{Text, TextKey, english};
 use focusforge_gui::{
-    AppController, DockTab, FramePane, LabelMark, ShellEvent, ShellMode, performance_settings,
+    AppController, DockTab, FolderDialogKind, FramePane, LabelMark, ShellEvent, ShellMode,
+    StorageFolder, performance_settings,
 };
 
 use common::{
@@ -388,14 +390,23 @@ fn is_local_event_seam(path: &std::path::Path, handler: &str) -> bool {
             | (Some("ff_image_row.slint"), "pointer-event(event)")
             | (Some("ff_image_row.slint"), "moved")
             | (Some("ff_image_row.slint"), "scroll-event(event)")
+            | (Some("ff_project_card.slint"), "pointer-event(event)")
+            | (Some("ff_project_card.slint"), "moved")
             | (Some("images_panel.slint"), "clicked")
             | (Some("images_panel.slint"), "toggled")
             | (Some("images_panel.slint"), "key-pressed(event)")
+            | (Some("images_panel.slint"), "focus-changed-event(reason)")
+            | (Some("settings_panel.slint"), "changed open")
+            | (Some("settings_panel.slint"), "previous-requested")
+            | (Some("settings_panel.slint"), "next-requested")
+            | (Some("settings_panel.slint"), "accepted")
+            | (Some("settings_panel.slint"), "dismissed")
             | (
                 Some("ff_search_palette.slint"),
                 "capture-key-pressed(event)"
             )
             | (Some("appearance_tab.slint"), "changed menu-open")
+            | (Some("appearance_tab.slint"), "changed language-menu-open")
             | (Some("appearance_tab.slint"), "previous-requested")
             | (Some("appearance_tab.slint"), "next-requested")
             | (Some("appearance_tab.slint"), "accepted")
@@ -407,7 +418,11 @@ fn is_local_event_seam(path: &std::path::Path, handler: &str) -> bool {
             | (Some("performance_tab.slint"), "unit-accepted")
             | (Some("performance_tab.slint"), "unit-dismissed")
             | (Some("performance_tab.slint"), "option-selected(unit)")
-            | (Some("diagnostics_panel.slint"), "changed destination")
+            | (Some("ff_folder_field.slint"), "changed text")
+            | (Some("storage_tab.slint"), "changed settings-reset")
+            | (Some("storage_tab.slint"), "changed logs-reset")
+            | (Some("storage_tab.slint"), "changed crashes-reset")
+            | (Some("storage_tab.slint"), "changed working-reset")
             | (Some("ff_size_field.slint"), "option-selected(picked)")
             | (Some("ff_text_field.slint"), "accepted")
             | (Some("ff_text_field.slint"), "changed has-focus")
@@ -420,10 +435,17 @@ fn is_local_event_seam(path: &std::path::Path, handler: &str) -> bool {
             | (Some("app.slint"), "changed settings-open")
             | (Some("app.slint"), "close-requested")
             | (Some("app.slint"), "key-pressed(event)")
-            | (Some("app.slint"), "link-activated")
+            | (Some("app.slint"), "activated(keyboard)")
             | (Some("app.slint"), "settings-close-requested")
+            | (Some("app.slint"), "key-unhandled(event)")
+            | (Some("ff_modal_panel.slint"), "focus-gained(reason)")
+            | (Some("ff_modal_panel.slint"), "key-pressed(event)")
+            | (Some("settings_modal.slint"), "panel-key-pressed(event)")
+            | (Some("dialogs.slint"), "panel-key-pressed(event)")
+            | (Some("dialogs.slint"), "changed stage")
             | (Some("settings_modal.slint"), "changed settings-open")
             | (Some("settings_modal.slint"), "changed settings-section")
+            | (Some("settings_modal.slint"), "changed listening")
             | (Some("settings_modal.slint"), "key-pressed(event)")
             | (Some("notification_center.slint"), "clicked")
             | (Some("notification_center.slint"), "changed selected")
@@ -433,6 +455,8 @@ fn is_local_event_seam(path: &std::path::Path, handler: &str) -> bool {
             | (Some("rig_overlay.slint"), "key-pressed(event)")
             | (Some("ff_segmented.slint"), "init")
             | (Some("ff_segmented.slint"), "changed chosen")
+            | (Some("ff_segmented.slint"), "changed x")
+            | (Some("ff_segmented.slint"), "changed width")
             | (Some("ff_press_ripple.slint"), "changed pressed")
     )
 }
@@ -715,7 +739,7 @@ fn function_registry_state_agrees_with_editor_enabled() {
                 Availability::Available
             } else {
                 Availability::Unavailable {
-                    reason: "Fuse the stack first",
+                    reason: TextKey::FunctionNeedsStack,
                 }
             };
             assert_eq!(f.availability(&state), expected, "{case}: {}", f.id);
@@ -2227,7 +2251,7 @@ fn every_termination_carries_one_start_one_ready_and_its_own_event() {
                     e,
                     ShellEvent::ProjectsChanged
                         | ShellEvent::QuestionRaised(_)
-                        | ShellEvent::EntryRefused(_)
+                        | ShellEvent::EntryRefused
                 )
             })
             .count();
@@ -2670,7 +2694,8 @@ fn diagnostics_bundle_manifest() {
 
             let reference = focusforge_diagnostics::bundle::manifest(
                 &focusforge_diagnostics::bundle::Options {
-                    data_dir: Some(data_dir.clone()),
+                    log_dir: Some(focusforge_diagnostics::log_dir(&data_dir.clone())),
+                    crash_dir: Some(focusforge_diagnostics::crash_dir(&data_dir.clone())),
                     config_dir: None,
                     include_minidumps,
                 },
@@ -2762,6 +2787,49 @@ fn diagnostics_bundle_records_the_installed_settings_file() {
     assert_eq!(exists, true);
 }
 
+// tier: synthetic; layer: GUI controller
+#[test]
+fn diagnostics_folder_keeps_file_name() {
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root.path().join("data");
+    let mut controller = AppController::new();
+    controller.set_diagnostics_dirs(Some(data_dir.clone()));
+
+    let default = PathBuf::from(controller.diagnostics_view().destination);
+    let default_name = default.file_name().unwrap().to_owned();
+    assert_eq!(
+        controller.diagnostics_folder_start(),
+        data_dir.join("diagnostics"),
+        "the picker opens at the destination's folder"
+    );
+    let picked = root.path().join("picked");
+    controller
+        .choose_diagnostics_folder(picked.clone())
+        .join()
+        .unwrap();
+    assert_eq!(
+        PathBuf::from(controller.diagnostics_view().destination),
+        picked.join(&default_name),
+        "the default file name moves to the picked folder"
+    );
+
+    let typed = root.path().join("typed");
+    controller
+        .set_destination(&typed.join("my-support.zip").display().to_string())
+        .join()
+        .unwrap();
+    assert_eq!(controller.diagnostics_folder_start(), typed);
+    controller
+        .choose_diagnostics_folder(picked.clone())
+        .join()
+        .unwrap();
+    assert_eq!(
+        PathBuf::from(controller.diagnostics_view().destination),
+        picked.join("my-support.zip"),
+        "a name the user typed is kept"
+    );
+}
+
 #[test]
 fn diagnostics_bundle_write() {
     let root = tempfile::tempdir().unwrap();
@@ -2823,7 +2891,8 @@ fn diagnostics_bundle_write_repeats_without_an_extra_click() {
     run_scan(&mut controller, &events);
     let view = controller.diagnostics_view();
     assert_eq!(
-        view.primary_label, "Create support file",
+        english(&view.primary_label),
+        "Create support file",
         "the button must read \"Create support file\" again, not \"Done\""
     );
     assert!(
@@ -2894,6 +2963,85 @@ fn diagnostics_bundle_destination() {
     assert!(
         !unwritable.with_file_name("bundle.zip.partial").exists(),
         "no .partial must be left behind"
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn support_file_lines_read_in_every_state() {
+    use focusforge_gui::diagnostics::{DiagnosticsScan, DiagnosticsScanEntry};
+
+    let lines = |controller: &mut AppController| {
+        let view = controller.diagnostics_view();
+        (english(&view.primary_label), english(&view.message))
+    };
+    let expect = |label: &str, message: &str| (label.to_owned(), message.to_owned());
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = seed_diagnostics_dir(root.path());
+    let existing = root.path().join("existing.zip");
+    fs::write(&existing, b"placeholder").unwrap();
+    let mut controller = AppController::new();
+    let events = install_recording_sink(&mut controller);
+    controller.set_diagnostics_dirs(Some(data_dir.clone()));
+
+    let loading = controller.diagnostics_view();
+    assert_eq!(
+        loading.note.as_ref().map(english).as_deref(),
+        Some("Collecting\u{2026}")
+    );
+    assert_eq!(lines(&mut controller), expect("Create support file", ""));
+
+    controller.start_manifest_scan().join().unwrap();
+    let generation = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            ShellEvent::DiagnosticsScanFinished { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .max()
+        .expect("the scan reports");
+    let entry = |name: &str, bytes, redacted| DiagnosticsScanEntry {
+        name: name.to_owned(),
+        bytes,
+        redacted,
+    };
+    controller.finish_manifest_scan(
+        generation,
+        DiagnosticsScan {
+            entries: vec![entry("a.json", 2048, true), entry("b.dmp", 312, false)],
+            has_logs: false,
+            has_crash_evidence: false,
+        },
+    );
+    let view = controller.diagnostics_view();
+    assert_eq!(
+        view.note.as_ref().map(english).as_deref(),
+        Some("Nothing to include.")
+    );
+    let values: Vec<String> = view.entries.iter().map(|e| english(&e.value)).collect();
+    assert_eq!(values, ["2 KB", "312 B \u{b7} private data"]);
+
+    settle_destination(&mut controller, &events, existing.to_str().unwrap());
+    assert_eq!(
+        lines(&mut controller),
+        expect("Replace", "Replaces the existing file.")
+    );
+
+    let write = controller.start_bundle_write();
+    assert_eq!(lines(&mut controller), expect("Writing\u{2026}", ""));
+    write.join().unwrap();
+    controller.finish_bundle_write(DiagnosticsStatus::Written);
+    assert_eq!(
+        lines(&mut controller),
+        expect("Create support file", "Saved.")
+    );
+
+    controller.finish_bundle_write(DiagnosticsStatus::Failed);
+    assert_eq!(
+        lines(&mut controller),
+        expect("Create support file", "Couldn't save the support file.")
     );
 }
 
@@ -3077,7 +3225,8 @@ fn diagnostics_bundle_marks_reported() {
 /// manifest itself already sorts the generated four and the collected rest.
 fn reference_entry_names(data_dir: &Path, include_minidumps: bool) -> Vec<String> {
     focusforge_diagnostics::bundle::manifest(&focusforge_diagnostics::bundle::Options {
-        data_dir: Some(data_dir.to_path_buf()),
+        log_dir: Some(focusforge_diagnostics::log_dir(data_dir)),
+        crash_dir: Some(focusforge_diagnostics::crash_dir(data_dir)),
         config_dir: None,
         include_minidumps,
     })
@@ -3175,7 +3324,8 @@ fn diagnostics_scan_reports_through_the_sink() {
 
         let reference =
             focusforge_diagnostics::bundle::manifest(&focusforge_diagnostics::bundle::Options {
-                data_dir: Some(data_dir.clone()),
+                log_dir: Some(focusforge_diagnostics::log_dir(&data_dir.clone())),
+                crash_dir: Some(focusforge_diagnostics::crash_dir(&data_dir.clone())),
                 config_dir: None,
                 include_minidumps,
             });
@@ -3280,7 +3430,10 @@ fn diagnostics_scan_unreadable_dir() {
         ],
         "an unreadable data directory must still surface the generated entries"
     );
-    assert_eq!(view.note.as_deref(), Some("Nothing to include."));
+    assert_eq!(
+        view.note.as_ref().map(english).as_deref(),
+        Some("Nothing to include.")
+    );
 }
 
 #[test]
@@ -3356,8 +3509,14 @@ fn crash_notice_counts_and_acknowledges() {
     controller.set_diagnostics_dirs(Some(data_dir.clone()));
     controller.scan_crash_notice();
     let record = crash_record(&controller).expect("unreported evidence is announced");
-    assert_eq!(record.title, "Last session crashed");
-    assert_eq!(record.message, "FocusForge stopped unexpectedly last time.");
+    assert_eq!(
+        focusforge_gui::texts::english(&record.title),
+        "Last session crashed"
+    );
+    assert_eq!(
+        focusforge_gui::texts::english(&record.message),
+        "FocusForge stopped unexpectedly last time."
+    );
     assert_eq!(record.crash.as_ref().unwrap().ids.len(), 2);
     assert!(!record.read);
     assert_eq!(controller.notifications().len(), 1, "one record per scan");
@@ -3673,7 +3832,7 @@ fn a_default_fuse_of_mantis_64_parks_naming_the_unaligned_frames() {
         controller
             .notifications()
             .iter()
-            .all(|n| !n.title.ends_with("not aligned")),
+            .all(|n| n.title.key != focusforge_gui::texts::TextKey::FramesNotAligned),
         "nothing is recorded before Keep"
     );
     assert_eq!(controller.checkpoint_count(), Some(0));
@@ -3688,18 +3847,28 @@ fn a_default_fuse_of_mantis_64_parks_naming_the_unaligned_frames() {
     };
     assert_eq!(unaligned, 2);
     assert_eq!(
-        job::stage_word(&controller.job_view().state, None),
+        english(&job::stage_word(&controller.job_view().state, None)),
         format!("fused {at}"),
         "the bar names the run, the notice names the count"
     );
     let kept: Vec<_> = controller
         .notifications()
         .iter()
-        .filter(|n| n.title == "2 frames not aligned")
+        .filter(|n| {
+            n.title
+                == focusforge_gui::texts::Text::new(
+                    focusforge_gui::texts::TextKey::FramesNotAligned,
+                )
+                .count(2)
+        })
         .collect();
     assert_eq!(kept.len(), 1, "keeping records the count once");
     assert_eq!(kept[0].kind, focusforge_gui::notifications::Kind::Warning);
-    assert_eq!(kept[0].message, "", "the title says it all");
+    assert_eq!(
+        focusforge_gui::texts::english(&kept[0].message),
+        "",
+        "the title says it all"
+    );
     assert!(kept[0].project_title.is_some());
     let summary = controller.last_alignment().expect("a completed run");
     assert_eq!(
@@ -3900,7 +4069,7 @@ fn a_clean_run_raises_no_unaligned_notice() {
         controller
             .notifications()
             .iter()
-            .all(|n| !n.title.ends_with("not aligned")),
+            .all(|n| n.title.key != focusforge_gui::texts::TextKey::FramesNotAligned),
         "a clean run records no unaligned notice"
     );
     assert_eq!(
@@ -3920,7 +4089,9 @@ fn an_unresolved_align_id_is_refused_before_any_run() {
     assert!(!controller.start_fuse());
     assert!(!controller.any_job_running());
     assert!(
-        controller.last_refusal().is_some_and(|m| !m.is_empty()),
+        controller
+            .last_refusal()
+            .is_some_and(|m| !english(m).is_empty()),
         "the refusal must be reported"
     );
     assert_eq!(
@@ -4882,9 +5053,9 @@ fn image_preview_opening_a_short_list_after_a_scrolled_long_list_keeps_bounds_va
         presentation: SourcePresentation::ImageList,
         ..AppearanceSettings::default()
     });
-    controller.set_images_viewport_height(120.0);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT);
     controller.select_frame(500);
-    controller.images_viewport_scrolled(500.0 * 120.0);
+    controller.images_viewport_scrolled(500.0 * IMAGE_LIST_ROW_HEIGHT);
 
     open_many_timed_frames(&mut controller, "image_preview_short", 1);
     assert_eq!(controller.frame_pane_label(), "0000.tif");
@@ -4899,9 +5070,9 @@ fn image_preview_opening_an_empty_list_after_a_scrolled_long_list_keeps_bounds_v
         presentation: SourcePresentation::ImageList,
         ..AppearanceSettings::default()
     });
-    controller.set_images_viewport_height(120.0);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT);
     controller.select_frame(500);
-    controller.images_viewport_scrolled(500.0 * 120.0);
+    controller.images_viewport_scrolled(500.0 * IMAGE_LIST_ROW_HEIGHT);
 
     open_many_timed_frames(&mut controller, "image_preview_empty_second", 1);
     controller.remove_frame(0);
@@ -4921,23 +5092,23 @@ fn tab_switches_and_active_closes_reanchor_image_preview_windows() {
         presentation: SourcePresentation::ImageList,
         ..AppearanceSettings::default()
     });
-    controller.set_images_viewport_height(120.0);
+    controller.set_images_viewport_height(IMAGE_LIST_ROW_HEIGHT);
     controller.select_frame(500);
-    controller.images_viewport_scrolled(500.0 * 120.0);
+    controller.images_viewport_scrolled(500.0 * IMAGE_LIST_ROW_HEIGHT);
 
     open_many_timed_frames(&mut controller, "image_preview_second", 1_000);
     controller.select_frame(800);
-    controller.images_viewport_scrolled(800.0 * 120.0);
+    controller.images_viewport_scrolled(800.0 * IMAGE_LIST_ROW_HEIGHT);
     controller.select_project(0);
     assert_eq!(controller.frame_pane_label(), "0500.tif");
-    assert_eq!(controller.images_scroll_y(), 500.0 * 120.0);
+    assert_eq!(controller.images_scroll_y(), 500.0 * IMAGE_LIST_ROW_HEIGHT);
 
     controller.select_project(1);
     controller.close_project(1);
     assert_eq!(controller.active_project(), Some(0));
     assert_eq!(controller.frame_pane_label(), "0500.tif");
     controller.refresh_source_previews();
-    assert_eq!(controller.images_scroll_y(), 500.0 * 120.0);
+    assert_eq!(controller.images_scroll_y(), 500.0 * IMAGE_LIST_ROW_HEIGHT);
 }
 
 // ---------------------------------------------------------------------
@@ -4945,7 +5116,7 @@ fn tab_switches_and_active_closes_reanchor_image_preview_windows() {
 // ---------------------------------------------------------------------
 
 use focusforge_gui::canvas::OverlayDraw;
-use focusforge_gui::images::{FrameSort, ImageRow, RowKind};
+use focusforge_gui::images::{FrameSort, IMAGE_LIST_ROW_HEIGHT, ImageRow, RowKind};
 
 /// The frame rows of the editor list, in frame order: the Results and Frames
 /// headings and the checkpoint rows between them are left out.
@@ -4996,21 +5167,24 @@ fn legend_header_states() {
     // so the "before" half of this test observes the Stacking-mode legend.
     c.set_mode(ShellMode::Stacking);
     c.toggle_frame_excluded(1);
+    let stacking = c.images_panel();
+    assert_eq!(stacking.header_count, 3);
     assert_eq!(
-        c.images_panel().header_text,
-        "3 frames \u{b7} 1 excluded",
+        stacking.header_excluded,
+        Some(1),
         "stacking keeps the exclusion count"
     );
 
     assert!(c.set_mode(ShellMode::Editor));
+    let legend = c.images_panel();
+    assert_eq!(legend.header_count, 3);
     assert_eq!(
-        c.images_panel().header_text,
-        "3 frames",
+        legend.header_excluded, None,
         "the editor drops the exclusion count"
     );
 
-    // `images_panel()` runs a fused tab through this same pure builder --
-    // the singular form at `n = 1` needs no real fuse to prove.
+    // `images_panel()` runs a fused tab through this same pure builder, so
+    // one frame needs no real fuse.
     let one = focusforge_gui::images::build_model(
         &[PathBuf::from("00.tif")],
         &[false],
@@ -5020,7 +5194,7 @@ fn legend_header_states() {
         focusforge_gui::images::ROW_HEIGHT,
         None,
     );
-    assert_eq!(one.header_text, "1 frame");
+    assert_eq!((one.header_count, one.header_excluded), (1, None));
 }
 
 #[test]
@@ -6180,7 +6354,7 @@ fn memory_warnings(c: &AppController) -> Vec<String> {
     c.notifications()
         .iter()
         .filter(|n| n.kind == focusforge_gui::notifications::Kind::Warning)
-        .map(|n| n.message.clone())
+        .map(|n| focusforge_gui::texts::english(&n.message))
         .collect()
 }
 
@@ -7861,9 +8035,12 @@ fn settings_journey_equalization_reports_a_clamped_frame() {
         .frame
         .as_deref()
         .expect("the record names its frame file");
-    assert_eq!(notice.title, "Brightness not fully matched");
     assert_eq!(
-        notice.message,
+        focusforge_gui::texts::english(&notice.title),
+        "Brightness not fully matched"
+    );
+    assert_eq!(
+        focusforge_gui::texts::english(&notice.message),
         format!("{file} could not be brought to the same brightness as the other frames.")
     );
 
@@ -9259,7 +9436,9 @@ fn refusal_dialog_counts_as_modal() {
 
     assert!(!controller.start_fuse());
     assert!(
-        controller.last_refusal().is_some_and(|m| !m.is_empty()),
+        controller
+            .last_refusal()
+            .is_some_and(|m| !english(m).is_empty()),
         "the refusal must be reported"
     );
     assert!(
@@ -9288,7 +9467,7 @@ fn refusal_dismissed_without_picker() {
         "Escape closes the folder-empty refusal"
     );
 
-    let dir = fixture_copy("projects", "refusal_escape_titled");
+    let dir = common::fixture_copy("projects", "refusal_escape_titled");
     assert!(matches!(
         common::open_and_settle(&mut controller, &[dir.join("corrupt.ffp")]),
         OpenOutcome::Refused(_)
@@ -11855,7 +12034,11 @@ fn function_flyout_closes_on_escape_and_canvas_press() {
     c.select_frame(1);
 
     c.toggle_function_flyout(FunctionId::BRUSH);
-    assert_eq!(open(&c), Some("Brush"), "the chevron opens the flyout");
+    assert_eq!(
+        open(&c),
+        Some(TextKey::FunctionBrush),
+        "the chevron opens the flyout"
+    );
     c.toggle_function_flyout(FunctionId::BRUSH);
     assert_eq!(open(&c), None, "a second press closes it");
 
@@ -11863,12 +12046,16 @@ fn function_flyout_closes_on_escape_and_canvas_press() {
     c.toggle_function_flyout(FunctionId::Pipette);
     assert_eq!(
         open(&c),
-        Some("Pipette"),
+        Some(TextKey::FunctionPipette),
         "another chevron switches flyouts"
     );
     c.toggle_function_flyout(FunctionId::BRUSH);
     c.set_brush_mode(BrushMode::Detail);
-    assert_eq!(open(&c), Some("Brush"), "a mode choice closes nothing");
+    assert_eq!(
+        open(&c),
+        Some(TextKey::FunctionBrush),
+        "a mode choice closes nothing"
+    );
 
     assert!(matches!(escape(&mut c), ChromeKey::Consumed));
     assert_eq!(open(&c), None, "Escape closes the flyout");
@@ -11902,7 +12089,7 @@ fn function_flyout_opens_muted_with_nothing_fused() {
         .open_flyout()
         .expect("the chevron opens it with nothing fused");
     assert!(flyout.locked);
-    assert_eq!(flyout.notice, Some("Fuse the stack first"));
+    assert_eq!(flyout.notice, Some(TextKey::FunctionNeedsStack));
     assert!(c.function_chips().iter().all(|chip| chip.muted));
     assert_eq!(
         events.lock().unwrap().len(),
@@ -11938,7 +12125,7 @@ fn brush_flyout_edits_drive_the_stroke() {
         Some(37.0),
         "slider release"
     );
-    c.flyout_choice_selected("mode", "Darken");
+    c.flyout_choice_selected("mode", "darken");
     let view = c.brush_toolbar_view();
     assert_eq!((view.mode, view.opacity), (BrushMode::Darken, 37.0));
     let saved = editor_settings::load(dir.path());
@@ -11953,7 +12140,7 @@ fn brush_flyout_edits_drive_the_stroke() {
     let (x, y) = at(14.0, 16.0);
     c.pointer_moved(x, y);
     c.toggle_function_flyout(FunctionId::BRUSH);
-    c.flyout_choice_selected("mode", "Lighten");
+    c.flyout_choice_selected("mode", "lighten");
     let (x, y) = at(20.0, 20.0);
     c.pointer_moved(x, y);
     release(&mut c, at(20.0, 20.0));
@@ -11998,7 +12185,7 @@ fn brush_flyout_clamps_size_and_opacity() {
     let before = c.brush_toolbar_view();
     let events = record_events(&mut c);
     c.flyout_fraction_changed("size", 0.2);
-    c.flyout_choice_selected("mode", "Darken");
+    c.flyout_choice_selected("mode", "darken");
     c.flyout_toggled("preview");
     c.flyout_committed("opacity");
     assert_eq!(c.brush_toolbar_view(), before, "no flyout open");
@@ -12025,7 +12212,7 @@ fn brush_flyout_clamps_size_and_opacity() {
     let before = empty.brush_toolbar_view();
     let events = record_events(&mut empty);
     empty.flyout_fraction_changed("size", 0.5);
-    empty.flyout_choice_selected("mode", "Darken");
+    empty.flyout_choice_selected("mode", "darken");
     empty.flyout_toggled("preview");
     assert_eq!(empty.brush_toolbar_view(), before, "nothing fused");
     assert_eq!(editor_changed(&events), 0);
@@ -12053,7 +12240,7 @@ fn brush_slider_helper_sets_values_and_restores_the_flyout() {
     assert_eq!(c.brush_toolbar_view().opacity, 100.0);
     assert_eq!(
         c.open_flyout().map(|f| f.title),
-        Some("Brush"),
+        Some(TextKey::FunctionBrush),
         "an open flyout stays open"
     );
 }
@@ -12185,7 +12372,7 @@ fn pending_strokes_append_on_save() {
     );
     c.request_close(0);
     assert_eq!(
-        c.pending_close().expect("two strokes ask").body,
+        focusforge_gui::texts::english_phrases(&c.pending_close().expect("two strokes ask").body),
         "2 unsaved brush strokes."
     );
     c.cancel_close();
@@ -12344,11 +12531,11 @@ fn performance_readout_does_not_probe() {
         "building the view must not bring a backend up"
     );
     assert_eq!(view.vram_cap.text, "");
-    assert_eq!(view.vram_cap.placeholder, performance_settings::NOT_PROBED);
-    assert_eq!(view.backend, "");
+    assert_eq!(view.vram_cap.placeholder, Text::new(TextKey::VramNotProbed));
+    assert_eq!(view.backend, Text::plain(""));
     assert_budget_default(&view.host_cap);
     assert!(view.vram_cap.enabled && view.gpu_enabled);
-    assert_eq!(view.note, "");
+    assert_eq!(view.note, Text::plain(""));
 }
 
 /// The row shows a budget as a whole number of MiB or GiB and no failure mark.
@@ -12376,7 +12563,7 @@ fn performance_vram_cap_pending_note() {
     controller.install_recent(Vec::new(), config.path().to_path_buf());
 
     controller.set_vram_cap("1GiB");
-    assert_eq!(controller.performance_view().note, "");
+    assert_eq!(controller.performance_view().note, Text::plain(""));
     assert_eq!(
         controller.job_request_for(0).unwrap().max_vram,
         Some(1 << 30),
@@ -12396,7 +12583,7 @@ fn performance_vram_cap_pending_note() {
     controller.set_vram_cap("2GiB");
     assert_eq!(
         controller.performance_view().note,
-        performance_settings::VRAM_PENDING_NOTE
+        Text::new(TextKey::VramAfterRestart)
     );
     assert_eq!(
         performance_settings::load(config.path()).max_vram_bytes(),
@@ -12448,7 +12635,7 @@ fn host_cap_row_shows_the_default_then_the_committed_cap() {
 
     let row = controller.performance_view().host_cap;
     assert_budget_default(&row);
-    assert!(row.limit.is_empty());
+    assert_eq!(row.limit, Text::plain(""));
     assert_eq!(
         settings_text(&config),
         before,
@@ -12461,7 +12648,8 @@ fn host_cap_row_shows_the_default_then_the_committed_cap() {
     controller.commit_cap_drafts();
     let row = controller.performance_view().host_cap;
     assert_eq!((row.text.as_str(), row.unit), ("512", CapUnit::Mib));
-    assert!(row.limit.is_empty() && !row.invalid);
+    assert_eq!(row.limit, Text::plain(""));
+    assert!(!row.invalid);
     assert_eq!(
         controller.job_request_for(0).unwrap().max_host_memory,
         Some(512 << 20)
@@ -12514,11 +12702,8 @@ fn host_cap_over_the_maximum_shows_the_limit_and_stores_no_cap() {
         row.text, "1000000",
         "the field shows the default, not the typed digits"
     );
-    let named = row
-        .limit
-        .strip_prefix("Max ")
-        .and_then(|rest| rest.strip_suffix(" possible."))
-        .unwrap_or_else(|| panic!("a line naming the maximum, got {:?}", row.limit));
+    assert_eq!(row.limit.key, TextKey::MemoryMaxPossible, "{:?}", row.limit);
+    let named = &row.limit.values[0];
     assert!(
         named.ends_with(" MiB") || named.ends_with(" GiB"),
         "the maximum is in format_bytes form: {named:?}"
@@ -12527,19 +12712,29 @@ fn host_cap_over_the_maximum_shows_the_limit_and_stores_no_cap() {
     controller.edit_host_memory_cap("200");
     controller.set_host_cap_unit("MiB");
     let row = controller.performance_view().host_cap;
-    assert_eq!(row.limit, "", "the next commit clears the line");
+    assert_eq!(
+        row.limit,
+        Text::plain(""),
+        "the next commit clears the line"
+    );
     assert_eq!(
         performance_settings::load(config.path()).max_host_memory_bytes(),
         Some(200 << 20)
     );
 
-    assert!(!over_the_maximum(&mut controller).limit.is_empty());
+    assert_ne!(over_the_maximum(&mut controller).limit, Text::plain(""));
     controller.select_settings_section(SettingsSection::About);
-    assert_eq!(controller.performance_view().host_cap.limit, "");
+    assert_eq!(
+        controller.performance_view().host_cap.limit,
+        Text::plain("")
+    );
 
-    assert!(!over_the_maximum(&mut controller).limit.is_empty());
+    assert_ne!(over_the_maximum(&mut controller).limit, Text::plain(""));
     controller.close_settings();
-    assert_eq!(controller.performance_view().host_cap.limit, "");
+    assert_eq!(
+        controller.performance_view().host_cap.limit,
+        Text::plain("")
+    );
 }
 
 #[test]
@@ -12555,19 +12750,25 @@ fn vram_cap_row_mirrors_the_host_row() {
     assert!(focusforge_gpu::harness::settled_backend().is_none());
     let row = controller.performance_view().vram_cap;
     assert_eq!(row.text, "");
-    assert_eq!(row.placeholder, performance_settings::NOT_PROBED);
+    assert_eq!(row.placeholder, Text::new(TextKey::VramNotProbed));
     assert!(row.enabled && !row.invalid);
 
     controller.edit_vram_cap("8");
     controller.commit_cap_drafts();
-    assert_eq!(vram(&controller), ("8".into(), CapUnit::Gib, String::new()));
+    assert_eq!(
+        vram(&controller),
+        ("8".into(), CapUnit::Gib, Text::plain(""))
+    );
     assert_eq!(
         settings_lines(&settings_text(&config), "max-vram"),
         ["max-vram = \"8GiB\""]
     );
 
     controller.set_vram_cap_unit("MiB");
-    assert_eq!(vram(&controller), ("8".into(), CapUnit::Mib, String::new()));
+    assert_eq!(
+        vram(&controller),
+        ("8".into(), CapUnit::Mib, Text::plain(""))
+    );
     assert_eq!(
         settings_lines(&settings_text(&config), "max-vram"),
         ["max-vram = \"8MiB\""],
@@ -12578,7 +12779,7 @@ fn vram_cap_row_mirrors_the_host_row() {
     controller.set_vram_cap_unit("GiB");
     assert_eq!(
         vram(&controller),
-        ("1000000".into(), CapUnit::Gib, String::new()),
+        ("1000000".into(), CapUnit::Gib, Text::plain("")),
         "no maximum is known before a probe, so nothing is clamped"
     );
     assert_eq!(
@@ -12591,7 +12792,7 @@ fn vram_cap_row_mirrors_the_host_row() {
     controller.set_vram_cap_unit("MiB");
     assert_eq!(
         vram(&controller),
-        (String::new(), CapUnit::Mib, String::new()),
+        (String::new(), CapUnit::Mib, Text::plain("")),
         "an empty number keeps the unit picked beside it"
     );
     assert_eq!(
@@ -12719,7 +12920,9 @@ fn cap_drafts_commit_when_settings_close_or_the_section_changes() {
     );
 }
 
-use focusforge_gui::{StoragePath, StorageTone, StorageView, storage_view};
+use focusforge_gui::window_language::Language;
+use focusforge_gui::{StoragePath, StorageTone, StorageView, scratch_root_in, storage_view};
+use focusforge_gui::{appearance_settings, input_config};
 
 /// A `<root>/focusforge`-shaped config and data directory pair under `root`.
 fn storage_dirs(root: &Path) -> (PathBuf, PathBuf) {
@@ -12735,7 +12938,13 @@ fn storage_view_shows_the_four_locations() {
     fs::create_dir_all(data.join("logs")).unwrap();
     let scratch = data.join("scratch");
 
-    let view = storage_view(Some(&config), Some(&data), &scratch, None);
+    let view = storage_view(
+        Some(&config),
+        Some(&focusforge_diagnostics::log_dir(&data)),
+        Some(&focusforge_diagnostics::crash_dir(&data)),
+        &scratch,
+        None,
+    );
     let shown = |row: &StoragePath| (row.path.clone(), row.missing, row.available);
     assert_eq!(
         shown(&view.settings_file),
@@ -12761,7 +12970,13 @@ fn storage_view_shows_the_four_locations() {
 
     // Other directories give other rows: nothing is remembered between calls.
     let (config2, data2) = storage_dirs(&root.path().join("second"));
-    let view2 = storage_view(Some(&config2), Some(&data2), &data2.join("scratch"), None);
+    let view2 = storage_view(
+        Some(&config2),
+        Some(&focusforge_diagnostics::log_dir(&data2)),
+        Some(&focusforge_diagnostics::crash_dir(&data2)),
+        &data2.join("scratch"),
+        None,
+    );
     assert_eq!(
         view2.settings_file.path,
         config2.join("settings.toml").display().to_string()
@@ -12795,10 +13010,1000 @@ fn storage_view_takes_its_rows_from_the_installed_directories() {
     }
 }
 
+/// A `focusforge-data` folder beside the executables in a fresh temporary
+/// directory, and the configuration and data directories it resolves to.
+fn portable_dirs() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let apps = temp.path().join("Focus Forge ü");
+    fs::create_dir_all(apps.join("focusforge-data")).unwrap();
+    let root = focusforge_diagnostics::portable_root_in(&apps).expect("portable mode is on");
+    let config = focusforge_diagnostics::config_dir_in(None, Some(&root)).unwrap();
+    let data = focusforge_diagnostics::data_dir_in(None, Some(&root)).unwrap();
+    (temp, root, config, data)
+}
+
+#[test]
+fn portable_locations_are_all_inside_focusforge_data() {
+    let (temp, root, config, data) = portable_dirs();
+    let profile = temp.path().join("profile/focusforge");
+    fs::create_dir_all(&profile).unwrap();
+    let decoy = "[appearance]\npresentation = \"grid\"\n";
+    fs::write(profile.join("settings.toml"), decoy).unwrap();
+
+    let scratch = scratch_root_in(Some(&data), true, None).0;
+    let view = storage_view(
+        Some(&config),
+        Some(&focusforge_diagnostics::log_dir(&data)),
+        Some(&focusforge_diagnostics::crash_dir(&data)),
+        &scratch,
+        None,
+    );
+    for (row, path) in [
+        (&view.settings_file, root.join("config/settings.toml")),
+        (&view.logs, root.join("data/logs")),
+        (&view.crashes, root.join("data/crashes")),
+        (&view.scratch, root.join("data/scratch")),
+    ] {
+        assert_eq!(row.path, path.display().to_string());
+    }
+    assert_eq!(
+        focusforge_capture_backends::rig::profile_dir(Some(&config)),
+        Some(root.join("config/capture-profiles"))
+    );
+    assert_eq!(
+        focusforge_capture_backends::rig::drivers_list(Some(&config)),
+        Some(root.join("config/capture-drivers.toml"))
+    );
+
+    assert_eq!(
+        appearance_settings::load(&config),
+        AppearanceSettings::default()
+    );
+    let changed = AppearanceSettings {
+        reduce_motion: !AppearanceSettings::default().reduce_motion,
+        ..AppearanceSettings::default()
+    };
+    appearance_settings::save(&config, changed, Language::System).unwrap();
+    assert_eq!(appearance_settings::load(&config), changed);
+    assert_eq!(
+        fs::read_to_string(profile.join("settings.toml")).unwrap(),
+        decoy
+    );
+}
+
+#[test]
+fn portable_scratch_is_created_only_in_portable_mode() {
+    let (_temp, _root, _config, data) = portable_dirs();
+    assert_eq!(
+        scratch_root_in(Some(&data), false, None),
+        (data.join("scratch"), None)
+    );
+    assert!(!data.exists(), "nothing is created outside portable mode");
+    assert_eq!(
+        scratch_root_in(None, false, None),
+        (std::env::temp_dir().join("focusforge-scratch"), None)
+    );
+    assert_eq!(
+        scratch_root_in(Some(&data), true, None),
+        (data.join("scratch"), None)
+    );
+    let left = fs::read_dir(data.join("scratch")).expect("portable mode creates it");
+    assert_eq!(left.count(), 0, "the write check leaves nothing behind");
+}
+
+#[test]
+fn portable_folder_that_cannot_be_written_leaves_settings_unsaved() {
+    // A folder first seen read-only, and one used before it became so.
+    for used_before in [false, true] {
+        let (_temp, root, config, data) = portable_dirs();
+        let changed = AppearanceSettings {
+            reduce_motion: !AppearanceSettings::default().reduce_motion,
+            ..AppearanceSettings::default()
+        };
+        let mut paths = vec![root.clone()];
+        if used_before {
+            appearance_settings::save(&config, changed, Language::System).unwrap();
+            fs::create_dir_all(data.join("scratch")).unwrap();
+            paths.extend([
+                config.join("settings.toml"),
+                config.clone(),
+                data.clone(),
+                data.join("scratch"),
+            ]);
+        }
+        let writable: Vec<_> = paths
+            .iter()
+            .map(|path| (path, fs::metadata(path).unwrap().permissions()))
+            .collect();
+        for (path, permissions) in &writable {
+            let mut read_only = permissions.clone();
+            read_only.set_readonly(true);
+            fs::set_permissions(path, read_only).unwrap();
+        }
+        let restore = || {
+            for (path, permissions) in &writable {
+                fs::set_permissions(path, permissions.clone()).unwrap();
+            }
+        };
+
+        if fs::write(root.join("probe"), b"").is_ok() {
+            restore();
+            eprintln!("skipped: this user can write into a read-only folder");
+            return;
+        }
+        let loaded = appearance_settings::load(&config);
+        let written = input_config::write_defaults(&config);
+        let scratch = scratch_root_in(Some(&data), true, None).0;
+        restore();
+
+        let expected = if used_before {
+            changed
+        } else {
+            AppearanceSettings::default()
+        };
+        assert_eq!(loaded, expected, "used before: {used_before}");
+        assert!(
+            matches!(
+                &written,
+                Err(input_config::ConfigError::CouldNotWrite { path, .. })
+                    if *path == config.join("settings.toml")
+            ),
+            "used before: {used_before}: {written:?}"
+        );
+        assert_eq!(
+            scratch,
+            std::env::temp_dir().join("focusforge-scratch"),
+            "used before: {used_before}"
+        );
+    }
+}
+
+/// A path that can be neither created nor written, for any user: below a
+/// regular file.
+fn blocked_folder(base: &Path) -> PathBuf {
+    let file = base.join("not-a-folder");
+    fs::write(&file, b"").unwrap();
+    file.join("work")
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn scratch_root_uses_a_writable_configured_folder_as_given() {
+    let (temp, _root, _config, data) = portable_dirs();
+    let existing = temp.path().join("existing work");
+    fs::create_dir_all(&existing).unwrap();
+    let missing = temp.path().join("one/two/work");
+    for portable in [false, true] {
+        for configured in [&existing, &missing] {
+            assert_eq!(
+                scratch_root_in(Some(&data), portable, Some(configured)),
+                (configured.clone(), None),
+                "portable {portable}: {configured:?}"
+            );
+            assert!(configured.is_dir(), "the write check creates it");
+            let left = fs::read_dir(configured).unwrap();
+            assert_eq!(left.count(), 0, "and leaves nothing behind");
+        }
+    }
+    assert!(!data.exists(), "the default folder stays untouched");
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn scratch_root_returns_a_refused_configured_folder_and_falls_back() {
+    let (temp, _root, _config, data) = portable_dirs();
+    let blocked = blocked_folder(temp.path());
+    for portable in [false, true] {
+        assert_eq!(
+            scratch_root_in(Some(&data), portable, Some(&blocked)),
+            (data.join("scratch"), Some(blocked.clone())),
+            "portable {portable}"
+        );
+    }
+    assert_eq!(
+        scratch_root_in(None, false, Some(&blocked)),
+        (
+            std::env::temp_dir().join("focusforge-scratch"),
+            Some(blocked)
+        ),
+        "without a data directory"
+    );
+}
+
+/// How the Storage view writes `path`: a leading home folder as `~`.
+fn shown(path: &Path) -> String {
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    storage_view(None, None, None, path, home.as_deref())
+        .scratch
+        .path
+}
+
+/// Saves `folder` (and the optional pending clear) as the `[storage]`
+/// setting under `config`.
+fn save_storage(config: &Path, folder: &Path, clear: Option<&Path>) {
+    focusforge_gui::storage_settings::update(config, |table| {
+        table.working = focusforge_gui::storage_settings::FolderSetting {
+            folder: Some(folder.to_path_buf()),
+            clear: clear.map(Path::to_path_buf),
+        };
+    })
+    .unwrap();
+}
+
+fn startup_warnings(
+    controller: &AppController,
+) -> Vec<focusforge_gui::notifications::Notification> {
+    controller
+        .notifications()
+        .iter()
+        .filter(|n| n.source == focusforge_gui::notifications::Source::Startup)
+        .cloned()
+        .collect()
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn scratch_root_at_start_is_the_saved_folder_unless_the_data_dir_is_pinned() {
+    let (temp, _root, config, data) = portable_dirs();
+    let saved = temp.path().join("saved/work");
+    save_storage(&config, &saved, None);
+    for portable in [false, true] {
+        let mut controller = AppController::new();
+        controller.install_working_folder_in(Some(&config), Some(&data), portable, false);
+        assert_eq!(
+            controller.storage_view().scratch.path,
+            shown(&saved),
+            "portable {portable}: the saved folder wins over the data dir"
+        );
+        assert!(startup_warnings(&controller).is_empty());
+    }
+
+    let mut pinned = AppController::new();
+    pinned.install_working_folder_in(Some(&config), Some(&data), false, true);
+    assert_eq!(
+        pinned.storage_view().scratch.path,
+        shown(&data.join("scratch")),
+        "FOCUSFORGE_DATA_DIR wins over the setting"
+    );
+    assert!(
+        startup_warnings(&pinned).is_empty(),
+        "an ignored setting is not an unusable one"
+    );
+
+    let mut unset = AppController::new();
+    let other_config = temp.path().join("other-config");
+    unset.install_working_folder_in(Some(&other_config), Some(&data), false, false);
+    assert_eq!(
+        unset.storage_view().scratch.path,
+        shown(&data.join("scratch"))
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn working_folder_unusable_at_start() {
+    let (temp, _root, config, data) = portable_dirs();
+    for (name, other_data) in [("first", data), ("second", temp.path().join("other-data"))] {
+        let base = temp.path().join(name);
+        fs::create_dir_all(&base).unwrap();
+        let saved = blocked_folder(&base);
+        let old = temp.path().join("old");
+        save_storage(&config, &saved, Some(&old));
+
+        let mut controller = AppController::new();
+        controller.install_recent(Vec::new(), config.clone());
+        controller.install_working_folder_in(Some(&config), Some(&other_data), false, false);
+        let fallback = other_data.join("scratch");
+        assert_eq!(
+            controller.storage_view().scratch.path,
+            shown(&fallback),
+            "{name}: runs on the default folder"
+        );
+        let warnings = startup_warnings(&controller);
+        assert_eq!(warnings.len(), 1, "{name}: one record");
+        let record = &warnings[0];
+        assert_eq!(record.kind, focusforge_gui::notifications::Kind::Warning);
+        assert_eq!(english(&record.title), "Working folder not available");
+        assert_eq!(
+            record.action,
+            Some(focusforge_gui::notifications::NotificationAction::ChangeFolder),
+            "{name}: the warning offers to change the folder"
+        );
+        assert_eq!(
+            english(&record.message),
+            format!(
+                "FocusForge could not use {} and works in {} for now. No files were deleted.",
+                saved.display(),
+                fallback.display()
+            ),
+            "{name}"
+        );
+        assert!(old.parent().unwrap().exists() && saved.parent().unwrap().is_file());
+
+        controller.run_pending_clear();
+        assert_eq!(
+            focusforge_gui::storage_settings::load(&config)
+                .working
+                .clear,
+            None,
+            "{name}: the pending clear is dropped, not kept for a later start"
+        );
+        assert_eq!(
+            startup_warnings(&controller).len(),
+            1,
+            "{name}: and raises no second record"
+        );
+    }
+}
+
+const PER_PROCESS_STORES: [&str; 4] = ["developed", "views", "live", "peaking"];
+const OTHER_STORES: [&str; 5] = ["held", "sources", "planes", "projects", "stage-cache"];
+
+/// `<base>/old`: every named store, a directory of an ended process in each
+/// per-process store, a foreign file and a foreign directory.
+fn old_working_folder(base: &Path) -> PathBuf {
+    let old = base.join("old");
+    for store in PER_PROCESS_STORES {
+        let ended = format!("focusforge-{}-0", u32::MAX);
+        fs::create_dir_all(old.join(store).join(ended)).unwrap();
+    }
+    for store in OTHER_STORES {
+        fs::create_dir_all(old.join(store).join("entry")).unwrap();
+        fs::write(old.join(store).join("entry/data.bin"), b"data").unwrap();
+    }
+    fs::write(old.join("notes.txt"), b"mine").unwrap();
+    fs::create_dir_all(old.join("mine")).unwrap();
+    fs::write(old.join("mine/keep.txt"), b"mine").unwrap();
+    old
+}
+
+/// Starts a controller whose `[storage]` names `saved` and a pending clear of
+/// `clear`; `pinned` stands for `FOCUSFORGE_DATA_DIR` being set.
+fn start_with_pending_clear(
+    base: &Path,
+    saved: &Path,
+    clear: &Path,
+    pinned: bool,
+) -> (AppController, PathBuf) {
+    let (config, data) = (base.join("config"), base.join("data"));
+    fs::create_dir_all(&config).unwrap();
+    save_storage(&config, saved, Some(clear));
+    let mut controller = AppController::new();
+    controller.install_recent(Vec::new(), config.clone());
+    controller.install_working_folder_in(Some(&config), Some(&data), false, pinned);
+    (controller, config)
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn pending_clear_is_dropped_from_the_folder_it_was_read_from() {
+    let base = tempfile::tempdir().unwrap();
+    let (config, data) = (base.path().join("config"), base.path().join("data"));
+    fs::create_dir_all(&config).unwrap();
+    let (saved, old) = (base.path().join("new"), base.path().join("old"));
+    save_storage(&config, &saved, Some(&old));
+    let mut controller = AppController::new();
+    controller.install_working_folder_in(Some(&config), Some(&data), false, false);
+
+    controller.run_pending_clear();
+
+    let after = focusforge_gui::storage_settings::load(&config).working;
+    assert_eq!(after.clear, None, "the spent clear leaves settings.toml");
+    assert_eq!(after.folder, Some(saved), "the folder setting stays");
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn assert_nothing_deleted(old: &Path) {
+    for store in PER_PROCESS_STORES.iter().chain(&OTHER_STORES) {
+        assert!(old.join(store).is_dir(), "{store} stays");
+    }
+    assert!(
+        old.join("developed")
+            .join(format!("focusforge-{}-0", u32::MAX))
+            .is_dir()
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn working_folder_clear_at_start_removes_the_named_stores_and_drops_the_key() {
+    let base = tempfile::tempdir().unwrap();
+    let old = old_working_folder(base.path());
+    let saved = base.path().join("new");
+    let (mut controller, config) = start_with_pending_clear(base.path(), &saved, &old, false);
+    controller.run_pending_clear();
+
+    assert_eq!(
+        names_in(&old),
+        ["mine", "notes.txt"],
+        "only the named stores go"
+    );
+    assert!(old.join("mine/keep.txt").is_file());
+    assert!(old.is_dir(), "the folder itself stays");
+    assert!(
+        startup_warnings(&controller).is_empty(),
+        "a clean clear says nothing"
+    );
+    let setting = focusforge_gui::storage_settings::load(&config).working;
+    assert_eq!(setting.folder, Some(saved), "the folder stays saved");
+    assert_eq!(setting.clear, None, "the pending clear is spent");
+    let view = controller.storage_view();
+    assert!(
+        !view.row(StorageFolder::Working).pending,
+        "and no line waits for it"
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn working_folder_clear_at_start_stops_at_a_live_process_and_says_so() {
+    let base = tempfile::tempdir().unwrap();
+    let old = old_working_folder(base.path());
+    let live = old
+        .join("developed")
+        .join(format!("focusforge-{}-0", std::process::id()));
+    fs::create_dir_all(&live).unwrap();
+    let saved = base.path().join("new");
+    let (mut controller, config) = start_with_pending_clear(base.path(), &saved, &old, false);
+    controller.run_pending_clear();
+
+    assert!(live.is_dir(), "the live process's store stays");
+    assert!(
+        !old.join("developed")
+            .join(format!("focusforge-{}-0", u32::MAX))
+            .exists(),
+        "an ended process's store goes first"
+    );
+    for store in OTHER_STORES {
+        assert!(
+            old.join(store).is_dir(),
+            "{store} waits for the live window"
+        );
+    }
+    let warnings = startup_warnings(&controller);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(
+        warnings[0].kind,
+        focusforge_gui::notifications::Kind::Warning
+    );
+    assert_eq!(english(&warnings[0].title), "Old files not fully deleted");
+    assert_eq!(
+        english(&warnings[0].message),
+        format!(
+            "Some files in {} could not be deleted. You can delete them yourself.",
+            old.display()
+        )
+    );
+    assert_eq!(
+        warnings[0].action,
+        Some(focusforge_gui::notifications::NotificationAction::ChangeFolder)
+    );
+    assert_eq!(
+        focusforge_gui::storage_settings::load(&config)
+            .working
+            .clear,
+        None,
+        "the key is dropped all the same"
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[cfg(unix)]
+#[test]
+fn working_folder_clear_at_start_reports_a_store_it_cannot_remove() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = tempfile::tempdir().unwrap();
+    let old = old_working_folder(base.path());
+    let held = old.join("held");
+    fs::set_permissions(&held, fs::Permissions::from_mode(0o555)).unwrap();
+    let restore = || fs::set_permissions(&held, fs::Permissions::from_mode(0o755)).unwrap();
+    if fs::write(held.join("probe"), b"").is_ok() {
+        restore();
+        eprintln!("skipped: this user can write into a read-only directory");
+        return;
+    }
+    let saved = base.path().join("new");
+    let (mut controller, config) = start_with_pending_clear(base.path(), &saved, &old, false);
+    controller.run_pending_clear();
+    restore();
+
+    assert!(held.join("entry").is_dir(), "the store that failed stays");
+    for store in ["sources", "planes", "projects", "stage-cache"] {
+        assert!(!old.join(store).exists(), "{store} still goes");
+    }
+    let warnings = startup_warnings(&controller);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(english(&warnings[0].title), "Old files not fully deleted");
+    assert_eq!(
+        focusforge_gui::storage_settings::load(&config)
+            .working
+            .clear,
+        None
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn working_folder_clear_at_start_deletes_nothing_when_the_saved_folder_is_not_in_use() {
+    let base = tempfile::tempdir().unwrap();
+    let old = old_working_folder(base.path());
+
+    // The saved folder was refused at start.
+    let blocked = blocked_folder(base.path());
+    let (mut refused, config) = start_with_pending_clear(base.path(), &blocked, &old, false);
+    refused.run_pending_clear();
+    assert_nothing_deleted(&old);
+    assert_eq!(
+        startup_warnings(&refused).len(),
+        1,
+        "only the unavailable-folder warning"
+    );
+    assert_eq!(
+        english(&startup_warnings(&refused)[0].title),
+        "Working folder not available"
+    );
+    assert_eq!(
+        focusforge_gui::storage_settings::load(&config)
+            .working
+            .clear,
+        None,
+        "the pending clear is dropped"
+    );
+
+    // FOCUSFORGE_DATA_DIR overrides the saved folder.
+    let saved = base.path().join("new");
+    let (mut pinned, config) = start_with_pending_clear(base.path(), &saved, &old, true);
+    pinned.run_pending_clear();
+    assert_nothing_deleted(&old);
+    assert!(startup_warnings(&pinned).is_empty());
+    assert_eq!(
+        focusforge_gui::storage_settings::load(&config)
+            .working
+            .clear,
+        None
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn working_folder_clear_at_start_never_clears_the_folder_in_use() {
+    let base = tempfile::tempdir().unwrap();
+    let in_use = old_working_folder(base.path());
+    let (mut controller, config) = start_with_pending_clear(base.path(), &in_use, &in_use, false);
+    controller.run_pending_clear();
+    assert_nothing_deleted(&in_use);
+    assert!(startup_warnings(&controller).is_empty());
+    assert_eq!(
+        focusforge_gui::storage_settings::load(&config)
+            .working
+            .clear,
+        None
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn working_folder_clear_at_start_without_a_pending_clear_changes_nothing() {
+    let base = tempfile::tempdir().unwrap();
+    let old = old_working_folder(base.path());
+    let (config, data) = (base.path().join("config"), base.path().join("data"));
+    fs::create_dir_all(&config).unwrap();
+    let saved = base.path().join("new");
+    focusforge_gui::storage_settings::update(&config, |table| {
+        table.working = focusforge_gui::storage_settings::FolderSetting {
+            folder: Some(saved),
+            clear: None,
+        };
+    })
+    .unwrap();
+    let before = fs::read(config.join("settings.toml")).unwrap();
+    let mut controller = AppController::new();
+    controller.install_recent(Vec::new(), config.clone());
+    controller.install_working_folder_in(Some(&config), Some(&data), false, false);
+    controller.run_pending_clear();
+    assert_nothing_deleted(&old);
+    assert_eq!(fs::read(config.join("settings.toml")).unwrap(), before);
+}
+
+/// A controller started on `<base>/data/scratch` with `settings.toml` under
+/// `<base>/config`, holding an `[appearance]` table beside whatever `[storage]`
+/// the test saved first.
+struct WorkingFolderRig {
+    controller: AppController,
+    config: PathBuf,
+    root: PathBuf,
+    base: PathBuf,
+}
+
+impl WorkingFolderRig {
+    fn start(base: &Path, saved: Option<&Path>) -> Self {
+        let (config, data) = (base.join("config"), base.join("data"));
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("settings.toml"),
+            "[appearance]\nreduce_motion = true\n",
+        )
+        .unwrap();
+        if let Some(saved) = saved {
+            save_storage(&config, saved, None);
+        }
+        let mut controller = AppController::new();
+        controller.install_recent(Vec::new(), config.clone());
+        controller.install_working_folder_in(Some(&config), Some(&data), false, false);
+        let root = saved.map_or_else(|| data.join("scratch"), Path::to_path_buf);
+        assert_eq!(controller.storage_view().scratch.path, shown(&root));
+        Self {
+            controller,
+            config,
+            root,
+            base: base.to_path_buf(),
+        }
+    }
+
+    fn settings_bytes(&self) -> Vec<u8> {
+        fs::read(self.config.join("settings.toml")).unwrap()
+    }
+
+    fn saved(&self) -> focusforge_gui::storage_settings::FolderSetting {
+        focusforge_gui::storage_settings::load(&self.config).working
+    }
+
+    /// Types `path` into the field and commits it.
+    fn type_and_commit(&mut self, path: &str) {
+        self.controller.edit_folder(StorageFolder::Working, path);
+        self.controller.commit_folder(StorageFolder::Working);
+    }
+
+    fn status(&self) -> (String, StorageTone) {
+        let view = self.controller.storage_view();
+        (
+            english(&view.row(StorageFolder::Working).status),
+            view.row(StorageFolder::Working).tone,
+        )
+    }
+}
+
+const KEEP_LINE: &str = "Used from the next start. The current folder's files stay.";
+const DELETE_LINE: &str = "Used from the next start. The current folder's files are deleted then.";
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_working_folder_unchanged_commit_is_a_no_op_and_drops_a_pending_change() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = WorkingFolderRig::start(base.path(), None);
+    let before = rig.settings_bytes();
+    let in_use = rig.root.display().to_string();
+    for spelling in [
+        in_use.clone(),
+        format!("{in_use}{}", std::path::MAIN_SEPARATOR),
+    ] {
+        rig.type_and_commit(&spelling);
+        let view = rig.controller.storage_view();
+        assert!(view.dialog.is_none(), "{spelling}");
+        assert_eq!(view.row(StorageFolder::Working).folder, in_use);
+        assert!(!view.row(StorageFolder::Working).pending);
+        assert_eq!(rig.settings_bytes(), before, "nothing is saved");
+    }
+
+    let target = rig.base.join("elsewhere");
+    rig.type_and_commit(&target.display().to_string());
+    rig.controller.confirm_folder(StorageFolder::Working, true);
+    assert_eq!(rig.saved().folder, Some(target));
+    assert!(
+        rig.controller
+            .storage_view()
+            .row(StorageFolder::Working)
+            .pending
+    );
+    rig.type_and_commit(&format!("{in_use}{}", std::path::MAIN_SEPARATOR));
+    let view = rig.controller.storage_view();
+    assert!(
+        !view.row(StorageFolder::Working).pending,
+        "the pending change is dropped"
+    );
+    assert_eq!(
+        view.row(StorageFolder::Working).folder,
+        in_use,
+        "the field shows the folder in use"
+    );
+    assert_eq!(
+        rig.saved(),
+        focusforge_gui::storage_settings::FolderSetting::default(),
+        "[storage] is back to its start values"
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_working_folder_typed_and_picked_paths_reach_the_dialog_without_saving() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = WorkingFolderRig::start(base.path(), None);
+    let before = rig.settings_bytes();
+    let typed = rig.base.join("typed");
+    let picked = rig.base.join("picked");
+    rig.type_and_commit(&format!("  {}  ", typed.display()));
+    let dialog = rig.controller.storage_view().dialog.expect("typed");
+    assert_eq!(dialog.context, typed.display().to_string());
+    assert_eq!(rig.settings_bytes(), before, "typing saves nothing");
+    rig.controller.cancel_folder(StorageFolder::Working);
+
+    rig.controller
+        .choose_folder(StorageFolder::Working, picked.clone());
+    let view = rig.controller.storage_view();
+    assert_eq!(
+        view.dialog.clone().expect("picked").context,
+        picked.display().to_string()
+    );
+    assert_eq!(
+        view.row(StorageFolder::Working).folder,
+        picked.display().to_string()
+    );
+    assert_eq!(rig.settings_bytes(), before, "picking saves nothing");
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_working_folder_keep_and_delete_save_their_keys_and_show_their_line() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = WorkingFolderRig::start(base.path(), None);
+    for (delete_old, line) in [(false, KEEP_LINE), (true, DELETE_LINE)] {
+        let target = rig.base.join(format!("work-{delete_old}"));
+        rig.type_and_commit(&target.display().to_string());
+        rig.controller
+            .confirm_folder(StorageFolder::Working, delete_old);
+        let view = rig.controller.storage_view();
+        assert!(view.dialog.is_none(), "the action closes the dialog");
+        assert!(
+            view.row(StorageFolder::Working).pending,
+            "delete {delete_old}"
+        );
+        assert_eq!(
+            view.row(StorageFolder::Working).folder,
+            target.display().to_string()
+        );
+        assert_eq!(rig.status().0, line);
+        assert_eq!(
+            rig.saved(),
+            focusforge_gui::storage_settings::FolderSetting {
+                folder: Some(target),
+                clear: delete_old.then(|| rig.root.clone()),
+            }
+        );
+        assert_eq!(
+            rig.controller.storage_view().scratch.path,
+            shown(&rig.root),
+            "the folder in use never changes in the session"
+        );
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_working_folder_undo_restores_the_start_values() {
+    let base = tempfile::tempdir().unwrap();
+    let saved = base.path().join("saved");
+    for start in [None, Some(saved.as_path())] {
+        let sub = base.path().join(if start.is_some() {
+            "from-saved"
+        } else {
+            "from-unset"
+        });
+        let mut rig = WorkingFolderRig::start(&sub, start);
+        let at_start = rig.saved();
+        let target = sub.join("next");
+        rig.type_and_commit(&target.display().to_string());
+        rig.controller.confirm_folder(StorageFolder::Working, true);
+        assert_ne!(rig.saved(), at_start);
+        rig.controller.undo_folder(StorageFolder::Working);
+        assert_eq!(rig.saved(), at_start, "start {start:?}");
+        let view = rig.controller.storage_view();
+        assert!(
+            !view.row(StorageFolder::Working).pending
+                && view.row(StorageFolder::Working).status == Text::plain("")
+        );
+        assert_eq!(
+            view.row(StorageFolder::Working).folder,
+            rig.root.display().to_string()
+        );
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_working_folder_cancel_saves_nothing_and_removes_what_the_check_created() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = WorkingFolderRig::start(base.path(), None);
+    let before = rig.settings_bytes();
+    let existing = rig.base.join("existing");
+    fs::create_dir_all(&existing).unwrap();
+    for target in [existing.join("keep"), rig.base.join("new/deeper")] {
+        rig.type_and_commit(&target.display().to_string());
+        assert!(target.is_dir(), "the write check created it");
+        rig.controller.cancel_folder(StorageFolder::Working);
+        let view = rig.controller.storage_view();
+        assert!(view.dialog.is_none());
+        assert_eq!(
+            view.row(StorageFolder::Working).folder,
+            rig.root.display().to_string(),
+            "the field is back"
+        );
+        assert_eq!(rig.settings_bytes(), before, "{target:?}");
+        assert!(
+            !target.exists(),
+            "an empty folder the check made is removed"
+        );
+    }
+    assert!(!rig.base.join("new").exists(), "and its new parent");
+    assert!(existing.is_dir(), "a folder that was there stays");
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_working_folder_refused_paths_open_no_dialog_and_save_nothing() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = WorkingFolderRig::start(base.path(), None);
+    let before = rig.settings_bytes();
+    let blocked = blocked_folder(&rig.base);
+    let inside = rig.root.join("not/yet/there");
+    for (typed, line) in [
+        (
+            "relative/dir".to_string(),
+            "Type the full path of a folder.",
+        ),
+        (
+            blocked.display().to_string(),
+            "FocusForge cannot write to this folder.",
+        ),
+        (
+            inside.display().to_string(),
+            "This folder is inside the current working folder. Pick one outside it.",
+        ),
+    ] {
+        rig.type_and_commit(&typed);
+        let view = rig.controller.storage_view();
+        assert!(view.dialog.is_none(), "{typed}");
+        assert_eq!(
+            rig.status(),
+            (line.to_string(), StorageTone::Failure),
+            "{typed}"
+        );
+        assert_eq!(rig.settings_bytes(), before, "{typed}");
+        assert!(!view.row(StorageFolder::Working).pending);
+    }
+    assert!(
+        !inside.exists(),
+        "a refusal before the write check creates nothing"
+    );
+
+    let sibling = PathBuf::from(format!("{}2", rig.root.display()));
+    rig.type_and_commit(&sibling.display().to_string());
+    assert!(
+        rig.controller.storage_view().dialog.is_some(),
+        "a name that merely starts with the current folder's name passes"
+    );
+    assert_eq!(rig.status(), (String::new(), StorageTone::None));
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_working_folder_refused_write_saves_neither_key() {
+    for delete_old in [false, true] {
+        let base = tempfile::tempdir().unwrap();
+        let mut rig = WorkingFolderRig::start(base.path(), None);
+        let target = rig.base.join("fresh/work");
+        rig.type_and_commit(&target.display().to_string());
+        // A directory where the file belongs: the table cannot be written.
+        fs::remove_file(rig.config.join("settings.toml")).unwrap();
+        fs::create_dir(rig.config.join("settings.toml")).unwrap();
+        rig.controller
+            .confirm_folder(StorageFolder::Working, delete_old);
+        let view = rig.controller.storage_view();
+        assert!(view.dialog.is_none(), "delete {delete_old}");
+        assert!(!view.row(StorageFolder::Working).pending);
+        let (line, tone) = rig.status();
+        assert!(line.starts_with("Couldn't save settings.toml"), "{line}");
+        assert_eq!(tone, StorageTone::Failure);
+        assert_eq!(
+            rig.saved(),
+            focusforge_gui::storage_settings::FolderSetting::default()
+        );
+        assert!(
+            !rig.base.join("fresh").exists(),
+            "the folders the check made go"
+        );
+        assert_eq!(rig.controller.storage_view().scratch.path, shown(&rig.root));
+    }
+}
+
+/// The confirmation's body parts and info line for `target`, as the window
+/// words them.
+fn confirmation(rig: &mut WorkingFolderRig, target: &Path) -> (String, Vec<String>, String) {
+    rig.type_and_commit(&target.display().to_string());
+    let dialog = rig
+        .controller
+        .storage_view()
+        .dialog
+        .expect("a good path opens the confirmation");
+    rig.controller.cancel_folder(StorageFolder::Working);
+    (
+        dialog.context,
+        dialog.body.iter().map(english).collect(),
+        english(&dialog.info),
+    )
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn working_folder_confirm_names_the_folder_the_stores_and_the_free_space() {
+    use focusforge_core::pipeline::VolumeSpace;
+
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = WorkingFolderRig::start(base.path(), None);
+    let (empty, holding) = (rig.base.join("empty"), rig.base.join("holding"));
+    fs::create_dir_all(holding.join("held")).unwrap();
+    fs::create_dir_all(&rig.root).unwrap();
+    let in_use = rig.root.clone();
+    let volumes = (empty.clone(), holding.clone());
+    rig.controller
+        .set_free_space_probe_for_test(Arc::new(move |path| {
+            let (volume, free) = if path.starts_with(&in_use) || path.starts_with(&volumes.0) {
+                ("system", 40_000_000_000)
+            } else {
+                ("other", 1_250_000_000)
+            };
+            Ok(VolumeSpace {
+                volume: volume.into(),
+                free,
+            })
+        }));
+
+    let (context, body, info) = confirmation(&mut rig, &empty);
+    assert_eq!(context, empty.display().to_string());
+    assert_eq!(
+        body.len(),
+        1,
+        "no stores there, no second sentence: {body:?}"
+    );
+    assert!(
+        body[0].starts_with("FocusForge uses the new folder from the next start.")
+            && body[0].ends_with("only files FocusForge made are deleted)."),
+        "{body:?}"
+    );
+    assert_eq!(
+        info,
+        "Free space: 40.0 GB here, 40.0 GB in the current folder."
+    );
+
+    let (_, body, info) = confirmation(&mut rig, &holding);
+    assert_eq!(
+        body.last().map(String::as_str),
+        Some("This folder already holds FocusForge working files. They will be used.")
+    );
+    assert_eq!(body.len(), 2);
+    assert_eq!(
+        info, "Free space: 1.2 GB here, 40.0 GB in the current folder.",
+        "each folder is measured on its own volume"
+    );
+
+    rig.controller.set_free_space_probe_for_test(Arc::new(|_| {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }));
+    let (_, _, info) = confirmation(&mut rig, &empty);
+    assert_eq!(info, "", "the line is hidden when a query fails");
+}
+
 #[test]
 fn storage_view_without_directories() {
     let fallback = std::env::temp_dir().join("focusforge-scratch");
-    let none = storage_view(None, None, &fallback, None);
+    let none = storage_view(None, None, None, &fallback, None);
     for row in [&none.settings_file, &none.logs, &none.crashes] {
         assert!(
             !row.available && row.path.is_empty() && !row.missing,
@@ -12810,11 +14015,17 @@ fn storage_view_without_directories() {
 
     let root = tempfile::tempdir().unwrap();
     let (config, data) = storage_dirs(root.path());
-    let no_data = storage_view(Some(&config), None, &fallback, None);
+    let no_data = storage_view(Some(&config), None, None, &fallback, None);
     assert!(no_data.settings_file.available);
     assert!(!no_data.logs.available && !no_data.crashes.available);
 
-    let no_config = storage_view(None, Some(&data), &fallback, None);
+    let no_config = storage_view(
+        None,
+        Some(&focusforge_diagnostics::log_dir(&data)),
+        Some(&focusforge_diagnostics::crash_dir(&data)),
+        &fallback,
+        None,
+    );
     assert!(!no_config.settings_file.available);
     assert!(no_config.logs.available && no_config.crashes.available);
 }
@@ -12826,7 +14037,13 @@ fn storage_view_abbreviates_the_home_directory() {
     let config = home.join(".config/focusforge");
     let data = Path::new("/srv/data/focusforge");
     let scratch = home.join(".local/scratch");
-    let view = storage_view(Some(&config), Some(data), &scratch, Some(home));
+    let view = storage_view(
+        Some(&config),
+        Some(&focusforge_diagnostics::log_dir(data)),
+        Some(&focusforge_diagnostics::crash_dir(data)),
+        &scratch,
+        Some(home),
+    );
     assert_eq!(
         view.settings_file.path.replace('\\', "/"),
         "~/.config/focusforge/settings.toml"
@@ -12838,13 +14055,19 @@ fn storage_view_abbreviates_the_home_directory() {
         "a path outside the home directory stays absolute"
     );
 
-    let sibling = storage_view(None, None, Path::new("/home/someone2/scratch"), Some(home));
+    let sibling = storage_view(
+        None,
+        None,
+        None,
+        Path::new("/home/someone2/scratch"),
+        Some(home),
+    );
     assert_eq!(
         sibling.scratch.path.replace('\\', "/"),
         "/home/someone2/scratch",
         "a sibling directory sharing the home name's prefix is not under it"
     );
-    let at_home = storage_view(None, None, home, Some(home));
+    let at_home = storage_view(None, None, None, home, Some(home));
     assert_eq!(at_home.scratch.path.replace('\\', "/"), "~");
 }
 
@@ -12870,7 +14093,7 @@ fn seed_scratch_siblings(scratch: &Path) -> Vec<PathBuf> {
 
 fn storage_status(controller: &AppController) -> (String, StorageTone) {
     let view: StorageView = controller.storage_view();
-    (view.status, view.status_tone)
+    (english(&view.status), view.status_tone)
 }
 
 #[test]
@@ -12946,7 +14169,7 @@ fn storage_clear_is_refused_while_a_run_is_live() {
     let view = controller.storage_view();
     assert!(!view.clear_enabled);
     assert_eq!(
-        (view.status.as_str(), view.status_tone),
+        (english(&view.status).as_str(), view.status_tone),
         ("Not while fusing.", StorageTone::Warning)
     );
     controller.clear_stage_cache();
@@ -12969,7 +14192,7 @@ fn storage_clear_is_refused_while_a_run_is_live() {
     let view = controller.storage_view();
     assert!(view.clear_enabled, "the button is enabled again");
     assert_eq!(
-        (view.status.as_str(), view.status_tone),
+        (english(&view.status).as_str(), view.status_tone),
         ("", StorageTone::None)
     );
 }
@@ -13057,9 +14280,12 @@ mod notification {
         let records = warnings(&controller);
         assert_eq!(records.len(), 3, "one record per clamped frame");
         for (i, record) in records.iter().enumerate() {
-            assert_eq!(record.title, "Brightness not fully matched");
             assert_eq!(
-                record.message,
+                focusforge_gui::texts::english(&record.title),
+                "Brightness not fully matched"
+            );
+            assert_eq!(
+                focusforge_gui::texts::english(&record.message),
                 format!(
                     "{i:02}.tif could not be brought to the same brightness as the other frames."
                 )
@@ -13079,7 +14305,7 @@ mod notification {
         let files: Vec<_> = records.iter().map(|r| r.frame.as_deref()).collect();
         assert_eq!(files, [Some("01.tif"), Some("02.tif")]);
         assert_eq!(
-            records[0].message,
+            focusforge_gui::texts::english(&records[0].message),
             "01.tif could not be brought to the same brightness as the other frames.",
             "the message names the file, not the run's own index"
         );
@@ -13108,7 +14334,11 @@ mod notification {
             .notifications()
             .last()
             .expect("the refusal is recorded");
-        assert_eq!(record.message, refused.to_string());
+        assert_eq!(
+            focusforge_gui::texts::english(&record.message),
+            refused.to_string()
+        );
+        assert_eq!(record.message, refused.text());
         assert_eq!(record.kind, Kind::Failure);
         assert_eq!(
             controller.notifications().len(),
@@ -13174,7 +14404,7 @@ mod native_delivery {
     use super::{AppController, SETTLE, common};
     use focusforge_gui::entry::ImportRefused;
     use focusforge_gui::native_notify;
-    use focusforge_gui::notifications::{Banner, context_line};
+    use focusforge_gui::notifications::{PendingBanner, context_line};
     use std::cell::Cell;
 
     fn crash_notice(controller: &mut AppController) {
@@ -13196,7 +14426,7 @@ mod native_delivery {
         let titles: Vec<_> = controller
             .take_native_notifications()
             .into_iter()
-            .map(|b| b.title)
+            .map(|b| b.title.key)
             .collect();
         assert_eq!(titles.len(), 2, "{titles:?}");
         assert_ne!(titles[0], titles[1]);
@@ -13260,12 +14490,12 @@ mod native_delivery {
         let banners = controller.take_native_notifications();
         assert_eq!(
             banners,
-            [Banner {
+            [PendingBanner {
                 title: record.title.clone(),
-                body: context_line(&record),
+                context: context_line(&record),
             }]
         );
-        assert!(!banners[0].body.contains(&record.message));
+        assert!(!banners[0].context.contains(&record.message));
     }
 
     #[test]
@@ -13278,6 +14508,12 @@ mod native_delivery {
         assert_eq!(banners.len(), 2);
 
         let calls = Cell::new(0);
+        common::init_window_backend();
+        let app = focusforge_gui::AppWindow::new().unwrap();
+        let banners = banners
+            .iter()
+            .map(|banner| focusforge_gui::texts::render_banner(&app, banner))
+            .collect();
         native_notify::deliver(banners, |_| {
             calls.set(calls.get() + 1);
             Err::<(), _>("no notification service")
@@ -13321,28 +14557,9 @@ fn an_open_hold_keeps_the_load_in_flight() {
 // --- Checked-in folder and project fixtures: each opens to the result it
 // exists for. Every case works on a copy under `CARGO_TARGET_TMPDIR`. -----
 
-/// A copy of `fixtures/<set>` named `name` under `CARGO_TARGET_TMPDIR`.
-fn fixture_copy(set: &str, name: &str) -> PathBuf {
-    fn copy_dir(from: &Path, to: &Path) {
-        fs::create_dir_all(to).unwrap();
-        for entry in fs::read_dir(from).unwrap() {
-            let entry = entry.unwrap();
-            let target = to.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_dir(&entry.path(), &target);
-            } else {
-                fs::copy(entry.path(), target).unwrap();
-            }
-        }
-    }
-    let dest = tree(name);
-    copy_dir(&common::workspace_root().join("fixtures").join(set), &dest);
-    dest
-}
-
 #[test]
 fn fixture_two_stacks_ask_the_grouping_question() {
-    let root = fixture_copy("open-two-stacks", "fixture_two_stacks");
+    let root = common::fixture_copy("open-two-stacks", "fixture_two_stacks");
     let mut controller = AppController::new();
     match common::open_and_settle(&mut controller, &[root]) {
         OpenOutcome::Question(question, _) => {
@@ -13360,24 +14577,28 @@ fn fixture_two_stacks_ask_the_grouping_question() {
 
 #[test]
 fn fixture_root_and_subfolder_reports_the_skipped_subfolder() {
-    let root = fixture_copy("open-root-and-subfolder", "fixture_root_and_subfolder");
+    let root = common::fixture_copy("open-root-and-subfolder", "fixture_root_and_subfolder");
     let mut controller = AppController::new();
     assert!(matches!(
         common::open_and_settle(&mut controller, std::slice::from_ref(&root)),
         OpenOutcome::Opened(_)
     ));
     assert_eq!(controller.project_tabs().len(), 1);
-    assert_eq!(
-        controller.images_panel().header_text,
-        "3 frames \u{b7} 0 excluded"
-    );
+    let panel = controller.images_panel();
+    assert_eq!((panel.header_count, panel.header_excluded), (3, Some(0)));
 
     let record = controller
         .notifications()
         .first()
         .expect("the skipped subfolder must be reported");
-    assert_eq!(record.title, "Some images were skipped");
-    assert_eq!(record.message, "1 subfolder skipped: notes");
+    assert_eq!(
+        focusforge_gui::texts::english(&record.title),
+        "Some images were skipped"
+    );
+    assert_eq!(
+        focusforge_gui::texts::english(&record.message),
+        "1 subfolder skipped: notes"
+    );
     let cards = controller.project_cards();
     let skipped = cards
         .iter()
@@ -13459,7 +14680,7 @@ fn eight_bit_tiff_folder_previews_and_fuses() {
 
 #[test]
 fn fixture_rejected_stack_opens_then_fails_and_retries() {
-    let root = fixture_copy("open-rejected", "fixture_rejected");
+    let root = common::fixture_copy("open-rejected", "fixture_rejected");
     let mut controller = AppController::new();
     controller.set_scratch_root_for_test(tree("fixture_rejected_scratch"));
     assert!(matches!(
@@ -13489,18 +14710,18 @@ fn fixture_rejected_stack_opens_then_fails_and_retries() {
 
 #[test]
 fn fixture_corrupt_project_is_refused() {
-    let dir = fixture_copy("projects", "fixture_corrupt_project");
+    let dir = common::fixture_copy("projects", "fixture_corrupt_project");
     let mut controller = AppController::new();
     assert!(matches!(
         common::open_and_settle(&mut controller, &[dir.join("corrupt.ffp")]),
         OpenOutcome::Refused(_)
     ));
     assert_eq!(
-        controller.last_refusal(),
+        controller.last_refusal().map(english).as_deref(),
         Some("This file is not a FocusForge project.")
     );
     assert_eq!(
-        controller.refusal_title(),
+        controller.refusal_title().map(english).as_deref(),
         Some("This project cannot be opened")
     );
     assert!(controller.project_tabs().is_empty());
@@ -13508,7 +14729,7 @@ fn fixture_corrupt_project_is_refused() {
 
 #[test]
 fn fixture_mismatched_project_raises_the_mismatch_and_opens_anyway() {
-    let dir = fixture_copy("projects", "fixture_mismatched_project");
+    let dir = common::fixture_copy("projects", "fixture_mismatched_project");
     let mut controller = AppController::new();
     assert!(matches!(
         common::open_and_settle(&mut controller, &[dir.join("mismatch.ffp")]),
@@ -13524,7 +14745,7 @@ fn fixture_mismatched_project_raises_the_mismatch_and_opens_anyway() {
 
 #[test]
 fn fixture_project_without_its_frames_opens_as_sources_missing() {
-    let dir = fixture_copy("projects", "fixture_missing_project");
+    let dir = common::fixture_copy("projects", "fixture_missing_project");
     let mut controller = AppController::new();
     assert!(matches!(
         common::open_and_settle(&mut controller, &[dir.join("missing.ffp")]),
@@ -13532,16 +14753,15 @@ fn fixture_project_without_its_frames_opens_as_sources_missing() {
     ));
     assert_eq!(controller.project_tabs().len(), 1);
     assert_eq!(controller.gallery_failure_kind(0), Some("sources-missing"));
-    let (title, _body, file_name) = controller
+    let (_body, file_name) = controller
         .sources_notice()
         .expect("the missing frames raise the notice");
-    assert_eq!(title, "The frames are no longer there");
     assert_eq!(file_name, "missing.ffp");
 }
 
 #[test]
 fn fixture_valid_project_opens_over_its_frames() {
-    let dir = fixture_copy("projects", "fixture_valid_project");
+    let dir = common::fixture_copy("projects", "fixture_valid_project");
     let mut controller = AppController::new();
     assert!(matches!(
         common::open_and_settle(&mut controller, &[dir.join("valid.ffp")]),
@@ -13551,10 +14771,8 @@ fn fixture_valid_project_opens_over_its_frames() {
     assert!(controller.pending_mismatch().is_none());
     assert!(controller.sources_notice().is_none());
     assert_eq!(controller.gallery_failure_kind(0), None);
-    assert_eq!(
-        controller.images_panel().header_text,
-        "3 frames \u{b7} 0 excluded"
-    );
+    let panel = controller.images_panel();
+    assert_eq!((panel.header_count, panel.header_excluded), (3, Some(0)));
 }
 
 /// A stroke of the shape a driver synthesises -- one press, one move to a far
@@ -14325,16 +15543,21 @@ fn results_row(c: &AppController, key: &str) -> focusforge_gui::images::ImageRow
     c.images_panel().rows[checkpoint_row(c, key)].clone()
 }
 
-/// `Checkpoint · [<name> · ]<method> <time>[ · N strokes]` from a Results row
-/// as the list draws it.
+/// `Checkpoint · [<name> · ]<method> <time>[ · N strokes]` from a Results
+/// row's fields.
 fn expected_checkpoint_label(row: &focusforge_gui::images::ImageRow) -> String {
     let mut label = String::from("Checkpoint \u{b7} ");
     if !row.name.is_empty() {
         label.push_str(&format!("{} \u{b7} ", row.name));
     }
-    label.push_str(&format!("{} {}", row.method, row.trailing_text));
-    if !row.strokes.is_empty() {
-        label.push_str(&format!(" {}", row.strokes));
+    let method = focusforge_core::registry::find_stack(&row.method)
+        .expect("a fuse records a registered method")
+        .display_name();
+    label.push_str(&format!("{method} {}", row.trailing_text));
+    match row.strokes {
+        0 => {}
+        1 => label.push_str(" \u{b7} 1 stroke"),
+        n => label.push_str(&format!(" \u{b7} {n} strokes")),
     }
     label
 }
@@ -14377,7 +15600,7 @@ fn checkpoint_source_view_label_names_the_checkpoint() {
         methods.push(row.method.clone());
         if !row.name.is_empty() {
             named = Some(row.clone());
-        } else if row.strokes.is_empty() {
+        } else if row.strokes == 0 {
             plain_fuse = Some(row.clone());
         }
     }
@@ -14455,6 +15678,29 @@ fn checkpoint_source_view_cursor_marks_a_checkpoint_source() {
     );
 }
 
+// tier: synthetic; layer: GUI controller
+#[test]
+fn checkpoint_panel_rows_carry_their_result_colour() {
+    let c = editor_over_several_checkpoints("panel_row_colour");
+    let mut colours = Vec::new();
+    for entry in c.checkpoints_panel().entries {
+        match &entry.id {
+            Some(key) => {
+                assert_eq!(entry.colour, Some(results_row(&c, key).chip), "{key}");
+                colours.push(entry.colour);
+            }
+            None => assert_eq!(entry.colour, None, "a separator has no colour"),
+        }
+    }
+    assert_eq!(colours.len(), checkpoint_keys(&c).len(), "every checkpoint");
+    colours.sort();
+    colours.dedup();
+    assert!(
+        colours.len() >= 2,
+        "different checkpoints, different colours"
+    );
+}
+
 /// Everything the left pane, its label mark and the cursor say, the scratch
 /// path left out (each choice renders its own file).
 fn source_view(c: &AppController) -> (String, String, Option<LabelMark>, Option<[u8; 3]>) {
@@ -14517,27 +15763,17 @@ fn checkpoint_source_view_unreadable_checkpoint_is_refused() {
 
     c.select_image_row(checkpoint_row(&c, &key));
     common::settle_session(&mut c);
-    let Some(FramePane::Refused(lines)) = c.frame_pane() else {
-        panic!("the pane is refused, got {:?}", c.frame_pane());
-    };
-    assert_eq!(
-        lines.first().map(String::as_str),
-        Some("Cannot show this checkpoint:")
-    );
-    assert_eq!(
-        lines.last(),
-        Some(&c.frame_pane_label()),
-        "the lines name it"
-    );
+    assert_eq!(c.frame_pane(), Some(FramePane::Refused));
+    let label = c.frame_pane_label();
     assert!(
-        lines.iter().all(|line| !line.contains("frame")),
-        "{lines:?}"
+        label.starts_with("Checkpoint \u{b7} ") && !label.contains("frame"),
+        "the refusal is named by the result: {label}"
     );
 
     c.select_frame(1);
     assert!(
         matches!(c.frame_pane(), Some(FramePane::Frame(..))),
-        "a frame choice clears the lines"
+        "a frame choice clears the refusal"
     );
 }
 
@@ -15903,12 +17139,20 @@ fn raw_store_without_disk_space_falls_back_to_develop() {
     let warning = c
         .notifications()
         .iter()
-        .find(|n| n.title == "Low disk space")
+        .find(|n| {
+            n.title
+                == focusforge_gui::texts::Text::new(focusforge_gui::texts::TextKey::LowDiskSpace)
+        })
         .expect("the shortfall is published")
         .clone();
     assert_eq!(warning.kind, focusforge_gui::notifications::Kind::Warning);
     assert_eq!(
-        warning.message,
+        warning.action,
+        Some(focusforge_gui::notifications::NotificationAction::ChangeWorkingFolder),
+        "the low-space warning offers to change the working folder"
+    );
+    assert_eq!(
+        focusforge_gui::texts::english(&warning.message),
         format!(
             "{} has {:.1} GB free, {:.1} GB needed. Switching frames will be slower.",
             std::path::absolute(&root)
@@ -15969,9 +17213,8 @@ fn a_jpeg_tab_starts_no_developed_fill() {
 
     assert!(!root.join("developed").exists(), "no store directory");
     assert!(
-        c.notifications()
-            .iter()
-            .all(|n| n.title != "Low disk space"),
+        c.notifications().iter().all(|n| n.title
+            != focusforge_gui::texts::Text::new(focusforge_gui::texts::TextKey::LowDiskSpace)),
         "no disk warning"
     );
 }
@@ -16180,15 +17423,15 @@ fn open_paths_does_not_wait_for_a_compaction() {
     );
 }
 
-/// The path, time text, time stamp and unresolved mark of every frame row.
-fn frame_row_meta(rows: &[ImageRow]) -> Vec<(PathBuf, String, String, bool)> {
+/// The path, time text, position and unresolved mark of every frame row.
+fn frame_row_meta(rows: &[ImageRow]) -> Vec<(PathBuf, String, Option<usize>, bool)> {
     rows.iter()
         .filter(|row| matches!(row.kind, RowKind::Frame))
         .map(|row| {
             (
                 row.path.clone(),
                 row.trailing_text.clone(),
-                row.capture_stamp.clone(),
+                row.frame,
                 row.unresolved,
             )
         })
@@ -16460,7 +17703,7 @@ fn opening_state_ends_on_every_preview_and_frame_outcome() {
     };
 
     // Both parts: the visible preview renders, then the first frame lands.
-    let mut c = settle_an_opening("opening_renders", 120.0, |_, _| {});
+    let mut c = settle_an_opening("opening_renders", IMAGE_LIST_ROW_HEIGHT, |_, _| {});
     poll_previews_until(&mut c, "renders", |c| {
         c.source_preview_snapshot().scheduled == 0
     });
@@ -16483,7 +17726,7 @@ fn opening_state_ends_on_every_preview_and_frame_outcome() {
     ended(&c, "frame only");
 
     // The visible preview fails to read.
-    let mut c = settle_an_opening("opening_read_fails", 120.0, |_, root| {
+    let mut c = settle_an_opening("opening_read_fails", IMAGE_LIST_ROW_HEIGHT, |_, root| {
         for i in 0..8 {
             std::fs::write(root.join(format!("{i:02}.tif")), b"II*\0").unwrap();
         }
@@ -16498,7 +17741,7 @@ fn opening_state_ends_on_every_preview_and_frame_outcome() {
     );
 
     // The visible preview is refused as over budget.
-    let mut c = settle_an_opening("opening_over_budget", 120.0, |c, _| {
+    let mut c = settle_an_opening("opening_over_budget", IMAGE_LIST_ROW_HEIGHT, |c, _| {
         c.set_host_memory_cap("1KiB");
     });
     c.set_exact_read_pending(false);
@@ -16512,31 +17755,31 @@ fn opening_state_ends_on_every_preview_and_frame_outcome() {
 
     // The visible row scrolls into the prefetch rows before its preview
     // settles: still requested, no longer visible.
-    let mut c = settle_an_opening("opening_scrolled_away", 120.0, |_, _| {});
+    let mut c = settle_an_opening("opening_scrolled_away", IMAGE_LIST_ROW_HEIGHT, |_, _| {});
     c.set_exact_read_pending(false);
-    c.images_viewport_scrolled(120.0);
+    c.images_viewport_scrolled(IMAGE_LIST_ROW_HEIGHT);
     assert!(c.source_preview_snapshot().scheduled > 1);
     ended(&c, "scrolled away");
 
     // A job start empties the preview window.
-    let mut c = settle_an_opening("opening_job_starts", 120.0, |_, _| {});
+    let mut c = settle_an_opening("opening_job_starts", IMAGE_LIST_ROW_HEIGHT, |_, _| {});
     assert!(c.start_fuse());
     ended(&c, "job started");
     common::settle_all(&mut c);
     ended(&c, "job settled");
 
     // The opened tab closes, or another tab is selected.
-    let mut c = settle_an_opening("opening_tab_closes", 120.0, |_, _| {});
+    let mut c = settle_an_opening("opening_tab_closes", IMAGE_LIST_ROW_HEIGHT, |_, _| {});
     c.close_project(0);
     ended(&c, "tab closed");
-    let mut c = settle_an_opening("opening_tab_switches", 120.0, |_, _| {});
+    let mut c = settle_an_opening("opening_tab_switches", IMAGE_LIST_ROW_HEIGHT, |_, _| {});
     c.select_plus();
     ended(&c, "tab switched");
     c.select_project(0);
     ended(&c, "switched back");
 
     // A refused open replaces the opening instead of inheriting it.
-    let mut c = settle_an_opening("opening_then_refused", 120.0, |_, _| {});
+    let mut c = settle_an_opening("opening_then_refused", IMAGE_LIST_ROW_HEIGHT, |_, _| {});
     let empty = tree("opening_then_refused_empty");
     assert!(matches!(
         common::open_and_settle(&mut c, &[empty]),
@@ -16605,9 +17848,11 @@ fn settle_shown(c: &mut AppController) -> std::path::PathBuf {
     let start = std::time::Instant::now();
     loop {
         let pane = c.frame_pane();
-        if let Some(FramePane::Refused(lines)) = &pane {
-            panic!("the result was refused: {lines:?}");
-        }
+        assert!(
+            pane != Some(FramePane::Refused),
+            "the result was refused: {}",
+            c.frame_pane_label()
+        );
         let shown = match pane {
             Some(FramePane::Checkpoint(path)) => Some(path),
             _ => None,
@@ -17123,6 +18368,155 @@ fn render_ahead_fills_listed_results_nearest_first() {
     }
 }
 
+/// `path` spelled from the working folder.
+fn relative_to_cwd(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let cwd = std::env::current_dir().expect("the test has a working folder");
+    let named = |part: &Component| matches!(part, Component::Normal(_));
+    cwd.components()
+        .filter(named)
+        .map(|_| Component::ParentDir)
+        .chain(path.components().filter(named))
+        .collect()
+}
+
+/// Opens `path` in a new tab that fuses without the real aligner.
+fn open(c: &mut AppController, path: PathBuf) {
+    let outcome = common::open_and_settle(c, &[path]);
+    assert!(matches!(outcome, OpenOutcome::Opened(_)), "the frames open");
+    c.set_align_algorithm("dummy-align");
+}
+
+/// Paints, saves to `target` and paints again on the fused active tab.
+fn paint_save_paint(c: &mut AppController, target: &Path, what: &str) {
+    common::enter_editor(c);
+    common::stroke_at(c, 10);
+    assert!(
+        common::save_and_settle(c, |_| Some(target.to_path_buf())),
+        "{what}: the project saves"
+    );
+    assert!(c.editor_enabled(), "{what}: the editor stays enabled");
+    assert!(!c.project_tabs()[0].unsaved, "{what}: saved");
+    common::enter_editor(c);
+    let before = c.edit_session().expect("just entered").op_count();
+    common::stroke_at(c, 40);
+    let after = c.edit_session().expect("still editing").op_count();
+    assert_eq!(after, before + 1, "{what}: the new stroke is recorded");
+    assert!(c.project_tabs()[0].unsaved, "{what}: the stroke is unsaved");
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn retouching_continues_after_saving_a_project() {
+    type Spell = fn(&Path) -> PathBuf;
+    let spellings: [(&str, Spell); 3] = [
+        ("relative", relative_to_cwd),
+        ("absolute", Path::to_path_buf),
+        ("dotdot", |dir| {
+            dir.join("..")
+                .join(dir.file_name().expect("a named folder"))
+        }),
+    ];
+    for (spelling, spell) in spellings {
+        for inside in [false, true] {
+            let name = format!("retouch_after_save_{spelling}_{inside}");
+            let root = common::fixture_copy("mantis-64", &name);
+            let extra = root.join("extra");
+            fs::create_dir(&extra).expect("a fresh copy");
+            fs::rename(root.join("frames/02.tif"), extra.join("02.tif")).expect("the third frame");
+            let folder = if inside {
+                root.clone()
+            } else {
+                common::tree(&format!("{name}_out"))
+            };
+            let target = folder.join("saved.ffp");
+
+            let mut c = common::scratch_controller(&name);
+            open(&mut c, spell(&root.join("frames")));
+            common::fuse(&mut c);
+            assert!(c.editor_enabled(), "{name}: fused");
+            paint_save_paint(&mut c, &target, &format!("{name}: opened"));
+
+            common::stop_editing(&mut c);
+            // Unsaved strokes would put a question in front of the re-fuse.
+            assert!(common::save_and_settle(&mut c, |_| None), "{name}: saved");
+            common::add_and_settle(&mut c, &[spell(&extra)]).expect("the frame is added");
+            // The re-fuse the addition starts is cancelled, so the frames and
+            // the last fuse stay apart.
+            c.set_slow_run(1, Duration::from_secs(2));
+            assert!(
+                c.confirm_frame_change(),
+                "{name}: the addition is confirmed"
+            );
+            c.cancel_fuse();
+            common::settle_all(&mut c);
+            assert!(!c.editor_enabled(), "{name}: the frame set changed");
+            common::fuse(&mut c);
+            paint_save_paint(&mut c, &target, &format!("{name}: frame added"));
+
+            let mut reopened = common::scratch_controller(&format!("{name}_reopened"));
+            open(&mut reopened, relative_to_cwd(&target));
+            paint_save_paint(&mut reopened, &target, &format!("{name}: reopened"));
+        }
+    }
+}
+
+/// Polls as the window's timer does until no result row's thumbnail loads.
+fn settle_result_thumbnails(c: &mut AppController, what: &str) {
+    let start = Instant::now();
+    loop {
+        c.poll_source_previews();
+        let rows: Vec<_> = c
+            .images_panel()
+            .rows
+            .into_iter()
+            .filter(|row| row.kind == RowKind::Checkpoint)
+            .collect();
+        assert!(!rows.is_empty(), "{what}: results are listed");
+        let loading = rows
+            .iter()
+            .filter(|row| {
+                let source = c.row_preview_source(row).expect("a result has a thumbnail");
+                c.source_preview_state(&source, row.unresolved) == "loading"
+            })
+            .count();
+        if loading == 0 {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{what}: {loading} result thumbnails still load"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// tier: mantis-64; layer: GUI controller
+#[test]
+fn result_previews_settle_after_saving_a_project() {
+    let name = "previews_after_save";
+    let root = common::fixture_copy("mantis-64", name);
+    let mut c = common::scratch_controller(name);
+    c.install_appearance(AppearanceSettings {
+        presentation: SourcePresentation::ImageList,
+        ..AppearanceSettings::default()
+    });
+    c.set_images_viewport_height(600.0);
+    c.set_screen_long_edge(64);
+    open(&mut c, relative_to_cwd(&root.join("frames")));
+    common::fuse(&mut c);
+    assert!(c.editor_enabled(), "{name}: fused");
+    common::enter_editor(&mut c);
+    common::retouch(&mut c, &[10]);
+    common::settle_result_previews(&mut c);
+    settle_result_thumbnails(&mut c, "before the save");
+
+    let target = common::tree(&format!("{name}_out")).join("saved.ffp");
+    assert!(common::save_and_settle(&mut c, |_| Some(target.clone())));
+    common::settle_result_previews(&mut c);
+    settle_result_thumbnails(&mut c, "after the save");
+}
+
 // tier: mantis-64; layer: GUI controller
 #[test]
 fn render_ahead_yields_to_user_work() {
@@ -17405,7 +18799,7 @@ fn pane_kind(pane: Option<FramePane>) -> &'static str {
         Some(FramePane::Checkpoint(_)) => "Checkpoint",
         Some(FramePane::Preview { .. }) => "Preview",
         Some(FramePane::Rendering) => "Rendering",
-        Some(FramePane::Refused(_)) => "Refused",
+        Some(FramePane::Refused) => "Refused",
     }
 }
 
@@ -17693,17 +19087,10 @@ fn result_preview_gives_way_to_a_refusal() {
     assert_preview_shown(&c, &older, None, "the unreadable result");
     c.hold_checkpoint_renders_for_test(false);
     assert_eq!(settle_pane_change(&mut c), "Refused");
-    let Some(FramePane::Refused(lines)) = c.frame_pane() else {
-        panic!("the pane is refused, got {}", pane_kind(c.frame_pane()));
-    };
-    assert_eq!(
-        lines.first().map(String::as_str),
-        Some("Cannot show this checkpoint:")
-    );
-    assert_eq!(
-        lines.last(),
-        Some(&c.frame_pane_label()),
-        "the lines name it"
+    let label = c.frame_pane_label();
+    assert!(
+        label.starts_with("Checkpoint \u{b7} "),
+        "the refusal is named by the result: {label}"
     );
 
     c.hold_checkpoint_renders_for_test(true);
@@ -17781,8 +19168,11 @@ fn overlay_mode_defaults_to_depth_and_is_window_wide_and_session_only() {
     open_mantis64_tab(&mut c, name, 2);
     open_mantis64_tab(&mut c, "overlay_mode_session_second", 3);
     assert_eq!(c.overlay_mode(), OverlayMode::Depth);
-    assert_eq!(OverlayMode::Depth.label(), "Depth");
-    assert_eq!(OverlayMode::FocusPeaking.label(), "Focus Peaking");
+    assert_eq!(OverlayMode::Depth.label(), TextKey::OverlayDepth);
+    assert_eq!(
+        OverlayMode::FocusPeaking.label(),
+        TextKey::OverlayFocusPeaking
+    );
 
     let events = common::record_events(&mut c);
     c.set_overlay_mode(OverlayMode::FocusPeaking);
@@ -17824,12 +19214,12 @@ fn overlay_mode_menu_choice_sets_mode_and_closes() {
             assert!(c.overlay_view().menu_open);
             events.lock().unwrap().clear();
 
-            c.choose_overlay_mode(mode.label());
+            c.choose_overlay_mode(mode.id());
             let view = c.overlay_view();
             assert_eq!(c.overlay_mode(), mode);
             assert_eq!(
-                (view.mode_label, view.menu_open, view.on, view.opacity),
-                (mode.label(), false, on, 0.3)
+                (view.mode, view.menu_open, view.on, view.opacity),
+                (mode, false, on, 0.3)
             );
             assert!(events.lock().unwrap().contains(&ShellEvent::EditorChanged));
         }
@@ -18038,7 +19428,7 @@ impl tracing::Subscriber for WarnCount {
 }
 
 #[test]
-fn focus_peaking_while_computing_failing_or_superseded_draws_no_overlay() {
+fn focus_peaking_while_computing_or_superseded_draws_no_overlay() {
     let mut c = peaking_tab("peaking_boundary");
     assert!(c.start_fuse());
     settle_all(&mut c);
@@ -18048,7 +19438,6 @@ fn focus_peaking_while_computing_failing_or_superseded_draws_no_overlay() {
 
     tracing::subscriber::with_default(warnings.clone(), || {
         c.select_checkpoint_row(row_index(&c, "held:0"));
-        let (first, _) = c.materialize_active_tab_planes().unwrap();
         c.ensure_focus_peaking();
         assert_eq!(c.overlay_draw(), None, "still computing");
 
@@ -18062,19 +19451,6 @@ fn focus_peaking_while_computing_failing_or_superseded_draws_no_overlay() {
         assert_eq!(c.overlay_draw(), None, "the stopped map was dropped");
         assert_eq!(count(), 0, "a superseded computation is silent");
 
-        // Its composite cannot be read.
-        let sealed = fs::read(&first).unwrap();
-        fs::write(&first, b"not a TIFF").unwrap();
-        c.ensure_focus_peaking();
-        settle_peaking(&mut c);
-        assert_eq!(c.overlay_draw(), None);
-        assert_eq!(count(), 1);
-        fs::write(&first, sealed).unwrap();
-        c.ensure_focus_peaking();
-        settle_peaking(&mut c);
-        assert_eq!(c.overlay_draw(), None, "not retried");
-        assert_eq!(count(), 1);
-
         c.set_overlay_mode(OverlayMode::Depth);
         assert!(c.overlay_draw().is_some_and(|draw| draw.peaking.is_none()));
         c.set_overlay_mode(OverlayMode::FocusPeaking);
@@ -18084,36 +19460,28 @@ fn focus_peaking_while_computing_failing_or_superseded_draws_no_overlay() {
 }
 
 #[test]
-fn focus_peaking_maps_a_float_composite() {
-    let mut c = peaking_tab("peaking_float");
-    let (composite, _) = c.materialize_active_tab_planes().unwrap();
-    let stack = TiffStack::open_staged(&composite).unwrap();
-    let (width, height) = (stack.header(0).width, stack.header(0).height);
-    let rect = Rect::new(0, 0, width, height);
-    let mut samples = vec![0f32; (width * height * 3) as usize];
-    stack
-        .read_tile_step_f32_into(0, rect, NonZeroU32::MIN, &mut samples)
-        .unwrap();
-    drop(stack);
-    let mut writer = TiffWriter::create_as(
-        &composite,
-        TiffSpec {
-            width,
-            height,
-            samples_per_pixel: 3,
-            description: None,
-        },
-        focusforge_core::tile::SampleFormat::F32,
-    )
-    .unwrap();
-    writer.write_tile(rect, &samples).unwrap();
-    writer.finish().unwrap();
+fn focus_peaking_failure_is_logged_once_and_not_retried() {
+    let mut c = peaking_tab("peaking_failure");
+    // A file where the maps' scratch directory goes.
+    let blocked = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("peaking_failure_scratch")
+        .join("peaking");
+    fs::write(&blocked, b"").unwrap();
+    let warnings = WarnCount::default();
+    let count = || warnings.0.load(std::sync::atomic::Ordering::SeqCst);
 
-    c.ensure_focus_peaking();
-    settle_peaking(&mut c);
-    let draw = c.overlay_draw().expect("a float composite has a map");
-    let prepared = prepare_overlay(&composite, None, draw, 1);
-    assert!(prepared.weights.iter().any(|&w| w > 0));
+    tracing::subscriber::with_default(warnings.clone(), || {
+        c.ensure_focus_peaking();
+        settle_peaking(&mut c);
+        assert_eq!(c.overlay_draw(), None);
+        assert_eq!(count(), 1);
+
+        fs::remove_file(&blocked).unwrap();
+        c.ensure_focus_peaking();
+        settle_peaking(&mut c);
+        assert_eq!(c.overlay_draw(), None, "not retried");
+        assert_eq!(count(), 1);
+    });
 }
 
 #[test]
@@ -18143,4 +19511,424 @@ fn focus_peaking_computes_nothing_while_the_overlay_is_off() {
     c.ensure_focus_peaking();
     settle_peaking(&mut c);
     assert!(maps.exists());
+}
+
+/// A controller started with `<base>/config` as its settings folder and
+/// default settings location, and `<base>/data/{logs,crashes}` as its log and
+/// crash report folders.
+struct FolderRowsRig {
+    controller: AppController,
+    config: PathBuf,
+}
+
+impl FolderRowsRig {
+    fn start(base: &Path) -> Self {
+        let (config, data) = (base.join("config"), base.join("data"));
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("settings.toml"),
+            "[appearance]\nreduce_motion = true\n",
+        )
+        .unwrap();
+        let mut controller = AppController::new();
+        controller.install_recent(Vec::new(), config.clone());
+        controller.set_diagnostics_dirs(Some(data.clone()));
+        controller.set_default_settings_folder(Some(config.clone()));
+        controller.install_working_folder_in(Some(&config), Some(&data), false, false);
+        Self { controller, config }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        fs::read(self.config.join("settings.toml")).unwrap()
+    }
+
+    fn table(&self) -> focusforge_gui::storage_settings::StorageTable {
+        focusforge_gui::storage_settings::load(&self.config)
+    }
+
+    fn type_and_commit(&mut self, row: StorageFolder, path: &str) {
+        self.controller.edit_folder(row, path);
+        self.controller.commit_folder(row);
+    }
+
+    fn view(&self, row: StorageFolder) -> focusforge_gui::FolderRowView {
+        self.controller.storage_view().row(row).clone()
+    }
+
+    fn line(&self, row: StorageFolder) -> String {
+        english(&self.view(row).status)
+    }
+
+    fn in_use(&self, row: StorageFolder) -> PathBuf {
+        PathBuf::from(self.view(row).folder)
+    }
+}
+
+const NEW_ROWS: [StorageFolder; 3] = [
+    StorageFolder::Settings,
+    StorageFolder::Logs,
+    StorageFolder::Crashes,
+];
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_folder_rows_show_the_folder_in_use_and_an_equal_commit_changes_nothing() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = FolderRowsRig::start(base.path());
+    let data = base.path().join("data");
+    assert_eq!(rig.in_use(StorageFolder::Settings), rig.config);
+    assert_eq!(rig.in_use(StorageFolder::Logs), data.join("logs"));
+    assert_eq!(rig.in_use(StorageFolder::Crashes), data.join("crashes"));
+    let before = rig.bytes();
+    for row in NEW_ROWS {
+        let in_use = rig.in_use(row).display().to_string();
+        for spelling in [
+            in_use.clone(),
+            format!("{in_use}{}", std::path::MAIN_SEPARATOR),
+        ] {
+            rig.type_and_commit(row, &spelling);
+            let view = rig.controller.storage_view();
+            assert!(view.dialog.is_none(), "{row:?} {spelling}");
+            assert!(!view.row(row).pending, "{row:?}");
+            assert_eq!(rig.bytes(), before, "{row:?}: nothing is saved");
+        }
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_folder_rows_refuse_a_relative_or_unwritable_path_without_a_dialog() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = FolderRowsRig::start(base.path());
+    let before = rig.bytes();
+    let file = base.path().join("a-file");
+    fs::write(&file, b"x").unwrap();
+    for row in NEW_ROWS {
+        for (typed, refusal) in [
+            (
+                "relative/dir".to_string(),
+                "Type the full path of a folder.",
+            ),
+            (
+                file.join("below").display().to_string(),
+                "FocusForge cannot write to this folder.",
+            ),
+        ] {
+            rig.type_and_commit(row, &typed);
+            let view = rig.controller.storage_view();
+            assert!(view.dialog.is_none(), "{row:?} {typed}");
+            assert_eq!(english(&view.row(row).status), refusal, "{row:?}");
+            assert_eq!(view.row(row).tone, StorageTone::Failure);
+            assert_eq!(
+                view.row(row).folder,
+                typed,
+                "the field keeps what was typed"
+            );
+            assert_eq!(rig.bytes(), before, "{row:?}: nothing is saved");
+        }
+        rig.controller.cancel_folder(row);
+    }
+    // Only the working folder refuses a folder inside the one in use.
+    let inside = rig.in_use(StorageFolder::Logs).join("sub");
+    rig.type_and_commit(StorageFolder::Logs, &inside.display().to_string());
+    assert_eq!(
+        rig.controller.storage_view().dialog.map(|d| d.kind),
+        Some(FolderDialogKind::Logs)
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_log_folder_keep_and_delete_save_their_keys_and_show_their_line() {
+    for delete in [false, true] {
+        let base = tempfile::tempdir().unwrap();
+        let mut rig = FolderRowsRig::start(base.path());
+        let (target, old) = (
+            base.path().join("new-logs"),
+            rig.in_use(StorageFolder::Logs),
+        );
+        rig.type_and_commit(StorageFolder::Logs, &target.display().to_string());
+        let dialog = rig.controller.storage_view().dialog.expect("the dialog");
+        assert_eq!(dialog.kind, FolderDialogKind::Logs);
+        assert_eq!(dialog.context, target.display().to_string());
+        assert!(english(&dialog.body[0]).starts_with("New logs go to this folder"));
+        assert_eq!(rig.table().log, Default::default(), "typing saves nothing");
+
+        rig.controller.confirm_folder(StorageFolder::Logs, delete);
+        let log = rig.table().log;
+        assert_eq!(log.folder.as_deref(), Some(target.as_path()));
+        assert_eq!(log.clear, delete.then_some(old), "delete {delete}");
+        let view = rig.view(StorageFolder::Logs);
+        assert!(view.pending);
+        assert_eq!(view.folder, target.display().to_string());
+        assert_eq!(
+            english(&view.status),
+            if delete {
+                "Used from the next start. Old logs are deleted then."
+            } else {
+                "Used from the next start. Old logs stay."
+            }
+        );
+        assert_eq!(
+            rig.table().crash,
+            Default::default(),
+            "other rows keep their keys"
+        );
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_crash_folder_saves_the_cut_off_and_counts_unsent_reports() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = FolderRowsRig::start(base.path());
+    let target = base.path().join("new-crashes");
+    let old = rig.in_use(StorageFolder::Crashes);
+    rig.type_and_commit(StorageFolder::Crashes, &target.display().to_string());
+    let dialog = rig.controller.storage_view().dialog.expect("the dialog");
+    assert_eq!(dialog.kind, FolderDialogKind::Crashes);
+    assert_eq!(english(&dialog.info), "", "no unsent report, no line");
+    rig.controller.cancel_folder(StorageFolder::Crashes);
+
+    fs::create_dir_all(&old).unwrap();
+    for stem in [
+        "20260101T000000Z-focusforge-1",
+        "20260101T000001Z-focusforge-2",
+    ] {
+        fs::write(old.join(format!("{stem}.json")), "{}").unwrap();
+    }
+    rig.type_and_commit(StorageFolder::Crashes, &target.display().to_string());
+    let dialog = rig.controller.storage_view().dialog.expect("the dialog");
+    assert_eq!(
+        english(&dialog.info),
+        "2 reports have not been sent yet. To send them first, cancel and open Diagnostics."
+    );
+    let (earliest, latest) = (unix_seconds(), unix_seconds() + 5);
+    rig.controller.confirm_folder(StorageFolder::Crashes, true);
+    let table = rig.table();
+    assert_eq!(table.crash.folder.as_deref(), Some(target.as_path()));
+    assert_eq!(table.crash.clear.as_deref(), Some(old.as_path()));
+    assert_eq!(table.crash_from.as_deref(), Some(old.as_path()));
+    assert!(
+        (earliest..=latest).contains(&table.crash_since.expect("the cut-off")),
+        "the cut-off is the confirmation time"
+    );
+    assert_eq!(
+        rig.line(StorageFolder::Crashes),
+        "Used from the next start. Old reports are deleted then."
+    );
+
+    // Keep: no clear, but the cut-off still names the old folder's late reports.
+    rig.controller.undo_folder(StorageFolder::Crashes);
+    assert_eq!(rig.table().crash, Default::default());
+    assert_eq!(rig.table().crash_since, None);
+    rig.type_and_commit(StorageFolder::Crashes, &target.display().to_string());
+    rig.controller.confirm_folder(StorageFolder::Crashes, false);
+    let table = rig.table();
+    assert_eq!(table.crash.clear, None);
+    assert!(table.crash_since.is_some() && table.crash_from.is_some());
+    assert_eq!(
+        rig.line(StorageFolder::Crashes),
+        "Used from the next start. Old reports stay."
+    );
+}
+
+fn unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_settings_folder_moves_after_one_confirmation_and_asks_when_the_target_has_settings() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = FolderRowsRig::start(base.path());
+    let empty = base.path().join("empty-target");
+    rig.type_and_commit(StorageFolder::Settings, &empty.display().to_string());
+    let dialog = rig.controller.storage_view().dialog.expect("the dialog");
+    assert_eq!(dialog.kind, FolderDialogKind::SettingsMove);
+    assert!(english(&dialog.body[0]).starts_with("Your preferences, shortcuts"));
+    rig.controller
+        .confirm_folder(StorageFolder::Settings, false);
+    assert!(rig.controller.storage_view().dialog.is_none());
+    let table = rig.table();
+    assert_eq!(table.move_settings_to.as_deref(), Some(empty.as_path()));
+    assert!(table.move_settings_keep_mine);
+    assert_eq!(
+        rig.line(StorageFolder::Settings),
+        "Your settings move here at the next start."
+    );
+
+    // A folder with settings asks which win.
+    let held = base.path().join("held");
+    fs::create_dir_all(&held).unwrap();
+    fs::write(
+        held.join("settings.toml"),
+        "[appearance]\nreduce_motion = false\n",
+    )
+    .unwrap();
+    for (keep_mine, line) in [
+        (
+            false,
+            "The settings in this folder are used from the next start.",
+        ),
+        (true, "Your settings move here at the next start."),
+    ] {
+        rig.type_and_commit(StorageFolder::Settings, &held.display().to_string());
+        rig.controller
+            .confirm_folder(StorageFolder::Settings, false);
+        let dialog = rig
+            .controller
+            .storage_view()
+            .dialog
+            .expect("the second dialog");
+        assert_eq!(dialog.kind, FolderDialogKind::SettingsExisting);
+        assert!(english(&dialog.body[0]).starts_with("Use the settings that are in this folder"));
+        rig.controller
+            .confirm_folder(StorageFolder::Settings, keep_mine);
+        let table = rig.table();
+        assert_eq!(table.move_settings_to.as_deref(), Some(held.as_path()));
+        assert_eq!(table.move_settings_keep_mine, keep_mine);
+        assert_eq!(rig.line(StorageFolder::Settings), line);
+    }
+    assert_eq!(
+        fs::read_to_string(held.join("settings.toml")).unwrap(),
+        "[appearance]\nreduce_motion = false\n",
+        "the target is untouched until the next start"
+    );
+
+    // A working folder saved in the same session keeps the move.
+    let work = base.path().join("work");
+    rig.type_and_commit(StorageFolder::Working, &work.display().to_string());
+    rig.controller.confirm_folder(StorageFolder::Working, false);
+    let table = rig.table();
+    assert_eq!(table.working.folder, Some(work));
+    assert_eq!(table.move_settings_to.as_deref(), Some(held.as_path()));
+
+    rig.controller.undo_folder(StorageFolder::Settings);
+    assert_eq!(rig.table().move_settings_to, None);
+    assert!(!rig.view(StorageFolder::Settings).pending);
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_settings_folder_move_to_the_default_location_never_asks() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = FolderRowsRig::start(base.path());
+    let pointed = base.path().join("pointed");
+    fs::create_dir_all(&pointed).unwrap();
+    fs::write(pointed.join("settings.toml"), "").unwrap();
+    // The settings live in `pointed`; the default location holds a pointer.
+    let mut moved = AppController::new();
+    moved.install_recent(Vec::new(), pointed.clone());
+    moved.set_default_settings_folder(Some(rig.config.clone()));
+    moved.install_working_folder_in(Some(&pointed), None, false, false);
+    moved.edit_folder(StorageFolder::Settings, &rig.config.display().to_string());
+    moved.commit_folder(StorageFolder::Settings);
+    moved.confirm_folder(StorageFolder::Settings, false);
+    assert!(moved.storage_view().dialog.is_none(), "no second question");
+    assert_eq!(
+        rig.table().move_settings_to.as_deref(),
+        Some(rig.config.as_path())
+    );
+    rig.controller.cancel_folder(StorageFolder::Settings);
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_folder_rows_cancel_saves_nothing_and_removes_what_the_check_created() {
+    let base = tempfile::tempdir().unwrap();
+    let mut rig = FolderRowsRig::start(base.path());
+    let before = rig.bytes();
+    for row in NEW_ROWS {
+        let target = base.path().join(format!("created/{row:?}/deep"));
+        rig.type_and_commit(row, &target.display().to_string());
+        assert!(rig.controller.storage_view().dialog.is_some(), "{row:?}");
+        assert!(target.is_dir(), "the write check created it");
+        rig.controller.cancel_folder(row);
+        let view = rig.controller.storage_view();
+        assert!(view.dialog.is_none());
+        assert_eq!(view.row(row).folder, rig.in_use(row).display().to_string());
+        assert!(!target.exists(), "{row:?}: the created folders are removed");
+        assert_eq!(rig.bytes(), before, "{row:?}");
+    }
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn storage_folder_startup_warnings() {
+    use focusforge_gui::notifications::{Kind, NotificationAction};
+    use focusforge_gui::storage_start::StartOutcome::*;
+    let p = |name: &str| PathBuf::from(format!("/mnt/{name}"));
+    let mut controller = AppController::new();
+    controller.publish_start_outcomes(&[]);
+    assert!(
+        startup_warnings(&controller).is_empty(),
+        "a clean start says nothing"
+    );
+    controller.publish_start_outcomes(&[
+        LogFolderUnavailable {
+            folder: p("logs"),
+            fallback: Some(p("fallback-logs")),
+        },
+        CrashFolderUnavailable {
+            folder: p("crashes"),
+            fallback: Some(p("fallback-crashes")),
+        },
+        SettingsNotMoved {
+            folder: p("target"),
+            old: p("old"),
+        },
+        SettingsNotFound { folder: p("gone") },
+        OldFilesNotDeleted {
+            folder: p("leftovers"),
+        },
+        LogFolderUnavailable {
+            folder: p("logs"),
+            fallback: None,
+        },
+    ]);
+    let records = startup_warnings(&controller);
+    let words: Vec<(String, String)> = records
+        .iter()
+        .map(|r| (english(&r.title), english(&r.message)))
+        .collect();
+    let expected = [
+        (
+            "Log folder not available",
+            "FocusForge could not use /mnt/logs and writes logs to /mnt/fallback-logs for now. No logs were deleted.",
+        ),
+        (
+            "Crash report folder not available",
+            "FocusForge could not use /mnt/crashes and saves crash reports to /mnt/fallback-crashes for now. No reports were deleted.",
+        ),
+        (
+            "Settings not moved",
+            "FocusForge could not move your settings to /mnt/target. They stay in /mnt/old.",
+        ),
+        (
+            "Settings not found",
+            "/mnt/gone is not available. FocusForge started with default settings and saves no changes until it is back.",
+        ),
+        (
+            "Old files not fully deleted",
+            "Some files in /mnt/leftovers could not be deleted. You can delete them yourself.",
+        ),
+        (
+            "Log folder not available",
+            "FocusForge could not use /mnt/logs and writes no logs for now. No logs were deleted.",
+        ),
+    ];
+    assert_eq!(
+        words,
+        expected
+            .map(|(t, m)| (t.to_string(), m.to_string()))
+            .to_vec()
+    );
+    for record in &records {
+        assert_eq!(record.kind, Kind::Warning);
+        assert_eq!(record.action, Some(NotificationAction::ChangeFolder));
+    }
 }

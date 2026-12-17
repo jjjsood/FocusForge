@@ -8,41 +8,41 @@
 //! 1. **Directory structure partitions first.** Every frame-bearing
 //!    directory under the root is its own partition. A hand-sorted tree is
 //!    therefore never re-joined, and never re-cut across directories.
-//! 2. **Capture time only subdivides within one directory.** Frames whose
-//!    `DateTimeOriginal` (36867) are more than [`GROUP_GAP`] apart start a
-//!    new group -- the flat-card-dump case, where directory structure says
-//!    nothing at all.
+//! 2. **Capture signals only subdivide within one directory.** Timed frames
+//!    sort into capture order and each adjacent pair is judged by sequence
+//!    marks, device, exposure, focus reset, file number, rhythm and
+//!    [`GROUP_GAP`], in turn. Every cut is a [`Boundary`] with its reason.
 //!
 //! The two signals cannot contradict each other by construction rather than
 //! by a tie-break.
 //!
+//! In-camera composites and one-frame cuts group apart, per directory and
+//! format. [`Confidence`]: shot numbers 1 to N are `Confident`; a skipped
+//! number, or untimed frames beside timed ones, are `Unsure`.
+//!
 //! Nothing here reads a pixel: the rule reads directory entries and TIFF
 //! header tags only. Pixel-content grouping -- sharpness or similarity
-//! clustering -- is excluded and is not a later extension point.
+//! clustering -- is excluded.
 //!
 //! [`propose`] is a plain library function over `std` types, with no CLI
 //! type in its signature: a GUI "add project" flow consumes this same
 //! rule on the same directories rather than inventing a second one.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::error::TiffError;
-use super::tiff::header::{TAG_DATE_TIME_ORIGINAL, TiffHeader};
-use super::{
-    JPEG_EXTENSIONS, RAW_EXTENSIONS, RawStack, all_frame_paths, has_extension, read_source_metadata,
-};
+use super::frame_set::format_name;
+use super::{BodyId, CaptureInfo, SequenceKind, SequenceMark, all_frame_paths, capture_info};
 use crate::project::capture_log;
 
-/// The capture-time gap that starts a new group: frames further apart than
-/// this belong to different stacks.
+/// The longest pause one stack spans: frames further apart than this are cut
+/// whatever their pace, unless the camera marks them as one sequence.
 ///
-/// A **fixed** threshold, not a multiple of the observed median: measured on
-/// the 61-frame reference stack, 58 of the 60 inter-frame gaps are 0 s and
-/// the largest is 1 s, so a median-multiple rule degenerates to a threshold
-/// of zero, while a minute leaves three orders of magnitude of headroom --
-/// "seconds apart" within a stack, "minutes apart" between subjects.
+/// Within the 61-frame reference stack 58 of the 60 inter-frame gaps are 0 s
+/// and the largest is 1 s.
 ///
 /// It gets no flag. `--groups` is the override; a second knob for the same
 /// fact would only duplicate it.
@@ -52,33 +52,40 @@ pub const GROUP_GAP: Duration = Duration::from_secs(60);
 /// cycle, not a real limit: no plausible frame tree is 32 levels deep.
 const MAX_DEPTH: usize = 32;
 
-/// Which signal produced a group -- reported, because a boundary the user
-/// cannot account for is the silent decision §10 forbids.
+/// Which signal produced a group -- reported, so the user can account for
+/// every boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupSignal {
     /// The directory it sits in, alone: no frame in it carries a usable
     /// capture time.
     Directory,
-    /// A capture-time gap cut this group out of its directory's frames.
+    /// A neighbour rule cut this group out of its directory's frames.
     CaptureTime,
     /// Both signals agree: the directory holds exactly one timed stack.
     Both,
     /// Frames with no readable capture time among timed siblings. They form
-    /// their own group and never join a timed one -- on the reference data
-    /// that is `Mantis_Stacked.tif`, a result file sitting beside its own
-    /// sources.
+    /// their own group and never join a timed one, as with a result file
+    /// sitting beside its own sources.
     Untimed,
     /// A RAW partition with no readable capture time.
     RawDirectory,
-    /// A RAW partition cut by capture-time gaps.
+    /// A RAW partition cut by the neighbour rules.
     RawCaptureTime,
     /// A RAW partition with one timed stack.
     RawBoth,
     /// Untimed RAW frames beside timed RAW frames.
     RawUntimed,
+    /// A JPEG partition with no readable capture time.
+    JpegDirectory,
+    /// A JPEG partition cut by the neighbour rules.
+    JpegCaptureTime,
+    /// A JPEG partition with one timed stack.
+    JpegBoth,
+    /// Untimed JPEG frames beside timed JPEG frames.
+    JpegUntimed,
     /// A TIFF partition with no readable capture time.
     TiffDirectory,
-    /// A TIFF partition cut by capture-time gaps.
+    /// A TIFF partition cut by the neighbour rules.
     TiffCaptureTime,
     /// A TIFF partition with one timed stack.
     TiffBoth,
@@ -87,6 +94,12 @@ pub enum GroupSignal {
     /// A capture log beside the frames covers every one of them: the folder
     /// is one group in rail order, however far apart the capture times are.
     CaptureLog,
+    /// The frames the camera combined from several shots.
+    CameraComposite,
+    /// The frames the neighbour rules each left on their own.
+    Singles,
+    /// A group a grouping file changed from what was proposed.
+    GroupsFile,
 }
 
 impl GroupSignal {
@@ -101,24 +114,36 @@ impl GroupSignal {
             GroupSignal::RawCaptureTime => "raw/capture-time",
             GroupSignal::RawBoth => "raw/directory+capture-time",
             GroupSignal::RawUntimed => "raw/untimed",
+            GroupSignal::JpegDirectory => "jpeg/directory",
+            GroupSignal::JpegCaptureTime => "jpeg/capture-time",
+            GroupSignal::JpegBoth => "jpeg/directory+capture-time",
+            GroupSignal::JpegUntimed => "jpeg/untimed",
             GroupSignal::TiffDirectory => "tiff/directory",
             GroupSignal::TiffCaptureTime => "tiff/capture-time",
             GroupSignal::TiffBoth => "tiff/directory+capture-time",
             GroupSignal::TiffUntimed => "tiff/untimed",
             GroupSignal::CaptureLog => "capture-log",
+            GroupSignal::CameraComposite => "composite",
+            GroupSignal::Singles => "singles",
+            GroupSignal::GroupsFile => "groups-file",
         }
     }
 
-    fn with_format(self, raw: bool) -> Self {
-        match (raw, self) {
-            (true, Self::Directory) => Self::RawDirectory,
-            (true, Self::CaptureTime) => Self::RawCaptureTime,
-            (true, Self::Both) => Self::RawBoth,
-            (true, Self::Untimed) => Self::RawUntimed,
-            (false, Self::Directory) => Self::TiffDirectory,
-            (false, Self::CaptureTime) => Self::TiffCaptureTime,
-            (false, Self::Both) => Self::TiffBoth,
-            (false, Self::Untimed) => Self::TiffUntimed,
+    /// `kind` is a [`format_name`].
+    fn with_format(self, kind: &str) -> Self {
+        match (kind, self) {
+            ("RAW", Self::Directory) => Self::RawDirectory,
+            ("RAW", Self::CaptureTime) => Self::RawCaptureTime,
+            ("RAW", Self::Both) => Self::RawBoth,
+            ("RAW", Self::Untimed) => Self::RawUntimed,
+            ("JPEG", Self::Directory) => Self::JpegDirectory,
+            ("JPEG", Self::CaptureTime) => Self::JpegCaptureTime,
+            ("JPEG", Self::Both) => Self::JpegBoth,
+            ("JPEG", Self::Untimed) => Self::JpegUntimed,
+            ("TIFF", Self::Directory) => Self::TiffDirectory,
+            ("TIFF", Self::CaptureTime) => Self::TiffCaptureTime,
+            ("TIFF", Self::Both) => Self::TiffBoth,
+            ("TIFF", Self::Untimed) => Self::TiffUntimed,
             (_, signal) => signal,
         }
     }
@@ -134,6 +159,44 @@ impl GroupSignal {
 pub struct CaptureTime {
     pub epoch_seconds: i64,
     pub text: String,
+    /// Milliseconds past `epoch_seconds`, from `SubSecTimeOriginal`.
+    pub sub_millis: Option<u16>,
+}
+
+/// How sure the proposal is that a group is one stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confidence {
+    /// A complete camera sequence, an in-camera composite, a capture log or
+    /// the user's own choice.
+    Confident,
+    Likely,
+    /// A shot is missing from the sequence, or the frames carry no capture
+    /// time where their neighbours do.
+    Unsure,
+}
+
+impl Confidence {
+    /// The level as one lowercase word.
+    pub fn label(self) -> &'static str {
+        match self {
+            Confidence::Confident => "confident",
+            Confidence::Likely => "likely",
+            Confidence::Unsure => "unsure",
+        }
+    }
+}
+
+/// The camera sequence a group's frames belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupSequence {
+    pub kind: SequenceKind,
+    /// The lowest shot number in the group; `None` when the camera records
+    /// none.
+    pub first: Option<u32>,
+    /// The highest shot number in the group.
+    pub last: Option<u32>,
+    /// How many shots the sequence has, where the camera records it.
+    pub total: Option<u32>,
 }
 
 /// One proposed stack.
@@ -144,16 +207,199 @@ pub struct Group {
     pub name: String,
     /// The directory its frames were enumerated from.
     pub dir: PathBuf,
-    /// In rail order when a capture log covers every frame, else in
-    /// `all_frame_paths` order (bytewise by file name).
+    /// In rail order when a capture log covers every frame, in capture order
+    /// for a timed stack or singles, else bytewise by file name.
     pub frames: Vec<PathBuf>,
     pub signal: GroupSignal,
     pub first_time: Option<CaptureTime>,
     pub last_time: Option<CaptureTime>,
+    pub confidence: Confidence,
+    /// `None` unless the frames the camera marked share one sequence kind.
+    pub sequence: Option<GroupSequence>,
 }
 
-/// What [`propose`] proposes: an ordered list of named groups plus the
-/// threshold that produced the boundaries between them.
+impl Group {
+    /// The kind of capture the group holds.
+    pub fn kind_label(&self) -> &'static str {
+        match (self.signal, self.sequence) {
+            (GroupSignal::CameraComposite, _) => "in-camera stacked",
+            (GroupSignal::Singles, _) => "singles",
+            (_, Some(sequence)) => sequence.kind.label(),
+            (_, None) => "manual",
+        }
+    }
+
+    /// [`Self::kind_label`], with the shot numbers of a camera sequence where
+    /// the camera records them.
+    pub fn badge(&self) -> String {
+        let kind = self.kind_label();
+        let shots = match self.signal {
+            GroupSignal::CameraComposite | GroupSignal::Singles => None,
+            _ => self.sequence.and_then(|s| s.first.zip(s.last)),
+        };
+        match shots {
+            Some((first, last)) => format!("{kind} {first}-{last}"),
+            None => kind.to_string(),
+        }
+    }
+}
+
+impl CaptureInfo {
+    /// An exposure time as cameras write it: `1/250 s`, `0.4 s`, `30 s`.
+    pub fn shutter_text(seconds: f32) -> String {
+        let denominator = seconds.recip();
+        if seconds > 0.0
+            && seconds <= 0.5
+            && (denominator - denominator.round()).abs() < 0.01 * denominator
+        {
+            format!("1/{} s", denominator.round())
+        } else {
+            format!("{} s", (seconds * 10.0).round() / 10.0)
+        }
+    }
+
+    /// A focus distance: `0.42 m`, or `inf`.
+    pub fn focus_text(metres: f32) -> String {
+        if metres.is_infinite() {
+            "inf".to_string()
+        } else {
+            format!("{metres:.2} m")
+        }
+    }
+}
+
+/// A cut between two frames of one directory, and the rule that made it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Boundary {
+    /// The last frame ahead of the cut.
+    pub after: PathBuf,
+    /// The first frame behind the cut.
+    pub next: PathBuf,
+    pub reason: SplitReason,
+}
+
+/// The rule that separates two neighbouring frames and the values that fired
+/// it: `before` from the frame ahead of the cut, `after` from the one behind.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SplitReason {
+    /// The camera started another sequence. `before` is `None` when the frame
+    /// ahead belongs to none.
+    CameraSequence {
+        before: Option<SequenceMark>,
+        after: SequenceMark,
+    },
+    /// Another body, lens or focal length.
+    Device(DeviceChange),
+    /// Another aperture, or ISO or exposure time more than 1 EV apart.
+    Exposure(ExposureChange),
+    /// The focus distance jumped back against the stack's direction.
+    FocusReset { before_m: f32, after_m: f32 },
+    /// The camera's file numbering is not consecutive.
+    FileNumber { before: u32, after: u32 },
+    /// A pause far longer than the pace of the frames around it.
+    Rhythm { gap: Duration, pace: Duration },
+    /// A pause longer than [`GROUP_GAP`].
+    Cap { gap: Duration },
+}
+
+/// The rule and the values that fired it, as one line of English.
+impl fmt::Display for SplitReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SplitReason::CameraSequence { before, after } => {
+                let kind = after.kind.label();
+                match before {
+                    Some(before) if before.kind != after.kind => {
+                        write!(f, "{} -> {kind}", before.kind.label())
+                    }
+                    _ => match after.index {
+                        Some(shot) => write!(f, "new {kind} (shot {shot})"),
+                        None => write!(f, "new {kind}"),
+                    },
+                }
+            }
+            SplitReason::Device(DeviceChange::Body { before, after }) => {
+                // Many models repeat the make.
+                let name = |body: &BodyId| {
+                    if body.model.starts_with(&body.make) {
+                        body.model.clone()
+                    } else {
+                        format!("{} {}", body.make, body.model).trim().to_string()
+                    }
+                };
+                let (mut a, mut b) = (name(before), name(after));
+                // Two bodies of one model differ only by serial number.
+                if a == b {
+                    for (text, body) in [(&mut a, before), (&mut b, after)] {
+                        if let Some(serial) = &body.serial {
+                            *text = format!("{text} #{serial}");
+                        }
+                    }
+                }
+                write!(f, "body {a} -> {b}")
+            }
+            SplitReason::Device(DeviceChange::Lens { before, after }) => {
+                write!(f, "lens {before} -> {after}")
+            }
+            SplitReason::Device(DeviceChange::FocalLength {
+                before_mm,
+                after_mm,
+            }) => write!(f, "focal length {before_mm} mm -> {after_mm} mm"),
+            SplitReason::Exposure(ExposureChange::Aperture { before, after }) => {
+                write!(f, "aperture f/{before} -> f/{after}")
+            }
+            SplitReason::Exposure(ExposureChange::Iso { before, after }) => {
+                write!(f, "ISO {before} -> {after}")
+            }
+            SplitReason::Exposure(ExposureChange::ExposureTime { before_s, after_s }) => write!(
+                f,
+                "shutter {} -> {}",
+                CaptureInfo::shutter_text(*before_s),
+                CaptureInfo::shutter_text(*after_s)
+            ),
+            SplitReason::FocusReset { before_m, after_m } => write!(
+                f,
+                "focus {} -> {} (reset)",
+                CaptureInfo::focus_text(*before_m),
+                CaptureInfo::focus_text(*after_m)
+            ),
+            SplitReason::FileNumber { before, after } => {
+                write!(f, "file number {before:04} -> {after:04}")
+            }
+            SplitReason::Rhythm { gap, pace } => write!(
+                f,
+                "{:.1} s pause after {:.2} s pace",
+                gap.as_secs_f64(),
+                pace.as_secs_f64()
+            ),
+            SplitReason::Cap { gap } => write!(
+                f,
+                "over {} s ({} s pause)",
+                GROUP_GAP.as_secs(),
+                gap.as_millis().div_ceil(1_000)
+            ),
+        }
+    }
+}
+
+/// What differs about the camera across a [`SplitReason::Device`] cut.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeviceChange {
+    Body { before: BodyId, after: BodyId },
+    Lens { before: String, after: String },
+    FocalLength { before_mm: f32, after_mm: f32 },
+}
+
+/// What differs about the exposure across a [`SplitReason::Exposure`] cut.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExposureChange {
+    Aperture { before: f32, after: f32 },
+    Iso { before: u32, after: u32 },
+    ExposureTime { before_s: f32, after_s: f32 },
+}
+
+/// What [`propose`] proposes: an ordered list of named groups plus the cuts
+/// between them.
 #[derive(Debug, Clone)]
 pub struct Proposal {
     pub root: PathBuf,
@@ -174,6 +420,11 @@ pub struct Proposal {
     /// one, so a caller can show per-frame times without reading a header
     /// again.
     pub capture_times: HashMap<PathBuf, Option<CaptureTime>>,
+    /// Every cut the neighbour rules made, in proposal order.
+    pub boundaries: Vec<Boundary>,
+    /// The capture signals of every proposed frame, without the MakerNote
+    /// bytes, so a caller never reads a header again.
+    pub infos: HashMap<PathBuf, CaptureInfo>,
 }
 
 /// Propose a grouping of every frame under `root`.
@@ -187,12 +438,10 @@ pub struct Proposal {
 /// holding a `frames/` subdirectory to that subdirectory, so the committed
 /// fixture layout proposes one group for `fixtures/mantis-512`, not two.
 ///
-/// Within one directory, frames are ordered by `(epoch_seconds, file_name)`
-/// to find the boundaries -- the file-name tiebreak is load-bearing, since
-/// most real intra-stack gaps are 0 s at second resolution and a sort keyed
-/// on time alone would leave the order of most frames to the sort's tie
-/// behaviour -- and then re-sorted by file name inside each group, restoring
-/// exactly `all_frame_paths`' own order.
+/// Within one directory, timed frames are ordered by
+/// `(second, sub-millisecond, file number, file name)`, and each group keeps
+/// that order, so a file counter rolling over from 9999 to 0001 stays in
+/// shooting order.
 ///
 /// A frame whose capture time is absent, unparseable or whose header cannot
 /// be read at all is **untimed**: it groups by directory instead, and says
@@ -222,72 +471,55 @@ pub fn propose_with_progress(
     let mut groups = Vec::new();
     let mut time_signal_available = false;
     let mut capture_times = HashMap::new();
+    let mut boundaries = Vec::new();
+    let mut infos = HashMap::new();
     for (dir, frames) in dirs {
-        let has_raw = frames
-            .iter()
-            .any(|path| has_extension(path, RAW_EXTENSIONS));
-        let has_tiff = frames
-            .iter()
-            .any(|path| !has_extension(path, RAW_EXTENSIONS));
-        let partitions: Vec<(bool, Vec<PathBuf>)> = if has_raw && has_tiff {
-            vec![
-                (
-                    true,
-                    frames
-                        .iter()
-                        .filter(|path| has_extension(path, RAW_EXTENSIONS))
-                        .cloned()
-                        .collect(),
-                ),
-                (
-                    false,
-                    frames
-                        .iter()
-                        .filter(|path| !has_extension(path, RAW_EXTENSIONS))
-                        .cloned()
-                        .collect(),
-                ),
-            ]
-        } else {
-            vec![(has_raw, frames)]
-        };
-        for (raw, frames) in partitions {
-            let timed: Vec<Option<CaptureTime>> = frames
+        let partitions: Vec<(&str, Vec<PathBuf>)> = ["RAW", "JPEG", "TIFF"]
+            .into_iter()
+            .map(|kind| {
+                let of_kind = frames.iter().filter(|path| format_name(path) == kind);
+                (kind, of_kind.cloned().collect::<Vec<_>>())
+            })
+            .filter(|(_, frames)| !frames.is_empty())
+            .collect();
+        let mixed = partitions.len() > 1;
+        for (kind, frames) in partitions {
+            let read: Vec<CaptureInfo> = frames
                 .iter()
                 .map(|p| {
-                    let time = capture_time(p);
+                    let mut info = capture_info(p);
+                    info.maker_note = None;
                     frames_read += 1;
                     progress(frames_read, frame_total);
-                    time
+                    info
                 })
                 .collect();
+            let timed: Vec<Option<CaptureTime>> =
+                read.iter().map(|info| info.time.clone()).collect();
             if timed.iter().any(Option::is_some) {
                 time_signal_available = true;
             }
             capture_times.extend(frames.iter().cloned().zip(timed.iter().cloned()));
+            infos.extend(frames.iter().cloned().zip(read.iter().cloned()));
             if let Some(ordered) = capture_log::rail_order(&frames) {
+                let (first_time, last_time) = time_span(read.iter());
                 groups.push(Group {
                     name: String::new(),
                     dir: dir.clone(),
                     frames: ordered,
                     signal: GroupSignal::CaptureLog,
-                    first_time: timed
-                        .iter()
-                        .flatten()
-                        .min_by_key(|t| t.epoch_seconds)
-                        .cloned(),
-                    last_time: timed
-                        .iter()
-                        .flatten()
-                        .max_by_key(|t| t.epoch_seconds)
-                        .cloned(),
+                    first_time,
+                    last_time,
+                    confidence: Confidence::Confident,
+                    sequence: None,
                 });
                 continue;
             }
-            let mut partition_groups = group_one_directory(&dir, &frames, &timed);
-            if has_raw && has_tiff {
+            let (mut partition_groups, cuts) = group_one_directory(&dir, &frames, &read);
+            boundaries.extend(cuts);
+            if mixed {
                 for group in &mut partition_groups {
-                    group.signal = group.signal.with_format(raw);
+                    group.signal = group.signal.with_format(kind);
                 }
             }
             groups.extend(partition_groups);
@@ -309,6 +541,8 @@ pub fn propose_with_progress(
         time_signal_available,
         skipped,
         capture_times,
+        boundaries,
+        infos,
     })
 }
 
@@ -326,6 +560,8 @@ pub fn one_group(dir: &Path, frames: Vec<PathBuf>) -> Group {
         signal: GroupSignal::Directory,
         first_time: None,
         last_time: None,
+        confidence: Confidence::Confident,
+        sequence: None,
     };
     assign_names(std::slice::from_mut(&mut group));
     group
@@ -404,31 +640,21 @@ fn collect_frame_dirs(
 /// validator, and the run over that group reports the real error when it
 /// opens the stack.
 pub fn capture_time(path: &Path) -> Option<CaptureTime> {
-    if has_extension(path, RAW_EXTENSIONS) {
-        return RawStack::open_files(&[path.to_path_buf()])
-            .ok()?
-            .metadata(0)?
-            .capture_time_original
-            .as_deref()
-            .and_then(parse_exif_datetime);
-    }
-    if has_extension(path, JPEG_EXTENSIONS) {
-        // The metadata reader lists an IFD0 `DateTimeOriginal` ahead of the
-        // EXIF sub-IFD's, so the first entry is the one a TIFF header picks.
-        let metadata = read_source_metadata(path);
-        let entry = metadata
-            .exif
-            .iter()
-            .find(|entry| entry.tag == TAG_DATE_TIME_ORIGINAL)?;
-        let text = entry.value.split(|&byte| byte == 0).next()?;
-        return parse_exif_datetime(std::str::from_utf8(text).ok()?);
-    }
-    let header = TiffHeader::open(path).ok()?;
-    parse_exif_datetime(header.date_time_original.as_deref()?)
+    capture_info(path).time
 }
 
-/// Strict `"YYYY:MM:DD HH:MM:SS"` -- the exact 19-byte form the reference
-/// frames carry -- to seconds since the Unix epoch, `None` on any deviation.
+/// `SubSecTimeOriginal`, the decimal fraction of a second, as milliseconds:
+/// its first three digits. `None` for anything but digits and trailing spaces.
+pub(crate) fn parse_sub_seconds(text: &str) -> Option<u16> {
+    let digits = text.trim_end_matches(' ');
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    format!("{digits:0<3}")[..3].parse().ok()
+}
+
+/// Strict `"YYYY:MM:DD HH:MM:SS"` -- the 19-byte EXIF form -- to seconds since
+/// the Unix epoch, `None` on any deviation.
 ///
 /// No date crate: the only operation the rule needs is a difference in
 /// seconds, and `None` is already a first-class outcome. Timestamps are compared as
@@ -465,6 +691,7 @@ pub fn parse_exif_datetime(text: &str) -> Option<CaptureTime> {
     Some(CaptureTime {
         epoch_seconds: days * 86_400 + hour * 3_600 + minute * 60 + second,
         text: text.to_string(),
+        sub_millis: None,
     })
 }
 
@@ -480,96 +707,318 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// One directory's frames, cut into groups by the gap rule. Names are left
-/// empty here and assigned across the whole proposal by [`assign_names`],
-/// which is the only place that can see a collision.
+/// One directory's frames of one format: the stacks the neighbour rules cut,
+/// then the composites, the singles and the untimed frames; with it the cuts.
+/// Names are left empty here and assigned across the whole proposal by
+/// [`assign_names`], which is the only place that can see a collision.
 fn group_one_directory(
     dir: &Path,
     frames: &[PathBuf],
-    times: &[Option<CaptureTime>],
-) -> Vec<Group> {
-    let mut timed: Vec<(&PathBuf, &CaptureTime)> = frames
+    infos: &[CaptureInfo],
+) -> (Vec<Group>, Vec<Boundary>) {
+    // Composites leave ahead of the neighbour rules, which therefore never see
+    // them.
+    let (composites, rest): (Members, Members) = frames
         .iter()
-        .zip(times)
-        .filter_map(|(p, t)| t.as_ref().map(|t| (p, t)))
-        .collect();
-    let untimed: Vec<PathBuf> = frames
-        .iter()
-        .zip(times)
-        .filter(|(_, t)| t.is_none())
-        .map(|(p, _)| p.clone())
-        .collect();
+        .zip(infos)
+        .partition(|(_, info)| info.composite);
+    let (timed, mut untimed): (Members, Members) =
+        rest.into_iter().partition(|(_, info)| info.time.is_some());
 
-    if timed.is_empty() {
-        return vec![Group {
+    let group = |members: &[Member], signal, confidence| {
+        let (first_time, last_time) = time_span(members.iter().map(|&(_, info)| info));
+        Group {
             name: String::new(),
             dir: dir.to_path_buf(),
-            frames: frames.to_vec(),
-            signal: GroupSignal::Directory,
-            first_time: None,
-            last_time: None,
-        }];
-    }
-
-    timed.sort_by(|a, b| {
-        a.1.epoch_seconds
-            .cmp(&b.1.epoch_seconds)
-            .then_with(|| a.0.file_name().cmp(&b.0.file_name()))
-    });
-
-    let gap = GROUP_GAP.as_secs() as i64;
-    let mut chunks: Vec<Vec<(&PathBuf, &CaptureTime)>> = vec![Vec::new()];
-    for (i, entry) in timed.iter().enumerate() {
-        if i > 0 {
-            let previous = timed[i - 1].1.epoch_seconds;
-            if entry.1.epoch_seconds - previous > gap {
-                chunks.push(Vec::new());
-            }
+            frames: members.iter().map(|&(path, _)| path.clone()).collect(),
+            signal,
+            first_time,
+            last_time,
+            confidence,
+            sequence: None,
         }
-        chunks
-            .last_mut()
-            .expect("chunks is never empty")
-            .push(*entry);
-    }
-
-    // Both signals agree exactly when the directory resolves to one group:
-    // one timed chunk and nothing untimed beside it.
-    let signal = if chunks.len() == 1 && untimed.is_empty() {
-        GroupSignal::Both
-    } else {
-        GroupSignal::CaptureTime
     };
 
-    let mut groups: Vec<Group> = chunks
-        .into_iter()
-        .map(|chunk| {
-            let first_time = chunk.first().map(|(_, t)| (*t).clone());
-            let last_time = chunk.last().map(|(_, t)| (*t).clone());
-            let mut frames: Vec<PathBuf> = chunk.into_iter().map(|(p, _)| p.clone()).collect();
-            frames.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-            Group {
-                name: String::new(),
-                dir: dir.to_path_buf(),
-                frames,
-                signal,
-                first_time,
-                last_time,
+    let mut groups = Vec::new();
+    let mut singles = Vec::new();
+    let mut boundaries = Vec::new();
+    if timed.is_empty() {
+        if !untimed.is_empty() {
+            let whole = std::mem::take(&mut untimed);
+            groups.push(group(&whole, GroupSignal::Directory, Confidence::Likely));
+        }
+    } else {
+        let (chunks, cuts) = split_timed(timed);
+        boundaries = cuts;
+        let split = chunks.len() > 1;
+        // Both signals agree exactly when the directory resolves to one stack:
+        // one timed chunk and nothing untimed beside it.
+        let signal = if !split && untimed.is_empty() {
+            GroupSignal::Both
+        } else {
+            GroupSignal::CaptureTime
+        };
+        for chunk in chunks {
+            if split && chunk.len() == 1 {
+                singles.extend(chunk);
+            } else {
+                let (sequence, confidence) = camera_record(&chunk);
+                groups.push(Group {
+                    sequence,
+                    ..group(&chunk, signal, confidence)
+                });
             }
-        })
-        .collect();
-
-    if !untimed.is_empty() {
-        groups.push(Group {
-            name: String::new(),
-            dir: dir.to_path_buf(),
-            frames: untimed,
-            signal: GroupSignal::Untimed,
-            first_time: None,
-            last_time: None,
-        });
+        }
     }
 
-    groups
+    for (members, signal, confidence) in [
+        (
+            composites,
+            GroupSignal::CameraComposite,
+            Confidence::Confident,
+        ),
+        (singles, GroupSignal::Singles, Confidence::Likely),
+        (untimed, GroupSignal::Untimed, Confidence::Unsure),
+    ] {
+        if !members.is_empty() {
+            groups.push(group(&members, signal, confidence));
+        }
+    }
+
+    (groups, boundaries)
+}
+
+/// The earliest and latest capture time among `infos`.
+fn time_span<'a>(
+    infos: impl Iterator<Item = &'a CaptureInfo> + Clone,
+) -> (Option<CaptureTime>, Option<CaptureTime>) {
+    let times = infos.filter_map(|info| info.time.as_ref());
+    let order = |time: &&CaptureTime| (time.epoch_seconds, time.sub_millis);
+    (
+        times.clone().min_by_key(order).cloned(),
+        times.max_by_key(order).cloned(),
+    )
+}
+
+/// The camera sequence of one stack's frames, and how sure its shot numbers
+/// make the stack: complete from 1, or a number skipped.
+fn camera_record(stack: &[Member]) -> (Option<GroupSequence>, Confidence) {
+    let marks: Vec<SequenceMark> = stack.iter().filter_map(|(_, info)| info.sequence).collect();
+    let mut shots: Vec<u32> = marks.iter().filter_map(|mark| mark.index).collect();
+    shots.sort_unstable();
+    let confidence = if shots.windows(2).any(|pair| pair[1] - pair[0] > 1) {
+        Confidence::Unsure
+    } else if shots.iter().copied().eq(1..=stack.len() as u32) {
+        Confidence::Confident
+    } else {
+        Confidence::Likely
+    };
+    let sequence = marks
+        .first()
+        .filter(|first| marks.iter().all(|mark| mark.kind == first.kind))
+        .map(|first| GroupSequence {
+            kind: first.kind,
+            first: shots.first().copied(),
+            last: shots.last().copied(),
+            total: first.total,
+        });
+    (sequence, confidence)
+}
+
+/// One frame of a partition and what its header says.
+type Member<'a> = (&'a PathBuf, &'a CaptureInfo);
+type Members<'a> = Vec<Member<'a>>;
+
+/// Timed frames of one partition, in capture order, cut into stacks.
+type Chunks<'a> = Vec<Members<'a>>;
+
+/// Sorts timed frames into capture order and runs the neighbour rules over
+/// every adjacent pair, returning the stacks and one [`Boundary`] per cut.
+fn split_timed(mut timed: Members) -> (Chunks, Vec<Boundary>) {
+    timed.sort_by_key(|&(path, info)| {
+        let time = time_of(info);
+        (
+            time.epoch_seconds,
+            time.sub_millis,
+            info.file_number,
+            path.file_name(),
+        )
+    });
+
+    let mut chunks = Vec::new();
+    let mut boundaries = Vec::new();
+    let mut start = 0;
+    for i in 1..timed.len() {
+        if let Some(reason) = split_reason(&timed, start, i) {
+            boundaries.push(Boundary {
+                after: timed[i - 1].0.clone(),
+                next: timed[i].0.clone(),
+                reason,
+            });
+            chunks.push(timed[start..i].to_vec());
+            start = i;
+        }
+    }
+    chunks.push(timed[start..].to_vec());
+    (chunks, boundaries)
+}
+
+fn time_of(info: &CaptureInfo) -> &CaptureTime {
+    info.time.as_ref().expect("only timed frames are split")
+}
+
+/// Whether frame `i` starts a new stack, the running one having begun at
+/// `start`. The rules are asked in order and the first answer wins; each
+/// abstains when a frame lacks the value it compares.
+fn split_reason(timed: &[(&PathBuf, &CaptureInfo)], start: usize, i: usize) -> Option<SplitReason> {
+    let (before, after) = (timed[i - 1].1, timed[i].1);
+    match camera_sequence(before.sequence, after.sequence) {
+        Sequence::Cut(reason) => return Some(reason),
+        Sequence::Join => return None,
+        Sequence::Abstain => {}
+    }
+    device_change(before, after)
+        .map(SplitReason::Device)
+        .or_else(|| exposure_change(before, after).map(SplitReason::Exposure))
+        .or_else(|| focus_reset(&timed[start..i], after))
+        .or_else(|| file_number_gap(before, after))
+        .or_else(|| rhythm_break(timed, start, i))
+        .or_else(|| {
+            let gap = Duration::from_millis(gap_ms(before, after).0);
+            (gap > GROUP_GAP).then_some(SplitReason::Cap { gap })
+        })
+}
+
+/// What the camera's own sequence marks say about a pair. `Join` is final:
+/// no later rule cuts two frames of one sequence.
+enum Sequence {
+    Cut(SplitReason),
+    Join,
+    Abstain,
+}
+
+fn camera_sequence(before: Option<SequenceMark>, after: Option<SequenceMark>) -> Sequence {
+    let Some(after) = after else {
+        return Sequence::Abstain;
+    };
+    let cut = Sequence::Cut(SplitReason::CameraSequence { before, after });
+    if after.index == Some(1) || before.is_some_and(|before| before.kind != after.kind) {
+        return cut;
+    }
+    match (before.and_then(|before| before.index), after.index) {
+        (Some(before), Some(after)) if after > before => Sequence::Join,
+        (Some(_), Some(_)) => cut,
+        _ => Sequence::Abstain,
+    }
+}
+
+fn device_change(before: &CaptureInfo, after: &CaptureInfo) -> Option<DeviceChange> {
+    // An empty make or model is one the frame does not name.
+    let differ = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
+    if let (Some(a), Some(b)) = (&before.body, &after.body)
+        && (differ(&a.make, &b.make)
+            || differ(&a.model, &b.model)
+            || a.serial
+                .as_ref()
+                .zip(b.serial.as_ref())
+                .is_some_and(|(a, b)| a != b))
+    {
+        return Some(DeviceChange::Body {
+            before: a.clone(),
+            after: b.clone(),
+        });
+    }
+    if let (Some(a), Some(b)) = (&before.lens, &after.lens)
+        && a != b
+    {
+        return Some(DeviceChange::Lens {
+            before: a.clone(),
+            after: b.clone(),
+        });
+    }
+    let (before_mm, after_mm) = before.focal_length.zip(after.focal_length)?;
+    (before_mm != after_mm).then_some(DeviceChange::FocalLength {
+        before_mm,
+        after_mm,
+    })
+}
+
+fn exposure_change(before: &CaptureInfo, after: &CaptureInfo) -> Option<ExposureChange> {
+    // The margin keeps a ratio of exactly 2 from rounding above it. Zero is
+    // no reading.
+    let over_one_ev = |a: f64, b: f64| a.min(b) > 0.0 && a.max(b) > a.min(b) * 2.0001;
+    if let Some((before, after)) = before.f_number.zip(after.f_number)
+        && before != after
+    {
+        return Some(ExposureChange::Aperture { before, after });
+    }
+    if let Some((before, after)) = before.iso.zip(after.iso)
+        && over_one_ev(before.into(), after.into())
+    {
+        return Some(ExposureChange::Iso { before, after });
+    }
+    let (before_s, after_s) = before.exposure_s.zip(after.exposure_s)?;
+    over_one_ev(before_s.into(), after_s.into())
+        .then_some(ExposureChange::ExposureTime { before_s, after_s })
+}
+
+/// A focus step opposite to the direction the running stack has taken. Equal
+/// readings neither set nor break the direction.
+fn focus_reset(stack: &[(&PathBuf, &CaptureInfo)], after: &CaptureInfo) -> Option<SplitReason> {
+    let step = |a: f32, b: f32| a.partial_cmp(&b).filter(|order| order.is_ne());
+    let before_m = stack.last()?.1.focus_distance_m?;
+    let after_m = after.focus_distance_m?;
+    let next = step(before_m, after_m)?;
+    let mut readings = stack.iter().filter_map(|(_, info)| info.focus_distance_m);
+    let first = readings.next()?;
+    let direction = readings.find_map(|reading| step(first, reading))?;
+    (next != direction).then_some(SplitReason::FocusReset { before_m, after_m })
+}
+
+/// File numbers are four digits, so 9999 is followed by 0001, or by 0000
+/// where they are the tail of a longer counter.
+fn file_number_gap(before: &CaptureInfo, after: &CaptureInfo) -> Option<SplitReason> {
+    let (before, after) = before.file_number.zip(after.file_number)?;
+    let consecutive = after == before || after == before + 1 || (before == 9999 && after <= 1);
+    (!consecutive).then_some(SplitReason::FileNumber { before, after })
+}
+
+/// Milliseconds between two frames, and the shortest pause rhythm may cut at.
+/// Sub-seconds count only when both frames carry them.
+fn gap_ms(before: &CaptureInfo, after: &CaptureInfo) -> (u64, u64) {
+    let (before, after) = (time_of(before), time_of(after));
+    let seconds = (after.epoch_seconds - before.epoch_seconds) * 1_000;
+    match (before.sub_millis, after.sub_millis) {
+        (Some(a), Some(b)) => (
+            (seconds + i64::from(b) - i64::from(a)).unsigned_abs(),
+            1_500,
+        ),
+        _ => (seconds.unsigned_abs(), 3_000),
+    }
+}
+
+/// A gap above both the floor and eight times the pace: the median of the
+/// running stack's last five gaps or, while it holds one frame, of the five
+/// that follow the judged one.
+fn rhythm_break(timed: &[(&PathBuf, &CaptureInfo)], start: usize, i: usize) -> Option<SplitReason> {
+    const PACE_GAPS: usize = 5;
+    let around = if i - start > 1 {
+        &timed[start.max(i.saturating_sub(PACE_GAPS + 1))..i]
+    } else {
+        &timed[i..timed.len().min(i + PACE_GAPS + 1)]
+    };
+    let mut gaps: Vec<u64> = around
+        .windows(2)
+        .map(|pair| gap_ms(pair[0].1, pair[1].1).0)
+        .collect();
+    gaps.sort_unstable();
+    // Twice the median, so the mean of two middle gaps stays exact.
+    let doubled = gaps.get(gaps.len().checked_sub(1)? / 2)? + gaps.get(gaps.len() / 2)?;
+    let (gap, floor) = gap_ms(timed[i - 1].1, timed[i].1);
+    (2 * gap > (2 * floor).max(8 * doubled)).then_some(SplitReason::Rhythm {
+        gap: Duration::from_millis(gap),
+        pace: Duration::from_micros(doubled * 500),
+    })
 }
 
 /// Names every group, then disambiguates, in three ordered rules: a
@@ -713,27 +1162,622 @@ mod tests {
         assert_eq!(parse_exif_datetime("2026:13:29 18:42:41"), None);
     }
 
-    /// The `(epoch_seconds, file_name)` sort key's second component is
-    /// load-bearing: 58 of the reference stack's 60 inter-frame gaps are
-    /// exactly 0 s, so a key on time alone would leave the order of most
-    /// frames to the sort's tie behaviour.
+    use crate::io::SequenceKind::{self, Burst, FocusBracket};
+
     #[test]
-    fn frames_with_identical_times_order_by_file_name() {
-        let dir = Path::new("/card");
-        let frames: Vec<PathBuf> = ["c.tif", "a.tif", "b.tif"]
-            .iter()
-            .map(|n| dir.join(n))
+    fn kind_label_is_the_badge_without_shot_numbers() {
+        use GroupSignal::*;
+
+        let signals = [
+            Directory,
+            CaptureTime,
+            Both,
+            Untimed,
+            RawDirectory,
+            RawCaptureTime,
+            RawBoth,
+            RawUntimed,
+            TiffDirectory,
+            TiffCaptureTime,
+            TiffBoth,
+            TiffUntimed,
+            CaptureLog,
+            CameraComposite,
+            Singles,
+            GroupsFile,
+        ];
+        let sequences = [
+            (None, "manual"),
+            (Some(FocusBracket), "focus bracket"),
+            (Some(Burst), "burst"),
+            (Some(SequenceKind::ProCapture), "Pro Capture"),
+            (Some(SequenceKind::ExposureBracket), "exposure bracket"),
+        ];
+        for signal in signals {
+            for (kind, word) in sequences {
+                for shots in [None, Some((2, 9))] {
+                    let group = Group {
+                        name: String::new(),
+                        dir: PathBuf::new(),
+                        frames: Vec::new(),
+                        signal,
+                        first_time: None,
+                        last_time: None,
+                        confidence: Confidence::Likely,
+                        sequence: kind.map(|kind| GroupSequence {
+                            kind,
+                            first: shots.map(|(first, _)| first),
+                            last: shots.map(|(_, last)| last),
+                            total: None,
+                        }),
+                    };
+                    let (label, numbered) = match signal {
+                        CameraComposite => ("in-camera stacked", false),
+                        Singles => ("singles", false),
+                        _ => (word, kind.is_some() && shots.is_some()),
+                    };
+                    let case = format!("{signal:?} {kind:?} {shots:?}");
+                    assert_eq!(group.kind_label(), label, "{case}");
+                    let badge = if numbered {
+                        format!("{label} 2-9")
+                    } else {
+                        label.to_string()
+                    };
+                    assert_eq!(group.badge(), badge, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_reason_text_names_each_rule_and_both_values() {
+        let mark = |kind, index| SequenceMark {
+            kind,
+            index: Some(index),
+            total: None,
+        };
+        let body = |model: &str, serial: &str| BodyId {
+            make: "Acme".to_string(),
+            model: model.to_string(),
+            serial: Some(serial.to_string()),
+        };
+        let sequence = |before, after| SplitReason::CameraSequence { before, after };
+        let device = SplitReason::Device;
+        let exposure = SplitReason::Exposure;
+        for (reason, text) in [
+            (
+                sequence(None, mark(FocusBracket, 1)),
+                "new focus bracket (shot 1)",
+            ),
+            (
+                sequence(Some(mark(FocusBracket, 9)), mark(FocusBracket, 4)),
+                "new focus bracket (shot 4)",
+            ),
+            (
+                sequence(Some(mark(Burst, 7)), mark(SequenceKind::ProCapture, 1)),
+                "burst -> Pro Capture",
+            ),
+            (
+                sequence(
+                    Some(mark(SequenceKind::ExposureBracket, 3)),
+                    mark(FocusBracket, 1),
+                ),
+                "exposure bracket -> focus bracket",
+            ),
+            (
+                device(DeviceChange::Body {
+                    before: body("One", "11"),
+                    after: body("Two", "22"),
+                }),
+                "body Acme One -> Acme Two",
+            ),
+            (
+                device(DeviceChange::Body {
+                    before: body("One", "11"),
+                    after: body("One", "22"),
+                }),
+                "body Acme One #11 -> Acme One #22",
+            ),
+            (
+                device(DeviceChange::Lens {
+                    before: "35mm F2".to_string(),
+                    after: "105mm F4".to_string(),
+                }),
+                "lens 35mm F2 -> 105mm F4",
+            ),
+            (
+                device(DeviceChange::FocalLength {
+                    before_mm: 12.5,
+                    after_mm: 150.0,
+                }),
+                "focal length 12.5 mm -> 150 mm",
+            ),
+            (
+                exposure(ExposureChange::Aperture {
+                    before: 1.8,
+                    after: 11.0,
+                }),
+                "aperture f/1.8 -> f/11",
+            ),
+            (
+                exposure(ExposureChange::Iso {
+                    before: 64,
+                    after: 1600,
+                }),
+                "ISO 64 -> 1600",
+            ),
+            (
+                exposure(ExposureChange::ExposureTime {
+                    before_s: 1.0 / 3.0,
+                    after_s: 1.0 / 2000.0,
+                }),
+                "shutter 1/3 s -> 1/2000 s",
+            ),
+            (
+                exposure(ExposureChange::ExposureTime {
+                    before_s: 0.4,
+                    after_s: 2.5,
+                }),
+                "shutter 0.4 s -> 2.5 s",
+            ),
+            (
+                SplitReason::FocusReset {
+                    before_m: f32::INFINITY,
+                    after_m: 0.254,
+                },
+                "focus inf -> 0.25 m (reset)",
+            ),
+            (
+                SplitReason::FileNumber {
+                    before: 7,
+                    after: 4321,
+                },
+                "file number 0007 -> 4321",
+            ),
+            (rhythm(7_500, 250), "7.5 s pause after 0.25 s pace"),
+            (
+                SplitReason::Cap {
+                    gap: Duration::from_secs(95),
+                },
+                "over 60 s (95 s pause)",
+            ),
+        ] {
+            assert_eq!(reason.to_string(), text, "{reason:?}");
+        }
+    }
+
+    /// A frame shot `seconds` after the epoch, without sub-seconds.
+    fn whole(seconds: i64) -> CaptureInfo {
+        CaptureInfo {
+            time: Some(CaptureTime {
+                epoch_seconds: seconds,
+                text: String::new(),
+                sub_millis: None,
+            }),
+            ..CaptureInfo::default()
+        }
+    }
+
+    /// A frame shot `millis` after the epoch, carrying sub-seconds.
+    fn precise(millis: i64) -> CaptureInfo {
+        let mut info = whole(millis / 1_000);
+        info.time.as_mut().expect("`whole` sets a time").sub_millis = Some((millis % 1_000) as u16);
+        info
+    }
+
+    fn marked(
+        mut info: CaptureInfo,
+        kind: SequenceKind,
+        index: impl Into<Option<u32>>,
+    ) -> CaptureInfo {
+        info.sequence = Some(SequenceMark {
+            kind,
+            index: index.into(),
+            total: None,
+        });
+        info
+    }
+
+    fn numbered(mut info: CaptureInfo, number: u32) -> CaptureInfo {
+        info.file_number = Some(number);
+        info
+    }
+
+    /// Every cut over `infos`, as the position of the frame it falls after.
+    /// Names ascend with position.
+    fn cuts(infos: &[CaptureInfo]) -> Vec<(usize, SplitReason)> {
+        let paths: Vec<PathBuf> = (0..infos.len())
+            .map(|i| PathBuf::from(format!("{i:03}")))
             .collect();
-        let same = parse_exif_datetime("2026:08:29 18:42:41");
-        let times = vec![same.clone(), same.clone(), same];
-        let groups = group_one_directory(dir, &frames, &times);
-        assert_eq!(groups.len(), 1);
-        let names: Vec<String> = groups[0]
-            .frames
+        let (chunks, boundaries) = split_timed(paths.iter().zip(infos).collect());
+        assert_eq!(chunks.len(), boundaries.len() + 1, "one boundary per cut");
+        assert_eq!(chunks.concat().len(), infos.len(), "no frame is lost");
+        boundaries
+            .into_iter()
+            .map(|boundary| {
+                let after = paths.iter().position(|p| *p == boundary.after);
+                (after.expect("a boundary names a frame"), boundary.reason)
+            })
+            .collect()
+    }
+
+    fn rhythm(gap_ms: u64, pace_ms: u64) -> SplitReason {
+        SplitReason::Rhythm {
+            gap: Duration::from_millis(gap_ms),
+            pace: Duration::from_millis(pace_ms),
+        }
+    }
+
+    #[test]
+    fn capture_order_sorts_by_second_sub_ms_file_number_then_name() {
+        let frames = [
+            ("a", whole(11)),
+            ("b", numbered(precise(10_500), 2)),
+            ("e", numbered(precise(10_200), 9)),
+            ("d", numbered(precise(10_500), 1)),
+            ("c", numbered(precise(10_500), 1)),
+            ("g", whole(10)),
+            ("f", whole(10)),
+        ];
+        let paths: Vec<PathBuf> = frames.iter().map(|(n, _)| PathBuf::from(n)).collect();
+        let infos = frames.iter().map(|(_, info)| info);
+        let (chunks, _) = split_timed(paths.iter().zip(infos).collect());
+        let order: Vec<&str> = chunks
+            .concat()
             .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .map(|(p, _)| p.to_str().expect("ASCII names"))
             .collect();
-        assert_eq!(names, vec!["a.tif", "b.tif", "c.tif"]);
+        assert_eq!(order, ["f", "g", "e", "c", "d", "b", "a"]);
+    }
+
+    #[test]
+    fn camera_sequence_cuts_on_restart_and_kind_change() {
+        let mark = |kind, index| SequenceMark {
+            kind,
+            index: Some(index),
+            total: None,
+        };
+        let sequence = |before, after| SplitReason::CameraSequence { before, after };
+
+        // Two brackets within one second: name order keeps the shooting order.
+        let brackets: Vec<CaptureInfo> = (1..=15)
+            .chain(1..=15)
+            .map(|i| marked(whole(100), FocusBracket, i))
+            .collect();
+        assert_eq!(
+            cuts(&brackets),
+            [(
+                14,
+                sequence(Some(mark(FocusBracket, 15)), mark(FocusBracket, 1))
+            )]
+        );
+
+        let kind = [
+            marked(whole(0), Burst, 3),
+            marked(whole(1), FocusBracket, 4),
+        ];
+        assert_eq!(
+            cuts(&kind),
+            [(0, sequence(Some(mark(Burst, 3)), mark(FocusBracket, 4)))]
+        );
+
+        let first_shot = [whole(0), marked(whole(1), FocusBracket, 1)];
+        assert_eq!(
+            cuts(&first_shot),
+            [(0, sequence(None, mark(FocusBracket, 1)))]
+        );
+
+        for index in [5, 4] {
+            let back = [
+                marked(whole(0), FocusBracket, 5),
+                marked(whole(1), FocusBracket, index),
+            ];
+            let expected = sequence(Some(mark(FocusBracket, 5)), mark(FocusBracket, index));
+            assert_eq!(cuts(&back), [(0, expected)], "shot {index} after shot 5");
+        }
+
+        // A frame without a mark next to a marked one is no change of kind.
+        let unmarked = [
+            marked(whole(0), FocusBracket, 2),
+            whole(1),
+            marked(whole(2), FocusBracket, 4),
+        ];
+        assert_eq!(cuts(&unmarked), []);
+    }
+
+    #[test]
+    fn a_mark_without_shot_number_never_joins() {
+        let run =
+            |from: i64, kind| (0..4).map(move |i| marked(precise(from + i * 200), kind, None));
+        let same_kind: Vec<_> = run(0, FocusBracket)
+            .chain(run(5_600, FocusBracket))
+            .collect();
+        assert_eq!(cuts(&same_kind), [(3, rhythm(5_000, 200))]);
+
+        let kinds: Vec<_> = run(0, FocusBracket).chain(run(800, Burst)).collect();
+        let found = cuts(&kinds);
+        assert!(
+            matches!(found[..], [(3, SplitReason::CameraSequence { .. })]),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn one_camera_sequence_is_never_cut_by_a_pause() {
+        let bracket: Vec<_> = (1..=12)
+            .map(|i| {
+                let pause = if i > 6 { 90 } else { 0 };
+                marked(whole(i64::from(i) + pause), FocusBracket, i)
+            })
+            .collect();
+        assert_eq!(cuts(&bracket), []);
+    }
+
+    #[test]
+    fn a_forward_index_jump_joins() {
+        // Shot 7 is missing, from the sequence and from the file numbers, and
+        // a pause falls in its place.
+        let bracket: Vec<_> = (1..=6)
+            .chain(8..=15)
+            .map(|i| {
+                let pause = if i > 6 { 90 } else { 0 };
+                let info = marked(whole(i64::from(i) + pause), FocusBracket, i);
+                numbered(info, 100 + i)
+            })
+            .collect();
+        assert_eq!(cuts(&bracket), []);
+    }
+
+    #[test]
+    fn device_and_exposure_changes_cut_at_their_limits() {
+        let base = || CaptureInfo {
+            body: Some(BodyId {
+                make: "OM".into(),
+                model: "OM-1".into(),
+                serial: Some("1".into()),
+            }),
+            lens: Some("60mm Macro".into()),
+            focal_length: Some(60.0),
+            f_number: Some(4.0),
+            exposure_s: Some(1.0 / 100.0),
+            iso: Some(200),
+            ..whole(0)
+        };
+        let reason = |change: &dyn Fn(&mut CaptureInfo)| {
+            let mut after = base();
+            change(&mut after);
+            cuts(&[base(), after]).pop().map(|(_, reason)| reason)
+        };
+        let body = base().body.expect("the base frame has a body");
+
+        for change in [
+            |b: &mut BodyId| b.make = "Canon".into(),
+            |b: &mut BodyId| b.model = "OM-5".into(),
+            |b: &mut BodyId| b.serial = Some("2".into()),
+        ] {
+            let mut other = body.clone();
+            change(&mut other);
+            assert_eq!(
+                reason(&|i| i.body = Some(other.clone())),
+                Some(SplitReason::Device(DeviceChange::Body {
+                    before: body.clone(),
+                    after: other.clone(),
+                }))
+            );
+        }
+        let unnumbered = BodyId {
+            serial: None,
+            ..body.clone()
+        };
+        assert_eq!(reason(&|i| i.body = Some(unnumbered.clone())), None);
+        assert_eq!(
+            reason(&|i| i.lens = Some("90mm Macro".into())),
+            Some(SplitReason::Device(DeviceChange::Lens {
+                before: "60mm Macro".into(),
+                after: "90mm Macro".into(),
+            }))
+        );
+        assert_eq!(
+            reason(&|i| i.focal_length = Some(61.0)),
+            Some(SplitReason::Device(DeviceChange::FocalLength {
+                before_mm: 60.0,
+                after_mm: 61.0,
+            }))
+        );
+        assert_eq!(
+            reason(&|i| i.f_number = Some(8.0)),
+            Some(SplitReason::Exposure(ExposureChange::Aperture {
+                before: 4.0,
+                after: 8.0,
+            }))
+        );
+        for iso in [100, 400] {
+            assert_eq!(reason(&|i| i.iso = Some(iso)), None, "ISO {iso} is 1 EV");
+        }
+        for iso in [99, 401] {
+            assert_eq!(
+                reason(&|i| i.iso = Some(iso)),
+                Some(SplitReason::Exposure(ExposureChange::Iso {
+                    before: 200,
+                    after: iso,
+                }))
+            );
+        }
+        for seconds in [1.0 / 50.0, 1.0 / 200.0] {
+            assert_eq!(reason(&|i| i.exposure_s = Some(seconds)), None);
+        }
+        assert_eq!(
+            reason(&|i| i.exposure_s = Some(1.0 / 49.0)),
+            Some(SplitReason::Exposure(ExposureChange::ExposureTime {
+                before_s: 1.0 / 100.0,
+                after_s: 1.0 / 49.0,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_focus_reset_cuts_once() {
+        let run = |distances: &[f32]| {
+            let infos: Vec<_> = distances
+                .iter()
+                .zip(0..)
+                .map(|(&m, i)| CaptureInfo {
+                    focus_distance_m: Some(m),
+                    ..whole(i)
+                })
+                .collect();
+            cuts(&infos)
+        };
+        let reset = |before_m, after_m| SplitReason::FocusReset { before_m, after_m };
+        assert_eq!(
+            run(&[0.20, 0.22, 0.24, 0.20, 0.22, 0.24]),
+            [(2, reset(0.24, 0.20))]
+        );
+        assert_eq!(run(&[0.20, 0.22, 0.24, 0.26]), []);
+        assert_eq!(run(&[0.24, 0.24, 0.22, 0.22, 0.20]), []);
+        assert_eq!(run(&[0.24, 0.24, 0.22, 0.23]), [(2, reset(0.22, 0.23))]);
+        assert_eq!(run(&[0.5, 2.0, f32::INFINITY, f32::INFINITY]), []);
+    }
+
+    #[test]
+    fn file_number_gap_cuts_but_rollover_does_not() {
+        let run = |numbers: &[u32]| {
+            let infos: Vec<_> = numbers
+                .iter()
+                .zip(0..)
+                .map(|(&n, i)| numbered(whole(i), n))
+                .collect();
+            cuts(&infos)
+        };
+        let number = |before, after| SplitReason::FileNumber { before, after };
+        assert_eq!(run(&[10, 11, 13, 14]), [(1, number(11, 13))]);
+        assert_eq!(run(&[40, 41, 7]), [(1, number(41, 7))]);
+        assert_eq!(run(&[9998, 9999, 1, 2]), []);
+        // Four digits of a longer counter pass through zero.
+        assert_eq!(run(&[9999, 0, 1]), []);
+    }
+
+    #[test]
+    fn rhythm_cuts_only_above_eight_times_the_pace_and_the_floor() {
+        let at = |times: &[i64]| cuts(&times.iter().map(|&t| precise(t)).collect::<Vec<_>>());
+
+        assert_eq!(
+            at(&[0, 50, 100, 150, 4_150, 4_200]),
+            [(3, rhythm(4_000, 50))]
+        );
+        assert_eq!(at(&[0, 8_000, 16_000, 24_000, 54_000, 62_000]), []);
+        // 8 x 500 ms.
+        assert_eq!(at(&[0, 500, 1_000, 5_000]), []);
+        assert_eq!(at(&[0, 500, 1_000, 5_001]), [(2, rhythm(4_001, 500))]);
+        // An even count takes the mean of the two middle gaps, 450 ms.
+        assert_eq!(at(&[0, 400, 900, 4_500]), []);
+        assert_eq!(at(&[0, 400, 900, 4_501]), [(2, rhythm(3_601, 450))]);
+        // Only the last five gaps set the pace: six slow ones come before.
+        assert_eq!(
+            at(&[
+                0, 9_000, 18_000, 27_000, 36_000, 45_000, 54_000, 54_100, 54_200, 54_300, 54_400,
+                54_500, 56_001
+            ]),
+            [(11, rhythm(1_501, 100))]
+        );
+        // The floor with sub-seconds.
+        assert_eq!(at(&[0, 50, 1_550]), []);
+        assert_eq!(at(&[0, 50, 1_551]), [(1, rhythm(1_501, 50))]);
+        // The floor without.
+        let at_whole = |times: &[i64]| cuts(&times.iter().map(|&t| whole(t)).collect::<Vec<_>>());
+        assert_eq!(at_whole(&[0, 0, 3]), []);
+        assert_eq!(at_whole(&[0, 0, 4]), [(1, rhythm(4_000, 0))]);
+        // One frame without sub-seconds is enough for the coarser floor.
+        assert_eq!(cuts(&[precise(0), precise(50), whole(2)]), []);
+    }
+
+    #[test]
+    fn a_one_frame_group_takes_the_pace_that_follows() {
+        let infos: Vec<_> = [0, 20, 40, 60, 61, 62, 63, 64, 65]
+            .iter()
+            .map(|&t| whole(t))
+            .collect();
+        assert_eq!(
+            cuts(&infos),
+            [
+                (0, rhythm(20_000, 1_000)),
+                (1, rhythm(20_000, 1_000)),
+                (2, rhythm(20_000, 1_000)),
+            ]
+        );
+        assert_eq!(cuts(&[whole(0), whole(5)]), []);
+    }
+
+    #[test]
+    fn gaps_over_sixty_seconds_cut_unless_one_sequence_joins() {
+        assert_eq!(cuts(&[whole(0), whole(60)]), []);
+        let cap = SplitReason::Cap {
+            gap: Duration::from_secs(61),
+        };
+        assert_eq!(cuts(&[whole(0), whole(61)]), [(0, cap)]);
+        let joined = [
+            marked(whole(0), FocusBracket, 1),
+            marked(whole(61), FocusBracket, 2),
+        ];
+        assert_eq!(cuts(&joined), []);
+    }
+
+    #[test]
+    fn a_rule_abstains_when_either_frame_lacks_its_value() {
+        let full = |seconds: u32| {
+            let mut info = marked(whole(seconds.into()), FocusBracket, None);
+            info.body = Some(BodyId {
+                make: "OM".into(),
+                model: "OM-1".into(),
+                serial: None,
+            });
+            info.lens = Some("60mm Macro".into());
+            info.focal_length = Some(60.0);
+            info.f_number = Some(4.0);
+            info.exposure_s = Some(0.01);
+            info.iso = Some(200);
+            info.focus_distance_m = Some(1.0 - seconds as f32 / 100.0);
+            numbered(info, 500 + seconds)
+        };
+        let infos = [
+            full(0),
+            full(1),
+            whole(2),
+            full(3),
+            whole(4),
+            whole(5),
+            whole(15),
+            whole(16),
+            whole(200),
+        ];
+        let found = cuts(&infos);
+        assert!(
+            matches!(
+                found[..],
+                [
+                    (5, SplitReason::Rhythm { .. }),
+                    (7, SplitReason::Rhythm { .. })
+                ]
+            ),
+            "{found:?}"
+        );
+        let apart = cuts(&[whole(0), whole(200)]);
+        assert!(
+            matches!(apart[..], [(0, SplitReason::Cap { .. })]),
+            "{apart:?}"
+        );
+        // A zero ISO or exposure time is no reading.
+        let read = CaptureInfo {
+            iso: Some(200),
+            exposure_s: Some(0.01),
+            ..whole(0)
+        };
+        let zero = CaptureInfo {
+            iso: Some(0),
+            exposure_s: Some(0.0),
+            ..whole(1)
+        };
+        assert_eq!(cuts(&[read, zero]), []);
     }
 
     #[test]

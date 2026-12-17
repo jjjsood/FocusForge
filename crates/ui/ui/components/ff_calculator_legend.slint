@@ -4,6 +4,7 @@
 // is entered and the calculator glyph for what is calculated.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
 
 export component FFCalculatorLegend inherits HorizontalLayout {
     spacing: Theme.space-6;
@@ -13,13 +14,15 @@ export component FFCalculatorLegend inherits HorizontalLayout {
         spacing: Theme.space-2;
         Rectangle {
             y: (parent.height - self.height) / 2;
-            width: Theme.space-4 + Theme.space-1;
-            height: 14px;
-            border-radius: Theme.radius-sm;
-            background: Theme.surface-overlay;
+            width: ShellGeometry.calculator-legend-swatch-width;
+            height: ShellGeometry.calculator-legend-swatch-height;
+            border-radius: Theme.radius-small;
+            border-width: 1px;
+            border-color: Theme.field-border;
+            background: Theme.field-fill;
         }
         Text {
-            text: "Entered";
+            text: @tr("Calculator legend, label" => "Entered");
             color: Theme.text-primary;
             font-size: Theme.text-body.size;
             font-weight: Theme.text-body.weight;
@@ -36,7 +39,7 @@ export component FFCalculatorLegend inherits HorizontalLayout {
             colorize: Theme.text-muted;
         }
         Text {
-            text: "Calculated";
+            text: @tr("Calculator legend, label" => "Calculated");
             color: Theme.text-muted;
             font-size: Theme.text-body.size;
             font-weight: Theme.text-body.weight;

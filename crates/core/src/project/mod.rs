@@ -74,7 +74,7 @@ pub use append::{
 };
 pub use blob::{
     FileStamp, Plane, PlaneBlob, StagedBlob, short_hash, source_hash, source_hash_change_checked,
-    stack_fingerprint,
+    source_hash_single_threaded, stack_fingerprint,
 };
 pub use checkpoint::{
     BrushMode, Checkpoint, FuseRecord, History, Op, Point, StrokeSource, strokes_using_in,
@@ -286,6 +286,7 @@ pub static ALIGN_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         advanced: false,
         auto: None,
         host_default: None,
+        enabled_by: None,
         stack_max: None,
     }]
 });
@@ -304,6 +305,7 @@ pub static FINISH_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         advanced: false,
         auto: None,
         host_default: None,
+        enabled_by: None,
         stack_max: None,
     }]
 });
@@ -331,6 +333,7 @@ pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -350,6 +353,7 @@ pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -370,6 +374,7 @@ pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -384,6 +389,7 @@ pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -398,6 +404,7 @@ pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -418,6 +425,7 @@ pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc {
@@ -431,6 +439,7 @@ pub static PREPARE_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: true,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
     ]

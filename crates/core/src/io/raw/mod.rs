@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use super::frame::develop_counts_of;
 use super::frame_cache::{CacheFault, CachedFrame, FrameCache, TileFault, check_tile};
 use super::grouping::parse_exif_datetime;
+use super::orientation::Orientation;
 use super::{
     DevelopStore, FrameDesc, FrameError, FrameReader, RAW_EXTENSIONS, RawIdentity,
     cache_refusal_message, has_extension,
@@ -248,6 +249,19 @@ struct LinearFrame {
     means: [f64; 3],
     /// Grey replicated to three channels, so no colour transform applies.
     monochrome: bool,
+}
+
+impl LinearFrame {
+    /// The frame as `orientation` displays it.
+    fn upright(self, orientation: Orientation) -> Self {
+        let (width, height) = orientation.upright_dims(self.width, self.height);
+        Self {
+            width,
+            height,
+            samples: orientation.turn(self.samples, (self.width, self.height), 1),
+            ..self
+        }
+    }
 }
 
 impl CachedFrame for LinearFrame {
@@ -1039,7 +1053,8 @@ impl RawStack {
         let frame = &self.frames[index];
         let path = &frame.metadata.path;
         self.develops[index].fetch_add(1, Ordering::Relaxed);
-        let developed = on_develop_pool(path, || develop(path))?;
+        let developed = on_develop_pool(path, || develop(path))?
+            .upright(Orientation::from_exif(frame.desc.orientation));
         if (developed.width, developed.height) != (frame.desc.width, frame.desc.height) {
             return Err(RawError::GeometryChanged {
                 path: path.clone(),
@@ -1960,6 +1975,12 @@ pub struct BinnedReadPlan {
 /// pixels are not decoded. Refuses with [`RawError::Unsupported`] what
 /// [`read_binned`] refuses.
 pub fn binned_read_plan(path: &Path) -> Result<BinnedReadPlan, RawError> {
+    plan_binned(path).map(|(plan, _)| plan)
+}
+
+/// [`binned_read_plan`] and the orientation that turns the decoded frame
+/// upright.
+fn plan_binned(path: &Path) -> Result<(BinnedReadPlan, Orientation), RawError> {
     let frame = open_frame(path)?;
     let per_pixel = frame
         .binned_bytes_per_pixel
@@ -1971,11 +1992,12 @@ pub fn binned_read_plan(path: &Path) -> Result<BinnedReadPlan, RawError> {
         .ok_or_else(|| RawError::BudgetOverflow {
             path: path.to_path_buf(),
         })?;
-    Ok(BinnedReadPlan {
+    let plan = BinnedReadPlan {
         width: frame.desc.width,
         height: frame.desc.height,
         peak_bytes,
-    })
+    };
+    Ok((plan, Orientation::from_exif(frame.desc.orientation)))
 }
 
 /// The file at `path` read through 2 x 2 binning instead of a
@@ -1985,7 +2007,7 @@ pub fn binned_read_plan(path: &Path) -> Result<BinnedReadPlan, RawError> {
 /// per pixel; refuses anything else with [`RawError::Unsupported`].
 pub fn read_binned(path: &Path) -> Result<BinnedFrame, RawError> {
     panic_boundary(path, || {
-        binned_read_plan(path)?;
+        let (_, orientation) = plan_binned(path)?;
         let frame = on_develop_pool(path, || develop_binned(path))?;
         let look = reference_look(path)?;
         let row = frame.width as usize;
@@ -1994,10 +2016,14 @@ pub fn read_binned(path: &Path) -> Result<BinnedFrame, RawError> {
         for (pixels, target) in frame.samples.chunks(row).zip(samples.chunks_mut(row * 3)) {
             look_row(pixels.as_flattened(), &look, 1.0, &mut linear, target);
         }
+        let stored = (frame.width, frame.height);
+        // Freed before the turn, which stays inside the plan's peak bytes.
+        drop(frame);
+        let (width, height) = orientation.upright_dims(stored.0, stored.1);
         Ok(BinnedFrame {
-            width: frame.width,
-            height: frame.height,
-            samples,
+            width,
+            height,
+            samples: orientation.turn(samples, stored, 3),
         })
     })
 }
@@ -2427,8 +2453,6 @@ pub struct DngColour {
     pub model: String,
     /// `make` and `model` joined: the DNG's unique camera model.
     pub unique_model: String,
-    /// TIFF Orientation of the frame, `None` when the file carries none.
-    pub orientation: Option<u16>,
     /// The camera's matrices with a known colour temperature, at most two,
     /// the lower colour temperature first.
     pub matrices: Vec<DngMatrix>,
@@ -2559,7 +2583,6 @@ pub fn dng_colour(path: &Path) -> Result<DngColour, RawError> {
             make: image.clean_make.clone(),
             model: image.clean_model.clone(),
             unique_model: format!("{} {}", image.clean_make, image.clean_model),
-            orientation: Some(image.orientation.to_u16()).filter(|&o| o != 0),
             matrices: chosen,
             as_shot_neutral: [0, 1, 2].map(|c| f64::from(wb[1]) / f64::from(wb[c])),
             analog_balance: calibration.analog_balance,
@@ -2831,15 +2854,17 @@ fn raw_desc(metadata: &RawMetadata) -> FrameDesc {
         .and_then(|extension| extension.to_str())
         .map(|extension| extension.to_ascii_lowercase())
         .unwrap_or_else(|| "raw".to_string());
+    let orientation = Orientation::from_exif(metadata.exif.orientation.unwrap_or(1));
+    let (width, height) = orientation.upright_dims(metadata.output_width, metadata.output_height);
     FrameDesc {
         path: metadata.path.clone(),
         file_size: std::fs::metadata(&metadata.path)
             .map(|metadata| metadata.len())
             .unwrap_or(0),
         image_description: None,
-        orientation: 1,
-        width: metadata.output_width,
-        height: metadata.output_height,
+        orientation: orientation.exif(),
+        width,
+        height,
         samples_per_pixel: 3,
         strip_offsets: Vec::new(),
         strip_byte_counts: Vec::new(),
@@ -2926,8 +2951,12 @@ fn missing_mandatory_tag(path: &Path, tag: &str) -> RawError {
     }
 }
 
+/// Runs a call into the RAW decoder library. A panic there is a file it
+/// cannot read, not a crash of this program: dropping it also drops the
+/// panic hook's held report. A panic on a thread the decoder starts itself is
+/// still recorded.
 fn seam<T>(path: &Path, operation: impl FnOnce() -> rawler::Result<T>) -> Result<T, RawError> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)) {
+    match crate::gpu::catch_device_call_panic(operation) {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(rawler::RawlerError::Unsupported {
             what, model, make, ..

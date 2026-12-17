@@ -1417,8 +1417,13 @@ fn check_against_reference<S: Sample>(
 #[test]
 fn warped_read_matches_the_reference_kernel_bit_for_bit() {
     let mut interior = Vec::new();
-    for spp in [1u32, 3] {
-        for (name, t) in warp_shapes().into_iter().chain(constant_w_shapes()) {
+    let fully_outside = ("fully outside", Transform::translation(0.0, 500.0));
+    for spp in [1u32, 2, 3] {
+        for (name, t) in warp_shapes()
+            .into_iter()
+            .chain(constant_w_shapes())
+            .chain([fully_outside])
+        {
             for rect in reference_rects() {
                 let label = format!("{name}, spp {spp}, {rect:?}");
                 if let SourceFootprint::Covers {
@@ -1561,4 +1566,199 @@ fn warped_read_refuses_bad_buffers_before_reading() {
         frames.logged().is_empty(),
         "an outside footprint reads nothing"
     );
+}
+
+/// One warped read of `rect` through a fresh warping reader over noise
+/// frames: the samples (pre-filled with a marker, so an unwritten sample
+/// shows), the coverage as a full mask, and every source rect the frames
+/// served.
+struct ConeRead<S> {
+    samples: Vec<S>,
+    covered: Vec<bool>,
+    reads: Vec<Rect>,
+}
+
+const MARKER: f32 = 777.0;
+
+fn cone_read<S: Sample>(
+    format: SampleFormat,
+    spp: u32,
+    t: Transform,
+    rect: Rect,
+    cone: Option<Rect>,
+) -> ConeRead<S> {
+    let frames = NoiseFrames::new(format, false).with_spp(spp);
+    let view = WarpingReader::new(&frames, NOISE_FRAME, spp, vec![t]);
+    let pixels = rect.width as usize * rect.height as usize;
+    let mut samples = vec![S::narrow(MARKER); pixels * spp as usize];
+    let req = ReadReq::plain(0, rect).covered();
+    let req = cone.map_or(req, |cone| req.warp_within(cone));
+    let mask = view.read(req, S::buf(&mut samples)).expect("the read");
+    ConeRead {
+        samples,
+        covered: mask.unwrap_or_else(|| vec![true; pixels]),
+        reads: frames.logged(),
+    }
+}
+
+/// Reads `rect` with and without `cone` and checks the cone read against the
+/// whole-rect warp: equal samples and coverage inside the cone, zero samples
+/// and coverage outside it. Returns `(whole, cone)`.
+fn assert_cone_read_matches_whole<S: Sample>(
+    label: &str,
+    format: SampleFormat,
+    spp: u32,
+    t: Transform,
+    rect: Rect,
+    cone: Rect,
+) -> (ConeRead<S>, ConeRead<S>) {
+    let whole = cone_read::<S>(format, spp, t, rect, None);
+    let trimmed = cone_read::<S>(format, spp, t, rect, Some(cone));
+    let spp = spp as usize;
+    for dy in 0..rect.height {
+        for dx in 0..rect.width {
+            let p = (dy * rect.width + dx) as usize;
+            let (x, y) = (rect.x + dx, rect.y + dy);
+            let in_cone =
+                x >= cone.x && x < cone.x + cone.width && y >= cone.y && y < cone.y + cone.height;
+            let got = &trimmed.samples[p * spp..(p + 1) * spp];
+            if in_cone {
+                let want = &whole.samples[p * spp..(p + 1) * spp];
+                let bits = |s: &[S]| s.iter().map(|v| v.widen().to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(got), bits(want), "{label}: cone sample at ({x}, {y})");
+                assert_eq!(
+                    trimmed.covered[p], whole.covered[p],
+                    "{label}: cone coverage at ({x}, {y})"
+                );
+            } else {
+                assert!(
+                    got.iter().all(|v| v.widen() == 0.0),
+                    "{label}: ring sample at ({x}, {y}) is zero"
+                );
+                assert!(trimmed.covered[p], "{label}: ring ({x}, {y}) is covered");
+            }
+        }
+    }
+    (whole, trimmed)
+}
+
+fn footprint(t: &Transform, dst: Rect) -> Option<Rect> {
+    match t.source_footprint(dst, NOISE_FRAME).expect("a footprint") {
+        SourceFootprint::Covers { read, .. } => Some(read),
+        SourceFootprint::Outside => None,
+    }
+}
+
+#[test]
+fn cone_read_warps_only_the_cone() {
+    let t = similarity_about(1.08, 0.21, 50.0, 70.0);
+    let rect = Rect::new(10, 20, 60, 80);
+    let cone = Rect::new(25, 35, 30, 50);
+    let cases = [
+        (SampleFormat::U16, 1),
+        (SampleFormat::U16, 3),
+        (SampleFormat::F32, 1),
+        (SampleFormat::F32, 3),
+    ];
+    for (format, spp) in cases {
+        let label = format!("{format:?} spp {spp}");
+        let (whole, trimmed) = match format {
+            SampleFormat::U16 => {
+                let (w, c) =
+                    assert_cone_read_matches_whole::<u16>(&label, format, spp, t, rect, cone);
+                (w.reads, c.reads)
+            }
+            SampleFormat::F32 => {
+                let (w, c) =
+                    assert_cone_read_matches_whole::<f32>(&label, format, spp, t, rect, cone);
+                (w.reads, c.reads)
+            }
+        };
+        // The source rect read is the cone's footprint, narrower than the
+        // whole rect's.
+        let cone_source = footprint(&t, cone).expect("the cone maps into the frame");
+        let whole_source = footprint(&t, rect).expect("the rect maps into the frame");
+        assert_eq!(trimmed, vec![cone_source], "{label}: cone footprint");
+        assert_eq!(whole, vec![whole_source], "{label}: whole footprint");
+        assert_ne!(cone_source, whole_source);
+    }
+}
+
+#[test]
+fn cone_read_edge_cases() {
+    let (format, spp) = (SampleFormat::U16, NOISE_SPP);
+    let check = |label: &str, t: Transform, rect: Rect, cone: Rect| {
+        assert_cone_read_matches_whole::<u16>(label, format, spp, t, rect, cone)
+    };
+
+    // A corner tile: the read rect is clamped to the frame on two sides and
+    // the cone is flush with it there, in the top-left and bottom-right.
+    check(
+        "top-left corner",
+        Transform::translation(-9.5, -11.25),
+        Rect::new(0, 0, 70, 60),
+        Rect::new(0, 0, 50, 40),
+    );
+    let (_, bottom_right) = check(
+        "bottom-right corner",
+        Transform::translation(12.5, 14.75),
+        Rect::new(40, 80, 60, 60),
+        Rect::new(50, 90, 50, 50),
+    );
+    assert_eq!(
+        bottom_right.reads,
+        vec![
+            footprint(
+                &Transform::translation(12.5, 14.75),
+                Rect::new(50, 90, 50, 50)
+            )
+            .expect("the corner cone maps into the frame")
+        ]
+    );
+
+    // A reach equal to the margin: the cone is the read rect, and the read is
+    // the whole-rect warp, source rect included.
+    let t = similarity_about(1.08, 0.21, 50.0, 70.0);
+    let rect = Rect::new(10, 20, 60, 80);
+    let (whole, full) = check("cone is the rect", t, rect, rect);
+    assert_eq!(full.reads, whole.reads);
+
+    // A reach of 0 carries no cone: the read is the whole-rect warp.
+    let plain = cone_read::<u16>(format, spp, t, rect, None);
+    assert_eq!(plain.samples, whole.samples);
+    assert_eq!(plain.reads, whole.reads);
+
+    // A cone whose source lies outside the frame: nothing is read for it,
+    // its pixels are zero and uncovered, the ring stays covered.
+    let outside = Transform::translation(-60.0, 0.0);
+    let rect = Rect::new(0, 0, 70, 60);
+    let cone = Rect::new(0, 0, 20, 30);
+    assert_eq!(footprint(&outside, cone), None);
+    assert!(footprint(&outside, rect).is_some());
+    let (_, trimmed) = check("cone outside the frame", outside, rect, cone);
+    assert!(trimmed.reads.is_empty());
+    for y in 0..cone.height {
+        for x in 0..cone.width {
+            assert!(!trimmed.covered[(y * rect.width + x) as usize]);
+        }
+    }
+
+    // An identity frame is read whole: the ring holds source samples.
+    let frames = NoiseFrames::new(format, false);
+    let view = WarpingReader::new(&frames, NOISE_FRAME, NOISE_SPP, vec![Transform::identity()]);
+    let len = (rect.width * rect.height * NOISE_SPP) as usize;
+    let mut warped = vec![0u16; len];
+    let mask = view
+        .read(
+            ReadReq::plain(0, rect).covered().warp_within(cone),
+            ReadBuf::U16(&mut warped),
+        )
+        .expect("the identity read");
+    let mut direct = vec![0u16; len];
+    frames
+        .read_plain(0, rect, &mut direct)
+        .expect("the direct read");
+    assert_eq!(warped, direct);
+    assert_eq!(mask, None);
+    assert_eq!(frames.logged(), vec![rect; 2]);
 }

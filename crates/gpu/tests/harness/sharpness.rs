@@ -27,13 +27,13 @@ const EPSILON: f32 = 1e-4;
 
 /// The device backend with the production threshold lowered to zero, counting
 /// the tiles it served.
-struct Forced {
+pub(crate) struct Forced {
     inner: &'static dyn SharpnessBackend,
     served: AtomicUsize,
 }
 
 impl Forced {
-    fn new(inner: &'static dyn SharpnessBackend) -> Self {
+    pub(crate) fn new(inner: &'static dyn SharpnessBackend) -> Self {
         Self {
             inner,
             served: AtomicUsize::new(0),
@@ -95,6 +95,13 @@ fn backend_lost_on_third_operation(name: &str) -> Option<Forced> {
     if std::env::var_os(LOSS_CHILD).is_some() {
         return device_backend();
     }
+    run_in_child(name, "FF_FORCE_DEVICE_LOST", "3");
+    None
+}
+
+/// Re-runs the test `name` alone in a child of this binary with `key` set to
+/// `value`, and asserts that it passed.
+fn run_in_child(name: &str, key: &str, value: &str) {
     let output = std::process::Command::new(
         std::env::current_exe().expect("the running test binary has a path"),
     )
@@ -105,7 +112,7 @@ fn backend_lost_on_third_operation(name: &str) -> Option<Forced> {
         "--nocapture",
     ])
     .env(LOSS_CHILD, "1")
-    .env("FF_FORCE_DEVICE_LOST", "3")
+    .env(key, value)
     .output()
     .expect("the test binary starts as a child");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -114,10 +121,9 @@ fn backend_lost_on_third_operation(name: &str) -> Option<Forced> {
     eprint!("{stderr}");
     assert!(
         output.status.success() && stdout.contains(" 1 passed;"),
-        "{name} with the device lost: {}",
+        "{name} with {key}={value}: {}",
         output.status
     );
-    None
 }
 
 /// `|gpu - cpu| * 65535 / max(cpu, 1)`: the 16-bit LSB metric.
@@ -176,7 +182,7 @@ fn values(pairs: &[(&str, ParamValue)]) -> ParamValues {
         .collect()
 }
 
-fn count_both(
+pub(crate) fn count_both(
     reader: &dyn TileReader,
     frames: usize,
     extent: (u32, u32),
@@ -461,6 +467,45 @@ fn sharpness_device_lost_finishes_on_the_cpu() {
     )
     .unwrap();
     assert_eq!(counted, cpu);
+}
+
+/// A refusal at the second device attempt is recovered on the device; every
+/// attempt from the second on refused finishes on the host. Both stay within
+/// the sharpness parity bound and the count equals the host's. Each variant
+/// runs in a child, as the attempt count is process-wide.
+#[test]
+fn sharpness_out_of_memory() {
+    if std::env::var_os(LOSS_CHILD).is_none() {
+        for forced in ["2", "2.."] {
+            run_in_child("sharpness_out_of_memory", "FF_FORCE_OUT_OF_MEMORY", forced);
+        }
+        return;
+    }
+    let Some(backend) = device_backend() else {
+        return;
+    };
+    let stack = crate::common::open_stack();
+    let (frames, extent, spp) = (
+        stack.len(),
+        stack.dimensions(),
+        stack.header(0).samples_per_pixel,
+    );
+    let tile_size = 200;
+    let (gpu, cpu) = count_both(
+        &stack,
+        frames,
+        extent,
+        spp,
+        &ParamValues::new(),
+        tile_size,
+        &backend,
+    );
+    assert_eq!(gpu, cpu);
+    assert!(!backend.device_lost(), "a refusal is not a device loss");
+    let scale = stack_sharpness_scale(&stack, frames, extent, spp, tile_size, &NoControl).unwrap();
+    let (worst, tiles) = worst_map_lsb(&stack, frames, extent, spp, scale, tile_size, &backend);
+    assert!(tiles > 0);
+    assert!(worst <= 1.0, "{worst} LSB after the refusal");
 }
 
 fn open_reference_stack(dir: &std::path::Path) -> TiffStack {

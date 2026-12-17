@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // The settings modal: opened from the left icon bar's Settings button. The
-// frame -- header, nav rail and content host -- over one tab per section.
+// frame -- nav rail with its title, close button and content host -- over one
+// tab per section.
 
-import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFAppear } from "../components/ff_appear.slint";
 import { FFModalPanel } from "../components/ff_modal_panel.slint";
 import { FFHeading } from "../components/ff_heading.slint";
-import { FFDivider } from "../components/ff_divider.slint";
 import { FFIconButton } from "../components/ff_icon_button.slint";
 import { FFNavRail } from "../components/ff_nav_rail.slint";
 import { FFNavRailEntry } from "../components/ff_nav_rail_entry.slint";
@@ -40,48 +39,61 @@ export component FFSettingsModal inherits FFModalPanel {
     }
 
     modal-open: Shell.settings-open;
-    panel-width: 680px;
-    panel-height: 520px;
+    panel-width: ShellGeometry.settings-panel-width;
+    panel-height: ShellGeometry.settings-panel-height;
     clip-panel: true;
+
+    panel-key-pressed(event) => {
+        if event.text == Key.Escape {
+            if Shell.performance.host-cap.unit-open || Shell.performance.vram-cap.unit-open
+                || Shell.appearance-menu-open || Shell.appearance-language-menu-open {
+                Shell.settings-lists-dismissed();
+            } else {
+                root.settings-close-requested();
+            }
+            return accept;
+        }
+        return reject;
+    }
 
     rail := FFNavRail {
         x: 0px;
         y: 0px;
         height: root.panel-height;
-        header-inset: ShellGeometry.settings-header-height;
+        title-inset: ShellGeometry.settings-rail-title-inset;
 
         FFNavRailEntry {
-            label: "Performance";
+            label: @tr("Settings window, tab" => "Performance");
             icon-source: @image-url("../../../../assets/icons/cpu.svg");
             selected: Shell.settings-section == "performance";
             clicked => { Shell.settings-section-selected("performance"); }
         }
         FFNavRailEntry {
-            label: "Appearance";
+            label: @tr("Settings window, tab" => "Appearance");
             icon-source: @image-url("../../../../assets/icons/picture-in-picture-2.svg");
             selected: Shell.settings-section == "appearance";
             clicked => { Shell.settings-section-selected("appearance"); }
         }
         FFNavRailEntry {
-            label: "Storage";
+            label: @tr("Settings window, tab" => "Storage");
             icon-source: @image-url("../../../../assets/icons/hard-drive.svg");
             selected: Shell.settings-section == "storage";
             clicked => { Shell.settings-section-selected("storage"); }
         }
         FFNavRailEntry {
-            label: "Shortcuts";
+            label: @tr("Settings window, tab" => "Shortcuts");
             icon-source: @image-url("../../../../assets/icons/keyboard.svg");
             selected: Shell.settings-section == "input-map";
             clicked => { Shell.settings-section-selected("input-map"); }
         }
         FFNavRailEntry {
-            label: "Diagnostics";
+            label: @tr("Settings window, tab" => "Diagnostics");
             icon-source: @image-url("../../../../assets/icons/triangle-alert.svg");
             selected: Shell.settings-section == "diagnostics";
             clicked => { Shell.settings-section-selected("diagnostics"); }
         }
         FFNavRailEntry {
-            label: "About";
+            label: @tr("Settings window, tab" => "About");
             icon-source: @image-url("../../../../assets/icons/info.svg");
             selected: Shell.settings-section == "about";
             clicked => { Shell.settings-section-selected("about"); }
@@ -89,43 +101,32 @@ export component FFSettingsModal inherits FFModalPanel {
     }
 
     FFHeading {
-        x: ShellGeometry.settings-header-inset-x;
+        x: ShellGeometry.settings-title-inset-x;
         y: 0px;
-        height: ShellGeometry.settings-header-height;
-        text: "Settings";
+        height: ShellGeometry.settings-title-height;
+        text: @tr("Settings window, title" => "Settings");
     }
 
-    header-rule := FFDivider {
-        x: 0px;
-        y: ShellGeometry.settings-header-height - self.height;
-        width: root.panel-width;
+    private property <bool> listening: Shell.shortcut-listening;
+
+    changed listening => {
+        if root.listening {
+            content.focus();
+        }
     }
 
-    close := FFIconButton {
-        x: root.panel-width - ShellGeometry.settings-header-inset-x - Theme.icon-md - self.pad;
-        y: (ShellGeometry.settings-header-height - self.height) / 2;
-        icon: @image-url("../../../../assets/icons/x.svg");
-        name: "Close settings";
-        triggered => { root.settings-close-requested(); }
-    }
-
-    // Takes focus when the modal opens or the section changes, so Escape
-    // reaches it from any tab; a text field inside keeps focus until then.
+    // Takes focus when the modal opens or the section changes; a text field
+    // inside keeps focus until then.
     content := FocusScope {
         x: rail.width;
-        y: ShellGeometry.settings-header-height;
+        y: ShellGeometry.settings-content-top;
         width: root.panel-width - rail.width;
-        height: root.panel-height - ShellGeometry.settings-header-height;
+        height: root.panel-height - ShellGeometry.settings-content-top;
         focus-on-click: false;
 
         key-pressed(event) => {
-            if event.text == Key.Escape {
-                if Shell.performance.host-cap.unit-open || Shell.performance.vram-cap.unit-open {
-                    Shell.performance-unit-dismissed();
-                } else {
-                    root.settings-close-requested();
-                }
-                return accept;
+            if Shell.shortcut-listening {
+                return Shell.shortcut-key-pressed(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) ? accept : reject;
             }
             return reject;
         }
@@ -186,5 +187,15 @@ export component FFSettingsModal inherits FFModalPanel {
                 height: 100%;
             }
         }
+    }
+
+    close := FFIconButton {
+        x: root.panel-width - ShellGeometry.settings-close-inset - self.width;
+        y: ShellGeometry.settings-close-inset;
+        icon: @image-url("../../../../assets/icons/x.svg");
+        name: @tr("Settings window, close button name" => "Close settings");
+        tooltip: self.name;
+        round: true;
+        triggered => { root.settings-close-requested(); }
     }
 }

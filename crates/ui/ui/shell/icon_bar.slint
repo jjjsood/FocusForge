@@ -19,42 +19,50 @@ export component FFIconBar inherits Rectangle {
         width: 100%;
         height: 100%;
         end-aligned: true;
-        raised: true;
+        window-ground: true;
 
         bell := FFIconButton {
             icon: Shell.notification-center-open ? @image-url("../../../../assets/icons/bell-filled.svg")
                 : @image-url("../../../../assets/icons/bell.svg");
+            quiet: true;
             focusable: true;
-            filled: Shell.notification-center-open;
+            current: Shell.notification-center-open;
             badge: Shell.notifications-unread;
-            accessible-label: "Notifications";
+            accessible-label: @tr("Icon bar, button" => "Notifications");
+            tooltip: @tr("Icon bar, button tooltip" => "Show notifications");
             triggered => { root.bell-activated(); }
         }
         settings := FFIconButton {
             icon: @image-url("../../../../assets/icons/settings.svg");
+            quiet: true;
             focusable: true;
-            accessible-label: "Settings";
+            accessible-label: @tr("Icon bar, button" => "Settings");
+            tooltip: @tr("Icon bar, button tooltip" => "Open settings");
             triggered => { Shell.settings-open-requested(); }
         }
     }
 
     // Declared after the rail so its ground does not paint over the button.
     FFIconButton {
-        x: Theme.space-2;
-        y: Theme.space-2;
+        x: ShellGeometry.icon-bar-side-inset;
+        y: ShellGeometry.icon-bar-top-inset;
         icon: @image-url("../../../../assets/icons/calculator.svg");
+        quiet: true;
         focusable: true;
         current: Shell.calculator-open;
-        accessible-label: "Step calculator";
+        accessible-label: @tr("Icon bar, button" => "Step calculator");
+        tooltip: @tr("Icon bar, button tooltip" => "Show the step calculator");
         triggered => { Shell.calculator-toggled(); }
     }
     FFIconButton {
-        x: Theme.space-2;
-        y: Theme.space-2 + ShellGeometry.icon-bar-slot-height;
+        x: ShellGeometry.icon-bar-side-inset;
+        y: ShellGeometry.icon-bar-top-inset + ShellGeometry.icon-bar-slot-height;
         icon: @image-url("../../../../assets/icons/chart-bar.svg");
+        quiet: true;
         focusable: true;
         current: Shell.analytics-open;
-        accessible-label: "Analytics";
+        accessible-label: @tr("Icon bar, button" => "Analytics");
+        tooltip: @tr("Icon bar, button tooltip" => "Show the analytics");
         triggered => { Shell.analytics-toggled(); }
     }
 }

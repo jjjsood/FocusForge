@@ -7,10 +7,20 @@ the file formats they read and write. Every option is listed in the
 
 ## Splitting a folder into stacks
 
-`stack` prints the split it proposes before it starts: every folder with
-frames is a stack of its own, a gap of more than one minute between capture
-times starts a new stack inside a folder, and camera RAW and TIFF files never
-share a stack.
+`stack` prints the split it proposes before it starts. It follows your
+subfolders and what the camera recorded in each file, as described under
+[Where FocusForge splits](../guide/open-and-fuse.md#where-focusforge-splits).
+Groups of single shots and of in-camera stacked frames are left out of the run
+unless you name them with `--only` or `--groups`.
+
+`--explain` lists every frame with why it starts a new stack or joins the one
+before, and stops there:
+
+```bash
+focusforge-cli stack sessions/ --explain
+```
+
+To change the split, save the proposal:
 
 ```bash
 focusforge-cli stack sessions/ --algorithm laplacian --write-groups groups.toml --dry-run
@@ -100,6 +110,7 @@ focusforge-cli review projects/
 
 ## Writing an image
 
-`stack` writes projects, never images. Write each one you want with
+`stack` writes projects. Write each image you want with
 `focusforge-cli export projects/session-a.ffp -o out.tif`; see
-[`export`](cli.md#export).
+[`export`](cli.md#export). To get one image per stack and no project, add
+`--image` to the run; see [`stack`](cli.md#stack).

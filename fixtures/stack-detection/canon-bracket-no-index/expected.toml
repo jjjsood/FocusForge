@@ -1,0 +1,11 @@
+[[group]]
+files = ["P5140001.tif", "P5140002.tif", "P5140003.tif", "P5140004.tif", "P5140005.tif", "P5140006.tif", "P5140007.tif", "P5140008.tif", "P5140009.tif", "P5140010.tif", "P5140011.tif", "P5140012.tif"]
+reason = "directory"
+confidence = "likely"
+kind = "focus-bracket"
+
+[[group]]
+files = ["P5140013.tif", "P5140014.tif", "P5140015.tif", "P5140016.tif", "P5140017.tif", "P5140018.tif", "P5140019.tif", "P5140020.tif", "P5140021.tif", "P5140022.tif", "P5140023.tif", "P5140024.tif"]
+reason = "rhythm"
+confidence = "likely"
+kind = "focus-bracket"

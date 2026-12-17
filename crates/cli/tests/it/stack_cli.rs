@@ -599,6 +599,7 @@ fn report_json_has_every_field() {
         "display_name",
         "params",
         "tile_size",
+        "tile_size_source",
         "levels",
         "margin",
         "tiles",
@@ -1719,6 +1720,51 @@ fn equalize_settings_out_of_range_or_of_the_wrong_kind_are_refused_before_any_fr
     }
 }
 
+#[test]
+fn set_range_projection_radius_out_of_range_is_refused() {
+    let missing_dir = "/definitely/does/not/exist/xyz-stack-cli-range-radius";
+    let cwd = tmp_dir("stack_cli_range_radius_refused");
+    let out_dir = cwd.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    for (setting, names) in [
+        (
+            "range-projection-radius=9",
+            &["range-projection-radius: value 9 is outside the allowed range [2, 8]"][..],
+        ),
+        (
+            "range-projection-radius=1",
+            &["range-projection-radius: value 1 is outside the allowed range [2, 8]"],
+        ),
+        (
+            "range-projection-radius=4.5",
+            &["range-projection-radius", "int"],
+        ),
+    ] {
+        let out = run_cli_in(
+            &cwd,
+            &common::push_no_gpu(vec![
+                "stack",
+                missing_dir,
+                "-o",
+                out_dir.to_str().unwrap(),
+                "--algorithm",
+                "laplacian",
+                "--set",
+                setting,
+            ]),
+        );
+        assert!(!out.success, "{setting}: stdout {}", out.stdout);
+        for name in names {
+            assert!(
+                out.stderr.contains(name),
+                "{setting}: {name} in {}",
+                out.stderr
+            );
+        }
+        assert!(!out.stderr.contains(missing_dir), "{}", out.stderr);
+    }
+}
+
 /// 999 copies of one constant frame stack to a composite equal to that
 /// constant: the Details residual mean stays exact at a large frame count.
 #[test]
@@ -1838,7 +1884,7 @@ fn stack_json_reports_trace_accounting_when_asked() {
         .unwrap_or_else(|| panic!("trace_accounting must be an object: {report}"));
     assert_eq!(
         accounting.len(),
-        47,
+        49,
         "every counter plus saturated: {report}"
     );
     for key in [
@@ -1847,6 +1893,8 @@ fn stack_json_reports_trace_accounting_when_asked() {
         "bind_group_create_ns",
         "seal_read_hash_ns",
         "seal_compress_write_ns",
+        "range_second_pass_ns",
+        "range_second_pass_frame_tiles",
     ] {
         assert!(accounting.contains_key(key), "{key} missing: {report}");
     }
@@ -1883,6 +1931,7 @@ fn stack_json_trace_accounting_is_null_by_default() {
         "display_name",
         "params",
         "tile_size",
+        "tile_size_source",
         "levels",
         "margin",
         "tiles",
@@ -1910,6 +1959,7 @@ fn stack_json_trace_accounting_is_null_by_default() {
         "device_budget_provenance",
         "device_peak_in_flight",
         "gpu_fallback",
+        "device_choice",
         "equalization_cached",
         "defects",
         "align_cached",
@@ -2002,7 +2052,10 @@ fn stated_tile_size_wins_over_the_derived_one() {
             plan["tile_size"].as_u64().map(|s| s.to_string()).as_deref(),
             Some(size)
         );
+        assert_eq!(plan["tile_size_source"], "stated", "{size}");
     }
+    let (derived, _) = dry_run_outputs("derived_tile_source", "mantis-64", "laplacian", &[]);
+    assert_eq!(derived["tile_size_source"], "thread_budget");
 
     let frames = common::fixtures_dir().join("mantis-64").join("frames");
     let cwd = tmp_dir("stated_tile_below_minimum");
@@ -2043,6 +2096,7 @@ fn dry_run_reports_its_plan_without_an_estimate() {
         "params",
         "align",
         "tile_size",
+        "tile_size_source",
         "levels",
         "margin",
         "tiles",

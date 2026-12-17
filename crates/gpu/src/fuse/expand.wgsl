@@ -31,7 +31,7 @@ struct Params {
 
 @compute @workgroup_size(64)
 fn horizontal(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+    let i = linear_index(global_id);
     let total = params.src_height * params.out_width * params.spp;
     if (i >= total) {
         return;
@@ -50,7 +50,7 @@ fn horizontal(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let lo = src[(y * params.src_width + lo_x) * params.spp + c];
         let mid = src[(y * params.src_width + mid_x) * params.spp + c];
         let hi = src[(y * params.src_width + hi_x) * params.spp + c];
-        value = 0.125 * lo + 0.75 * mid + 0.125 * hi;
+        value = 0.125 * lo + three_quarters(mid) + 0.125 * hi;
     } else {
         let lo_x = clamp_index((xi - 1) / 2, params.src_width);
         let hi_x = clamp_index((xi + 1) / 2, params.src_width);
@@ -65,7 +65,7 @@ fn horizontal(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn vertical(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+    let i = linear_index(global_id);
     let total = params.out_height * params.out_width * params.spp;
     if (i >= total) {
         return;
@@ -84,7 +84,7 @@ fn vertical(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let lo = src[(lo_y * params.out_width + x) * params.spp + c];
         let mid = src[(mid_y * params.out_width + x) * params.spp + c];
         let hi = src[(hi_y * params.out_width + x) * params.spp + c];
-        value = 0.125 * lo + 0.75 * mid + 0.125 * hi;
+        value = 0.125 * lo + three_quarters(mid) + 0.125 * hi;
     } else {
         let lo_y = clamp_index((yi - 1) / 2, params.src_height);
         let hi_y = clamp_index((yi + 1) / 2, params.src_height);

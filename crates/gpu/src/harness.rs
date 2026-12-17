@@ -7,27 +7,30 @@ use std::sync::{Arc, OnceLock};
 
 use focusforge_core::algorithm::{AlgorithmError, TileOutput, TileReader};
 use focusforge_core::align::warp::WarpedTile;
-use focusforge_core::align::{AlignError, Transform};
+use focusforge_core::align::{AlignError, Transform, TransformSlots};
 use focusforge_core::gpu::{
-    AlignBackend, BackendInfo, EccMomentSession, EccSessionRequest, ScalePeaks, SharpnessBackend,
-    TileBackend,
+    AlignBackend, BackendInfo, DeviceClaim, EccMomentSession, EccSessionRequest, FuseMethod,
+    ScalePeaks, SharpnessBackend, TileBackend,
 };
+use focusforge_core::host::{HostProbe, SysinfoProbe};
 use focusforge_core::sharpness_map::BINS;
 use focusforge_core::tile::{Rect, SampleFormat, TilePlan};
 
+use crate::DeviceRequest;
 use crate::budget::{
-    DEFAULT_MAX_DEVICE_BYTES_IN_FLIGHT, DeviceBudget, OwnedPermit, PROBE_START_MULTIPLE,
-    ProbeOutcome, VramBudget, buffer_limit_shortfalls, device_bytes_per_tile,
-    dispatch_limit_shortfall, gate_bytes, largest_buffer_bytes, max_tile_side, permit_bytes,
-    probe_budget, sharpness_bytes_per_tile, tile_shortfall_message,
+    DEFAULT_MAX_DEVICE_BYTES_IN_FLIGHT, DeviceBudget, INTEGRATED_BUDGET_CAP_BYTES, OwnedPermit,
+    PROBE_MIN_DEVICE_BYTES, PROBE_START_MULTIPLE, ProbeOutcome, UNCLAIMED_FLOOR, VramBudget,
+    buffer_limit_shortfalls, depth_map_bytes_per_tile, device_bytes_per_tile, integrated_cap_for,
+    integrated_device_budget, largest_buffer_bytes, max_tile_side, permit_bytes, probe_budget,
+    projects_range, range_projection_bytes, resident_frame_bytes, sharpness_bytes_per_tile,
+    tile_shortfall_message, weighted_average_bytes_per_tile,
 };
 use crate::device::{GpuError, SharedDevice, block_on, settled_device, shared_device};
+use crate::device_choice::MeasuredBackend;
 use crate::ecc::{self, EccState};
 use crate::errors;
 use crate::fuse::{self, FusedSample, FusionPipelines};
-use crate::transfer::{
-    contain_device_loss, create_storage_buffer, download_buffer, download_f32, operation_lost,
-};
+use crate::transfer::{create_storage_buffer, download_buffer, download_f32, operation_lost};
 use crate::vram::WgpuAllocProbe;
 use crate::warp::{self, WarpPipelines};
 
@@ -42,17 +45,13 @@ pub struct GpuBackend {
     /// because [`VramBudget::acquire_owned`] needs no geometry at
     /// construction -- each call takes the calling tile's own byte cost. See
     /// [`Self::with_max_device_bytes`] for the non-singleton constructor a
-    /// test uses to drive a deliberately tiny ceiling.
+    /// test uses to drive a deliberately tiny ceiling. It also holds the
+    /// device budget in force and the `--max-vram` ceiling.
     budget: Arc<VramBudget>,
     /// Whether the adapter is integrated, which scales a tile's permit bytes
-    /// by its kind ([`permit_bytes`]).
+    /// by its kind (`permit_bytes`) and holds its budget at its integrated
+    /// cap or the `--max-vram` ceiling if lower.
     integrated: bool,
-    /// The settled budget and its provenance, reported through
-    /// [`Self::device_budget`].
-    device_budget: DeviceBudget,
-    /// The budget before any ceiling, reported through
-    /// [`Self::probed_budget`].
-    probed_budget: DeviceBudget,
     /// The ECC alignment kernels and the templates their sessions share.
     ecc: EccState,
 }
@@ -60,34 +59,28 @@ pub struct GpuBackend {
 impl GpuBackend {
     fn with_budget(
         device: &'static SharedDevice,
-        device_budget: DeviceBudget,
-        probed_budget: DeviceBudget,
+        base: DeviceBudget,
+        ceiling: Option<u64>,
         integrated: bool,
+        integrated_cap: u64,
     ) -> Self {
         GpuBackend {
             device,
             fuse_pipelines: FusionPipelines::new(),
             warp_pipelines: WarpPipelines::new(),
-            budget: Arc::new(VramBudget::new(gate_bytes(
-                device_budget.bytes(),
-                integrated,
-            ))),
+            budget: Arc::new(
+                VramBudget::new(base, ceiling, integrated).with_integrated_cap(integrated_cap),
+            ),
             integrated,
-            device_budget,
-            probed_budget,
             ecc: EccState::default(),
         }
     }
 
-    /// Probes the device for a working budget
-    /// ([`probe_budget`] over a real [`WgpuAllocProbe`]), limits it for an
-    /// integrated adapter ([`settle_device_budget`]), applies `ceiling`
-    /// (never raising, only ever lowering -- [`DeviceBudget::capped_to`]),
-    /// and builds the backend. `Err(GpuError::VramExhausted)` when the probe
-    /// refused all the way down to `crate::budget::PROBE_MIN_DEVICE_BYTES`:
-    /// the device cannot serve even the smallest budget -- only this
-    /// startup case falls back to the CPU path; a mid-run exhaustion after
-    /// this probe already succeeded does not.
+    /// Probes the device ([`probe_budget`]), settles the budget it starts from
+    /// ([`settle_device_budget`]) and applies `ceiling`, which only ever
+    /// lowers it. `Err(GpuError::VramExhausted)` when the probe is refused
+    /// down to `crate::budget::PROBE_MIN_DEVICE_BYTES`: only this startup
+    /// case falls back to the CPU path.
     fn probed(device: &'static SharedDevice, ceiling: Option<u64>) -> Result<GpuBackend, GpuError> {
         let device_type = device.adapter().get_info().device_type;
         let probe = WgpuAllocProbe::new(device.device());
@@ -101,10 +94,27 @@ impl GpuBackend {
                     });
                 }
             };
-        let (in_force, settled) = settle_device_budget(probed_bytes, device_type, ceiling);
+        let base = settle_device_budget(probed_bytes, device_type);
         let integrated = device_type == wgpu::DeviceType::IntegratedGpu;
+        let integrated_cap = if integrated {
+            let facts = SysinfoProbe::new().facts();
+            let cap = integrated_cap_for(&facts);
+            tracing::info!(
+                cap_bytes = cap,
+                usable_memory_bytes = facts.usable_memory(),
+                set_by_ram_share = cap < INTEGRATED_BUDGET_CAP_BYTES,
+                "integrated GPU budget cap"
+            );
+            cap
+        } else {
+            INTEGRATED_BUDGET_CAP_BYTES
+        };
         Ok(GpuBackend::with_budget(
-            device, in_force, settled, integrated,
+            device,
+            base,
+            ceiling,
+            integrated,
+            integrated_cap,
         ))
     }
 
@@ -116,7 +126,13 @@ impl GpuBackend {
     pub fn with_max_device_bytes(max_device_bytes: u64) -> Result<GpuBackend, &'static GpuError> {
         let device = shared_device()?;
         let budget = DeviceBudget::explicit(max_device_bytes);
-        Ok(GpuBackend::with_budget(device, budget, budget, false))
+        Ok(GpuBackend::with_budget(
+            device,
+            budget,
+            None,
+            false,
+            INTEGRATED_BUDGET_CAP_BYTES,
+        ))
     }
 
     /// The budget wrapping [`Self::warp_fuse_tile`]'s dispatch -- the
@@ -125,41 +141,50 @@ impl GpuBackend {
         &self.budget
     }
 
-    /// The settled device-byte budget and where it came from.
-    pub fn device_budget(&self) -> DeviceBudget {
-        self.device_budget
+    /// The shared budget itself, for a test that takes a permit beside the
+    /// tiles'.
+    #[cfg(feature = "gpu-tests")]
+    pub fn budget_handle(&self) -> Arc<VramBudget> {
+        Arc::clone(&self.budget)
     }
 
-    /// The device-byte budget the probe settled on, before any ceiling: the
-    /// most a ceiling can usefully name. [`Self::device_budget`] is this
-    /// lowered by the ceiling the backend was built with.
-    pub fn probed_budget(&self) -> DeviceBudget {
-        self.probed_budget
+    /// The device-byte budget in force now and where it came from. On an
+    /// integrated adapter it follows the run's claim
+    /// ([`TileBackend::claim_device_budget`]).
+    pub fn device_budget(&self) -> DeviceBudget {
+        self.budget.device_budget()
+    }
+
+    /// Whether the adapter is integrated.
+    pub(crate) fn integrated(&self) -> bool {
+        self.integrated
+    }
+
+    /// The most a `--max-vram` ceiling can usefully name: the probed device
+    /// bytes. `None` on an integrated adapter, whose budget is held to its
+    /// integrated cap, so a cap there can only lower it.
+    pub fn cap_maximum(&self) -> Option<u64> {
+        (!self.integrated).then(|| self.budget.base_bytes())
     }
 
     /// Refuses a `width x height` read rect at `samples_per_pixel` whose
-    /// largest buffer or widest 1-D dispatch (one invocation per sample) the
-    /// device's limits cannot take -- what wgpu validates a dispatch against,
-    /// not the adapter's own headroom, which the message only names.
+    /// largest buffer the device's limits cannot take -- what wgpu validates a
+    /// dispatch against, not the adapter's own headroom, which the message
+    /// only names.
     fn check_tile(
         &self,
         width: u32,
         height: u32,
         samples_per_pixel: u32,
-        warped: bool,
+        range_projection: bool,
     ) -> Result<(), GpuError> {
         let limits = self.device.limits();
-        let largest = largest_buffer_bytes(width, height, samples_per_pixel, warped);
-        let mut shortfalls = buffer_limit_shortfalls(
+        let largest = largest_buffer_bytes(width, height, samples_per_pixel, range_projection);
+        let shortfalls = buffer_limit_shortfalls(
             largest,
             limits.max_storage_buffer_binding_size,
             limits.max_buffer_size,
         );
-        let invocations = u64::from(width) * u64::from(height) * u64::from(samples_per_pixel);
-        shortfalls.extend(dispatch_limit_shortfall(
-            invocations,
-            limits.max_compute_workgroups_per_dimension,
-        ));
         if shortfalls.is_empty() {
             Ok(())
         } else {
@@ -176,11 +201,11 @@ impl TileBackend for GpuBackend {
         self.device.info().clone()
     }
 
-    fn max_tile_size(&self, samples_per_pixel: u32) -> u32 {
+    fn max_tile_size(&self, samples_per_pixel: u32, method: FuseMethod) -> u32 {
         let limits = self.device.limits();
         max_tile_side(
             samples_per_pixel,
-            limits.max_compute_workgroups_per_dimension,
+            projects_range(method),
             limits.max_storage_buffer_binding_size,
             limits.max_buffer_size,
         )
@@ -191,19 +216,93 @@ impl TileBackend for GpuBackend {
         width: u32,
         height: u32,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
         transforms: &[Transform],
         sample_format: SampleFormat,
     ) -> Option<String> {
-        let (bytes, _) = tile_bytes(
+        let bytes = tile_bytes(
             width,
             height,
             samples_per_pixel,
-            levels,
-            transforms,
+            method,
+            any_warped(transforms),
+            transforms.len(),
             sample_format,
         );
-        tile_shortfall_message(width, height, bytes, self.device_budget.bytes())
+        let budget = if self.integrated {
+            self.budget.ceiling()?
+        } else {
+            self.budget.device_budget().bytes()
+        };
+        tile_shortfall_message(width, height, bytes, budget)
+    }
+
+    fn device_tiles_in_flight(
+        &self,
+        width: u32,
+        height: u32,
+        samples_per_pixel: u32,
+        method: FuseMethod,
+        transforms: &[Transform],
+        sample_format: SampleFormat,
+    ) -> Option<usize> {
+        let warped = any_warped(transforms);
+        let bytes = tile_bytes(
+            width,
+            height,
+            samples_per_pixel,
+            method,
+            warped,
+            transforms.len(),
+            sample_format,
+        );
+        let permit = permit_bytes(bytes, warped, self.integrated).max(1);
+        usize::try_from(self.budget.gate_bytes_at_cap() / permit).ok()
+    }
+
+    /// A warped discrete run creates and fills a staging buffer per frame on
+    /// the host and waits for no frame; an unwarped one is bound by the device,
+    /// and an integrated adapter waits per frame.
+    fn derived_tiles_keep_host_workers(
+        &self,
+        _method: FuseMethod,
+        transforms: &[Transform],
+    ) -> bool {
+        !self.integrated && any_warped(transforms)
+    }
+
+    fn claim_device_budget(
+        &self,
+        width: u32,
+        height: u32,
+        samples_per_pixel: u32,
+        method: FuseMethod,
+        transforms: &[Transform],
+        sample_format: SampleFormat,
+        tiles_in_flight: usize,
+    ) -> Option<DeviceClaim> {
+        if !self.integrated {
+            return None;
+        }
+        let warped = any_warped(transforms);
+        let bytes = tile_bytes(
+            width,
+            height,
+            samples_per_pixel,
+            method,
+            warped,
+            transforms.len(),
+            sample_format,
+        );
+        let claim = self
+            .budget
+            .claim(integrated_device_budget(bytes, warped, tiles_in_flight));
+        let in_force = self.budget.device_budget();
+        Some(DeviceClaim::new(
+            in_force.bytes(),
+            in_force.provenance(),
+            Box::new(claim),
+        ))
     }
 
     fn warp_tile(
@@ -215,7 +314,7 @@ impl TileBackend for GpuBackend {
         dst: Rect,
         transform: &Transform,
     ) -> Result<WarpedTile, AlignError> {
-        self.check_tile(dst.width, dst.height, samples_per_pixel, true)?;
+        self.check_tile(dst.width, dst.height, samples_per_pixel, false)?;
         warp::warp_tile_gpu(
             self.device,
             &self.warp_pipelines,
@@ -232,24 +331,42 @@ impl TileBackend for GpuBackend {
         &self,
         reader: &dyn TileReader,
         frame: (u32, u32),
-        transforms: &[Transform],
+        transforms: &TransformSlots,
         rect: Rect,
+        cone: Rect,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
     ) -> Result<TileOutput, AlgorithmError> {
-        self.warp_fuse::<u16>(reader, frame, transforms, rect, samples_per_pixel, levels)
+        self.warp_fuse::<u16>(
+            reader,
+            frame,
+            transforms,
+            rect,
+            cone,
+            samples_per_pixel,
+            method,
+        )
     }
 
     fn warp_fuse_tile_f32(
         &self,
         reader: &dyn TileReader,
         frame: (u32, u32),
-        transforms: &[Transform],
+        transforms: &TransformSlots,
         rect: Rect,
+        cone: Rect,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
     ) -> Result<TileOutput<f32>, AlgorithmError> {
-        self.warp_fuse::<f32>(reader, frame, transforms, rect, samples_per_pixel, levels)
+        self.warp_fuse::<f32>(
+            reader,
+            frame,
+            transforms,
+            rect,
+            cone,
+            samples_per_pixel,
+            method,
+        )
     }
 
     fn device_lost(&self) -> bool {
@@ -259,32 +376,74 @@ impl TileBackend for GpuBackend {
     fn device_lost_reason(&self) -> Option<String> {
         errors::compute_device_lost_detail().map(str::to_owned)
     }
+
+    fn take_in_flight_reductions(&self) -> Vec<(usize, usize)> {
+        self.budget.take_in_flight_reductions()
+    }
 }
 
 impl GpuBackend {
     /// The body of [`TileBackend::warp_fuse_tile`] and
     /// [`TileBackend::warp_fuse_tile_f32`]: the budget permit and error
     /// scopes around one tile, read back as `O`.
+    ///
+    /// Waits for every transform before taking the permit, so a tile fuses
+    /// once the alignment has finished; the host path alone overlaps frame by
+    /// frame.
+    #[allow(clippy::too_many_arguments)]
     fn warp_fuse<O: FusedSample>(
         &self,
         reader: &dyn TileReader,
         frame: (u32, u32),
-        transforms: &[Transform],
+        transforms: &TransformSlots,
         rect: Rect,
+        cone: Rect,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
     ) -> Result<TileOutput<O>, AlgorithmError> {
-        let (bytes, warped) = tile_bytes(
+        // Every slot is awaited before the permit is taken: a tile holding
+        // budget while it waits could starve the alignment that publishes
+        // the slot it waits for.
+        for i in 0..transforms.len() {
+            transforms.wait(i)?;
+        }
+        let warped = transforms.warped_or_pending();
+        let bytes = tile_bytes(
             rect.width,
             rect.height,
             samples_per_pixel,
-            levels,
-            transforms,
+            method,
+            warped,
+            transforms.len(),
             reader.sample_format(),
         );
-        self.check_tile(rect.width, rect.height, samples_per_pixel, warped)?;
+        self.check_tile(
+            rect.width,
+            rect.height,
+            samples_per_pixel,
+            projects_range(method),
+        )?;
 
-        self.scoped(permit_bytes(bytes, warped, self.integrated), || {
+        // Room for resident frames is counted in permit bytes, so keeping them
+        // never lowers the tiles in flight.
+        let frame_bytes = resident_frame_bytes(
+            rect.width,
+            rect.height,
+            samples_per_pixel,
+            reader.sample_format(),
+        );
+        let resident = if projects_range(method) {
+            self.budget.resident_frames(
+                permit_bytes(bytes, warped, self.integrated),
+                permit_bytes(frame_bytes, warped, self.integrated),
+                transforms.len(),
+            )
+        } else {
+            0
+        };
+        let held = bytes + resident as u64 * frame_bytes;
+
+        self.scoped(permit_bytes(held, warped, self.integrated), || {
             crate::stack_tile::warp_fuse_tile_gpu::<O>(
                 self.device,
                 &self.warp_pipelines,
@@ -293,49 +452,97 @@ impl GpuBackend {
                 frame,
                 transforms,
                 rect,
+                cone,
                 samples_per_pixel,
-                levels,
+                method,
                 self.integrated,
+                resident,
             )
         })
     }
 
     /// Runs one tile's device work under a budget permit of `bytes` and the
-    /// error scopes.
+    /// error scopes. A refused allocation lowers the tiles in flight to half
+    /// the live count and runs the tile again at the lower limit; a refusal at
+    /// a limit of one is returned as [`AlgorithmError::DeviceOutOfMemory`] for
+    /// the host to finish the tile.
     fn scoped<T>(
+        &self,
+        bytes: u64,
+        run: impl Fn() -> Result<T, AlgorithmError>,
+    ) -> Result<T, AlgorithmError> {
+        loop {
+            let admitted_limit = self.budget.in_flight_limit();
+            let _permit = self.budget.acquire_owned(bytes);
+            match self.attempt(&run) {
+                Err(AlgorithmError::DeviceOutOfMemory { .. })
+                    if self.budget.lower_in_flight(admitted_limit) => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// One attempt of [`Self::scoped`] without a retry, for a scale session's
+    /// calls: the session's retained permit holds a slot, so a retry at a
+    /// limit of one would wait on itself.
+    fn scoped_once<T>(
         &self,
         bytes: u64,
         run: impl FnOnce() -> Result<T, AlgorithmError>,
     ) -> Result<T, AlgorithmError> {
         let _permit = self.budget.acquire_owned(bytes);
+        self.attempt(run)
+    }
 
+    fn attempt<T>(
+        &self,
+        run: impl FnOnce() -> Result<T, AlgorithmError>,
+    ) -> Result<T, AlgorithmError> {
         // Both scopes are pushed and popped on this one rayon worker: wgpu
         // routes an error to the innermost matching scope of the *raising*
         // thread. One pair per tile, never per pyramid level -- a validation
-        // error names its kernel from the dispatch label instead.
+        // error names its kernel from the dispatch label instead. The
+        // out-of-memory scope is the outer one, so a refusal wins over the
+        // validation errors it causes: after a refusal `create_buffer` hands
+        // back error buffers, and using them raises validation errors, which
+        // route to the other scope.
         let device = self.device.device();
-        let result = errors::with_compute_validation_scope(device, || {
-            let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let result = contain_device_loss(device, operation_lost, run)
-                .map_err(AlgorithmError::from)
-                .and_then(std::convert::identity);
-            let oom = block_on(scope.pop());
-            match oom {
-                // `result`'s `Ok` value is discarded even if the dispatch
-                // otherwise "succeeded": after an OOM, `create_buffer` has
-                // handed back error buffers whose use raises *validation*
-                // errors, which route to a different filter. A mid-run
-                // exhaustion fails the run; it never falls back to the host.
-                Some(err) => Err(GpuError::DeviceOutOfMemory {
-                    detail: err.to_string(),
+        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let inner = errors::with_compute_validation_scope(device, || {
+            focusforge_core::gpu::catch_device_call_panic(run)
+        });
+        let refused = block_on(scope.pop());
+        let out_of_memory = |err: wgpu::Error| AlgorithmError::DeviceOutOfMemory {
+            detail: err.to_string(),
+        };
+        // The value of a refused tile is discarded even if the dispatch
+        // otherwise "succeeded".
+        let result = match (inner, refused) {
+            (Ok(Ok(result)), None) => result,
+            (Ok(Ok(_)) | Err(_), Some(err)) => Err(out_of_memory(err)),
+            (Err(validation), None) => Err(validation.into()),
+            // A refused staging buffer makes the queue write panic on a
+            // healthy device; the refusal is in the scope.
+            (Ok(Err(panic)), refused) => {
+                if crate::device::await_loss(device) {
+                    Err(operation_lost().into())
+                } else if let Some(err) = refused {
+                    drop(panic);
+                    Err(out_of_memory(err))
+                } else {
+                    panic.resume()
                 }
-                .into()),
-                None => result,
             }
-        })
-        .map_err(AlgorithmError::from)
-        .and_then(std::convert::identity);
+        };
 
+        #[cfg(feature = "gpu-tests")]
+        let result = if forced_out_of_memory() {
+            Err(AlgorithmError::DeviceOutOfMemory {
+                detail: "refused by FF_FORCE_OUT_OF_MEMORY".to_string(),
+            })
+        } else {
+            result
+        };
         #[cfg(feature = "gpu-tests")]
         forced_device_loss(self.device);
 
@@ -360,7 +567,7 @@ impl SharpnessBackend for GpuBackend {
             .check_tile(read.width, read.height, samples_per_pixel, false)
             .map_err(|error| tracing::info!(%error, "sharpness tile declined"))
             .is_ok()
-            && bytes <= self.device_budget.bytes();
+            && bytes <= self.budget.device_budget().bytes();
         if !fits {
             return Ok(None);
         }
@@ -410,7 +617,7 @@ impl SharpnessBackend for GpuBackend {
         if !fits {
             return Ok(None);
         }
-        let peaks = self.scoped(retained, || {
+        let peaks = self.scoped_once(retained, || {
             Ok(tiles
                 .iter()
                 .map(|(read, _)| {
@@ -453,7 +660,7 @@ impl ScalePeaks for ScaleSession<'_> {
     ) -> Result<(), AlgorithmError> {
         let read = self.tiles[tile].0;
         let bytes = sharpness_bytes_per_tile(read.width, read.height, self.spp);
-        self.backend.scoped(bytes, || {
+        self.backend.scoped_once(bytes, || {
             fuse::sharpness::fold_tile(
                 self.backend.device,
                 &self.backend.fuse_pipelines,
@@ -470,7 +677,7 @@ impl ScalePeaks for ScaleSession<'_> {
         let backend = self.backend;
         let (gpu, queue) = (backend.device.device(), backend.device.queue());
         let bytes = BINS as u64 * 4;
-        backend.scoped(bytes, || {
+        backend.scoped_once(bytes, || {
             let histogram = create_storage_buffer(gpu, bytes, "focusforge-gpu-sharpness-histogram");
             let mut batch = fuse::TileBatch::new(gpu, queue);
             for (peaks, &(read, interior)) in self.peaks.iter().zip(&self.tiles) {
@@ -500,7 +707,7 @@ impl ScalePeaks for ScaleSession<'_> {
         let (read, interior) = self.tiles[tile];
         let backend = self.backend;
         let pixels = read.width as usize * read.height as usize;
-        backend.scoped(pixels as u64 * 4, || {
+        backend.scoped_once(pixels as u64 * 4, || {
             let all = download_f32(
                 backend.device.device(),
                 backend.device.queue(),
@@ -517,29 +724,47 @@ impl ScalePeaks for ScaleSession<'_> {
     }
 }
 
-/// The device bytes of one `width x height` tile, and whether any frame is
-/// warped. The identity test is the one `stack_tile`'s per-frame check makes,
-/// folded into one flag for the whole tile's byte-cost model (`crate::budget`).
-fn tile_bytes(
+/// Whether any frame is warped: the identity test `stack_tile`'s per-frame
+/// check makes, folded into the one flag of the tile's byte-cost model
+/// (`crate::budget`).
+fn any_warped(transforms: &[Transform]) -> bool {
+    transforms.iter().any(|t| *t != Transform::identity())
+}
+
+/// The device bytes of one `width x height` tile, `warped` when any frame is.
+pub fn tile_bytes(
     width: u32,
     height: u32,
     samples_per_pixel: u32,
-    levels: u32,
-    transforms: &[Transform],
+    method: FuseMethod,
+    warped: bool,
+    frame_count: usize,
     sample_format: SampleFormat,
-) -> (u64, bool) {
-    let warped = transforms.iter().any(|t| *t != Transform::identity());
-    (
-        device_bytes_per_tile(
-            width,
-            height,
-            samples_per_pixel,
+) -> u64 {
+    match method {
+        FuseMethod::Laplacian {
             levels,
-            warped,
-            sample_format,
-        ),
-        warped,
-    )
+            range_projection,
+        } => {
+            let projection = range_projection.map_or(0, |_| {
+                range_projection_bytes(width, height, warped, frame_count)
+            });
+            device_bytes_per_tile(
+                width,
+                height,
+                samples_per_pixel,
+                levels,
+                warped,
+                sample_format,
+            ) + projection
+        }
+        FuseMethod::WeightedAverage { .. } => {
+            weighted_average_bytes_per_tile(width, height, samples_per_pixel, warped, sample_format)
+        }
+        FuseMethod::DepthMap { .. } => {
+            depth_map_bytes_per_tile(width, height, samples_per_pixel, warped, sample_format)
+        }
+    }
 }
 
 impl AlignBackend for GpuBackend {
@@ -588,6 +813,30 @@ pub(crate) fn forced_device_loss(device: &SharedDevice) {
     if GPU_OPERATIONS.fetch_add(1, Ordering::SeqCst) + 1 == after {
         device.force_loss();
     }
+}
+
+/// Whether this device attempt is refused: `FF_FORCE_OUT_OF_MEMORY=N` refuses
+/// the `N`th attempt once, `N..` every attempt from the `N`th on; fused tiles,
+/// sharpness tiles and ECC iterations count alike. An absent or unparsable
+/// value refuses nothing.
+#[cfg(feature = "gpu-tests")]
+pub(crate) fn forced_out_of_memory() -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+    let Ok(value) = std::env::var("FF_FORCE_OUT_OF_MEMORY") else {
+        return false;
+    };
+    let (digits, from_then_on) = match value.strip_suffix("..") {
+        Some(digits) => (digits, true),
+        None => (value.as_str(), false),
+    };
+    let Ok(nth) = digits.parse::<usize>() else {
+        return false;
+    };
+    let attempt = ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
+    attempt == nth || (from_then_on && attempt > nth)
 }
 
 /// Destroys the shared device inside the `FF_FORCE_DEVICE_LOST_IN_READBACK`th
@@ -676,33 +925,57 @@ pub fn vram_cap_settled() -> bool {
         || matches!(settled_device(), Some(Err(_)))
 }
 
+const CONTINUING_ON_CPU: &str = "; continuing on the CPU path";
+
 /// Resolves whether a stack run over `algorithm_id` takes the GPU path, and
 /// a one-line, human-readable account of the choice either way. This crate
-/// ships a WGSL port of exactly one stacking algorithm, so every other id
-/// stays on the CPU path without attempting an adapter probe. `no_gpu`
-/// forces the CPU path regardless of `algorithm_id`; `max_vram` is a
-/// ceiling-only cap on the probed device budget.
+/// ships WGSL ports of the three stacking algorithms, so every other id stays
+/// on the CPU path without attempting an adapter probe. `request` can force
+/// either path; `max_vram` is a ceiling-only cap on the probed device budget.
+/// A [`DeviceRequest::Measured`] backend caches its verdicts under
+/// `data_dir`. [`DeviceRequest::Gpu`] without a usable adapter is an `Err`
+/// naming the adapter failure.
 pub fn backend_for(
     algorithm_id: &str,
-    no_gpu: bool,
+    request: DeviceRequest,
     max_vram: Option<u64>,
-) -> (Option<&'static GpuBackend>, String) {
+    data_dir: Option<&std::path::Path>,
+) -> Result<(Option<&'static MeasuredBackend>, String), String> {
     use focusforge_core::algorithm::StackAlgorithm;
-    if algorithm_id != focusforge_core::fuse::laplacian::Laplacian.id() {
+    if ![
+        focusforge_core::fuse::laplacian::Laplacian.id(),
+        focusforge_core::fuse::weighted_average::WeightedAverage.id(),
+        focusforge_core::fuse::depth_map::DepthMap.id(),
+    ]
+    .contains(&algorithm_id)
+    {
         // No adapter attempted, and nothing to report: an algorithm with no
         // GPU kernel stays on the CPU path silently, exactly as if this
         // function had never been called.
-        return (None, String::new());
+        return Ok((None, String::new()));
     }
-    if no_gpu {
-        return (None, "--cpu given: forcing the CPU path".to_string());
+    if request == DeviceRequest::Cpu {
+        return Ok((None, "--cpu given: forcing the CPU path".to_string()));
     }
     match compute_backend(max_vram) {
-        Ok(backend) => (
-            Some(backend),
-            format!("adapter selected: {}; using the GPU path", backend.info()),
-        ),
-        Err(line) => (None, line),
+        Ok(gpu) => {
+            // One small allocation per run, kept for the `'static` the
+            // pipeline's request requires.
+            let backend: &'static MeasuredBackend = Box::leak(Box::new(MeasuredBackend::new(
+                gpu,
+                request == DeviceRequest::Measured,
+                data_dir,
+            )));
+            Ok((
+                Some(backend),
+                format!("adapter selected: {}; using the GPU path", gpu.info()),
+            ))
+        }
+        Err(line) if request == DeviceRequest::Gpu => Err(format!(
+            "--gpu given, but {}",
+            line.strip_suffix(CONTINUING_ON_CPU).unwrap_or(&line)
+        )),
+        Err(line) => Ok((None, line)),
     }
 }
 
@@ -885,19 +1158,13 @@ fn compute_backend(max_vram: Option<u64>) -> Result<&'static GpuBackend, String>
     gpu_backend_capped(max_vram).map_err(cpu_fallback_line)
 }
 
-/// Largest device budget an integrated adapter settles at. Its memory is
-/// shared host RAM, so the allocation probe succeeds at startup for memory
-/// the run later needs. On an Intel UHD 620 laptop an 18-frame 15 MP stack
-/// lost the device with 2 GiB or more and finished with 1 GiB.
-const INTEGRATED_MAX_DEVICE_BYTES: u64 = 1 << 30;
-
-/// The first request of the VRAM probe: an integrated adapter's budget is
-/// limited to [`INTEGRATED_MAX_DEVICE_BYTES`] anyway, so asking for more only
-/// commits shared host memory the run never uses. The start never depends on
-/// `--max-vram`, because the probed budget is reported before any ceiling.
+/// The first request of the VRAM probe. An integrated adapter's memory is
+/// shared host RAM, so the probe asks it for the floor only: reserving more
+/// commits memory the run does not use, and its budget never exceeds its
+/// integrated cap.
 fn probe_start(device_type: wgpu::DeviceType) -> u64 {
     match device_type {
-        wgpu::DeviceType::IntegratedGpu => INTEGRATED_MAX_DEVICE_BYTES,
+        wgpu::DeviceType::IntegratedGpu => PROBE_MIN_DEVICE_BYTES,
         wgpu::DeviceType::DiscreteGpu
         | wgpu::DeviceType::VirtualGpu
         | wgpu::DeviceType::Cpu
@@ -905,24 +1172,17 @@ fn probe_start(device_type: wgpu::DeviceType) -> u64 {
     }
 }
 
-/// The device budget in force and the probed budget it was derived from, in
-/// that order. An integrated adapter's probed bytes are limited to
-/// [`INTEGRATED_MAX_DEVICE_BYTES`], other adapters' are kept; `ceiling`
-/// (`--max-vram`) only ever lowers the budget in force.
-fn settle_device_budget(
-    probed_bytes: u64,
-    device_type: wgpu::DeviceType,
-    ceiling: Option<u64>,
-) -> (DeviceBudget, DeviceBudget) {
-    let bytes = match device_type {
-        wgpu::DeviceType::IntegratedGpu => probed_bytes.min(INTEGRATED_MAX_DEVICE_BYTES),
+/// The budget a backend starts from: the probed bytes, kept on every adapter
+/// but an integrated one, whose budget is [`UNCLAIMED_FLOOR`] until a run
+/// claims more.
+fn settle_device_budget(probed_bytes: u64, device_type: wgpu::DeviceType) -> DeviceBudget {
+    match device_type {
+        wgpu::DeviceType::IntegratedGpu => DeviceBudget::probed(UNCLAIMED_FLOOR),
         wgpu::DeviceType::DiscreteGpu
         | wgpu::DeviceType::VirtualGpu
         | wgpu::DeviceType::Cpu
-        | wgpu::DeviceType::Other => probed_bytes,
-    };
-    let probed = DeviceBudget::probed(bytes);
-    (probed.capped_to(ceiling), probed)
+        | wgpu::DeviceType::Other => DeviceBudget::probed(probed_bytes),
+    }
 }
 
 /// Whether an adapter of this type may run fusion and alignment: a software
@@ -941,7 +1201,7 @@ fn compute_adapter_usable(device_type: wgpu::DeviceType) -> bool {
 /// refuses.
 fn software_adapter_line(adapter: &str) -> String {
     tracing::info!(adapter, "software adapter refused for compute");
-    format!("only a software adapter ({adapter}) is available; continuing on the CPU path")
+    format!("only a software adapter ({adapter}) is available{CONTINUING_ON_CPU}")
 }
 
 /// One short stderr line naming the reason class only: a missing adapter and
@@ -963,21 +1223,63 @@ fn cpu_fallback_line(reason: &GpuError) -> String {
             format!("device cannot serve even the minimum VRAM budget of {floor_bytes} bytes")
         }
     };
-    format!("{class}; continuing on the CPU path")
+    format!("{class}{CONTINUING_ON_CPU}")
 }
 
 #[cfg(test)]
 mod tests {
+    use super::TransformSlots;
     use super::{
-        INTEGRATED_MAX_DEVICE_BYTES, LazyAlignBackend, align_backend_for, backend_for,
-        compute_adapter_usable, cpu_fallback_line, probe_start, settle_device_budget,
-        settled_backend, software_adapter_line, vram_cap_settled,
+        GpuBackend, LazyAlignBackend, align_backend_for, backend_for, compute_adapter_usable,
+        cpu_fallback_line, probe_budget, probe_start, settle_device_budget, settled_backend,
+        software_adapter_line, tile_bytes, vram_cap_settled,
     };
-    use crate::device::GpuError;
-    use focusforge_core::algorithm::{AlignAlgorithm, StackAlgorithm};
-    use focusforge_core::align::PyramidalEcc;
+    use crate::DeviceRequest;
+    use crate::budget::{
+        DeviceBudget, INTEGRATED_BUDGET_CAP_BYTES, PROBE_MIN_DEVICE_BYTES, ProbeOutcome,
+        UNCLAIMED_FLOOR, depth_map_bytes_per_tile, device_bytes_per_tile, integrated_device_budget,
+        permit_bytes, range_projection_bytes, tile_shortfall_message,
+        weighted_average_bytes_per_tile,
+    };
+    use crate::device::{GpuError, shared_device};
+    use focusforge_core::algorithm::{AlgorithmError, AlignAlgorithm, StackAlgorithm};
+    use focusforge_core::align::{PyramidalEcc, Transform};
+    use focusforge_core::fuse::depth_map::DepthMap;
     use focusforge_core::fuse::laplacian::Laplacian;
+    use focusforge_core::fuse::weighted_average::WeightedAverage;
+    use focusforge_core::gpu::{FuseMethod, TileBackend};
     use focusforge_core::params::Provenance;
+    use focusforge_core::test_algorithms::MemStack;
+    use focusforge_core::tile::{Rect, SampleFormat};
+
+    #[test]
+    fn range_projection_bytes_reach_the_tile_model_only_when_on() {
+        let off = FuseMethod::Laplacian {
+            levels: 2,
+            range_projection: None,
+        };
+        let on = FuseMethod::Laplacian {
+            levels: 2,
+            range_projection: Some(4),
+        };
+        let warped = [
+            Transform::identity(),
+            Transform::similarity(1.01, 0.0, 0.5, 0.5),
+        ];
+        for (transforms, is_warped) in [(&warped[..1], false), (&warped[..], true)] {
+            for format in [SampleFormat::U16, SampleFormat::F32] {
+                let base = tile_bytes(40, 24, 3, off, is_warped, transforms.len(), format);
+                assert_eq!(base, device_bytes_per_tile(40, 24, 3, 2, is_warped, format));
+                let bytes = tile_bytes(40, 24, 3, on, is_warped, transforms.len(), format);
+                assert_eq!(
+                    bytes,
+                    base + range_projection_bytes(40, 24, is_warped, transforms.len())
+                );
+                assert!(tile_shortfall_message(40, 24, bytes, bytes - 1).is_some());
+                assert!(tile_shortfall_message(40, 24, bytes, bytes).is_none());
+            }
+        }
+    }
 
     #[test]
     fn cpu_fallback_line_names_the_reason_class_without_detail() {
@@ -1047,14 +1349,22 @@ mod tests {
     #[test]
     fn backend_for_cpu_selection() {
         for max_vram in [None, Some(0)] {
-            let (backend, message) = backend_for(Laplacian.id(), true, max_vram);
-            assert!(backend.is_none());
-            assert_eq!(message, "--cpu given: forcing the CPU path");
-
-            for no_gpu in [false, true] {
-                let (backend, message) = backend_for("unsupported", no_gpu, max_vram);
+            for id in [Laplacian.id(), WeightedAverage.id(), DepthMap.id()] {
+                let (backend, message) =
+                    backend_for(id, DeviceRequest::Cpu, max_vram, None).expect("--cpu never fails");
                 assert!(backend.is_none());
-                assert!(message.is_empty());
+                assert_eq!(message, "--cpu given: forcing the CPU path", "{id}");
+            }
+
+            for request in [
+                DeviceRequest::Measured,
+                DeviceRequest::Cpu,
+                DeviceRequest::Gpu,
+            ] {
+                let (backend, message) = backend_for("dummy-stack", request, max_vram, None)
+                    .expect("an algorithm with no kernel never fails");
+                assert!(backend.is_none(), "{request:?}");
+                assert!(message.is_empty(), "{request:?}");
             }
         }
     }
@@ -1102,10 +1412,10 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
-    fn probe_start_is_the_integrated_ceiling_only_on_integrated() {
+    fn probe_start_is_the_floor_only_on_integrated() {
         assert_eq!(
             probe_start(wgpu::DeviceType::IntegratedGpu),
-            INTEGRATED_MAX_DEVICE_BYTES
+            PROBE_MIN_DEVICE_BYTES
         );
         for device_type in [
             wgpu::DeviceType::DiscreteGpu,
@@ -1118,7 +1428,24 @@ mod tests {
     }
 
     #[test]
-    fn integrated_budget_leaves_every_other_device_type_at_the_probed_bytes() {
+    fn an_integrated_start_requests_the_floor_once() {
+        let requests = std::sync::Mutex::new(Vec::new());
+        let outcome = probe_budget(probe_start(wgpu::DeviceType::IntegratedGpu), |bytes| {
+            requests.lock().unwrap().push(bytes);
+            Ok(())
+        });
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Settled {
+                bytes: PROBE_MIN_DEVICE_BYTES,
+                attempts: 1
+            }
+        );
+        assert_eq!(*requests.lock().unwrap(), [PROBE_MIN_DEVICE_BYTES]);
+    }
+
+    #[test]
+    fn settling_keeps_the_probed_bytes_on_every_adapter_but_an_integrated_one() {
         for device_type in [
             wgpu::DeviceType::DiscreteGpu,
             wgpu::DeviceType::VirtualGpu,
@@ -1126,42 +1453,404 @@ mod tests {
             wgpu::DeviceType::Cpu,
         ] {
             for probed in [8 * GIB, 512 << 20] {
-                let (in_force, settled) = settle_device_budget(probed, device_type, None);
+                let settled = settle_device_budget(probed, device_type);
                 assert_eq!(settled.bytes(), probed, "{device_type:?} at {probed}");
                 assert_eq!(settled.provenance(), Provenance::Host);
-                assert_eq!(in_force, settled);
             }
         }
-    }
-
-    #[test]
-    fn integrated_budget_clamps_to_the_ceiling_and_keeps_a_lower_probe() {
-        let (in_force, settled) =
-            settle_device_budget(8 * GIB, wgpu::DeviceType::IntegratedGpu, None);
-        assert_eq!(settled.bytes(), INTEGRATED_MAX_DEVICE_BYTES);
-        assert_eq!(settled.provenance(), Provenance::Host);
-        assert_eq!(in_force, settled);
-
-        let floor = INTEGRATED_MAX_DEVICE_BYTES / 4;
-        let (_, settled) = settle_device_budget(floor, wgpu::DeviceType::IntegratedGpu, None);
-        assert_eq!(settled.bytes(), floor);
-        assert_eq!(settled.provenance(), Provenance::Host);
-    }
-
-    #[test]
-    fn integrated_budget_max_vram_only_lowers_it() {
-        let half = INTEGRATED_MAX_DEVICE_BYTES / 2;
-        let (in_force, settled) =
-            settle_device_budget(8 * GIB, wgpu::DeviceType::IntegratedGpu, Some(half));
-        assert_eq!(in_force.bytes(), half);
-        assert_eq!(in_force.provenance(), Provenance::Explicit);
-        assert_eq!(settled.bytes(), INTEGRATED_MAX_DEVICE_BYTES);
-
-        for ceiling in [2 * INTEGRATED_MAX_DEVICE_BYTES, u64::MAX] {
-            let (in_force, _) =
-                settle_device_budget(8 * GIB, wgpu::DeviceType::IntegratedGpu, Some(ceiling));
-            assert_eq!(in_force.bytes(), INTEGRATED_MAX_DEVICE_BYTES);
-            assert_eq!(in_force.provenance(), Provenance::Host);
+        for probed in [8 * GIB, PROBE_MIN_DEVICE_BYTES] {
+            let settled = settle_device_budget(probed, wgpu::DeviceType::IntegratedGpu);
+            assert_eq!(settled.bytes(), UNCLAIMED_FLOOR);
+            assert_eq!(settled.provenance(), Provenance::Host);
         }
+    }
+
+    /// A backend over the shared device with the integrated gate, built
+    /// without asking the adapter its type; `None` without a device.
+    fn integrated_backend(ceiling: Option<u64>) -> Option<GpuBackend> {
+        let device = shared_device().ok()?;
+        let floor = settle_device_budget(0, wgpu::DeviceType::IntegratedGpu);
+        Some(GpuBackend::with_budget(
+            device,
+            floor,
+            ceiling,
+            true,
+            INTEGRATED_BUDGET_CAP_BYTES,
+        ))
+    }
+
+    fn claim_at(
+        backend: &GpuBackend,
+        side: u32,
+        tiles_in_flight: usize,
+    ) -> Option<focusforge_core::gpu::DeviceClaim> {
+        backend.claim_device_budget(
+            side,
+            side,
+            3,
+            FuseMethod::Laplacian {
+                levels: 5,
+                range_projection: None,
+            },
+            &[],
+            SampleFormat::U16,
+            tiles_in_flight,
+        )
+    }
+
+    #[test]
+    fn claim_device_budget_is_clamped_to_the_integrated_cap() {
+        let Some(backend) = integrated_backend(None) else {
+            return;
+        };
+        assert_eq!(backend.device_budget().bytes(), UNCLAIMED_FLOOR);
+        assert_eq!(backend.cap_maximum(), None);
+
+        let model = device_bytes_per_tile(1536, 1536, 3, 5, false, SampleFormat::U16);
+        let one_run = integrated_device_budget(model, false, 8);
+        assert!(
+            one_run > INTEGRATED_BUDGET_CAP_BYTES,
+            "eight 1536 px tiles outgrow the cap"
+        );
+        let first = claim_at(&backend, 1536, 8).expect("an integrated backend claims");
+        assert_eq!(first.bytes(), INTEGRATED_BUDGET_CAP_BYTES);
+        assert_eq!(first.provenance(), Provenance::Host);
+        let second = claim_at(&backend, 2048, 32).expect("a second claim");
+        assert_eq!(second.bytes(), INTEGRATED_BUDGET_CAP_BYTES);
+        drop((first, second));
+        assert_eq!(backend.device_budget().bytes(), UNCLAIMED_FLOOR);
+    }
+
+    #[test]
+    fn claim_device_budget_under_a_ceiling_only_lowers_the_budget() {
+        let Some(below) = integrated_backend(Some(UNCLAIMED_FLOOR / 2)) else {
+            return;
+        };
+        let claim = claim_at(&below, 1536, 8).expect("an integrated backend claims");
+        assert_eq!(claim.bytes(), UNCLAIMED_FLOOR / 2);
+        assert_eq!(claim.provenance(), Provenance::Explicit);
+
+        let above = integrated_backend(Some(u64::MAX)).expect("the device is up");
+        let claim = claim_at(&above, 1536, 8).expect("an integrated backend claims");
+        assert_eq!(claim.provenance(), Provenance::Host);
+        assert_eq!(claim.bytes(), INTEGRATED_BUDGET_CAP_BYTES);
+    }
+
+    #[test]
+    fn an_integrated_planner_checks_a_tile_only_against_a_given_ceiling() {
+        let Some(open) = integrated_backend(None) else {
+            return;
+        };
+        let check = |backend: &GpuBackend| {
+            backend.tile_budget_shortfall(
+                1536,
+                1536,
+                3,
+                FuseMethod::Laplacian {
+                    levels: 5,
+                    range_projection: None,
+                },
+                &[],
+                SampleFormat::U16,
+            )
+        };
+        assert_eq!(check(&open), None, "no ceiling, no budget to exceed");
+        let tight = integrated_backend(Some(1 << 20)).expect("the device is up");
+        assert!(
+            check(&tight).is_some(),
+            "a ceiling below one tile refuses it"
+        );
+    }
+
+    #[test]
+    fn claim_device_budget_is_none_on_a_non_integrated_backend() {
+        let Ok(backend) = GpuBackend::with_max_device_bytes(8 * GIB) else {
+            return;
+        };
+        assert!(claim_at(&backend, 1536, 8).is_none());
+        assert_eq!(backend.cap_maximum(), Some(8 * GIB));
+        assert_eq!(backend.device_budget(), DeviceBudget::explicit(8 * GIB));
+    }
+
+    fn tiles_at(backend: &GpuBackend, side: u32, transforms: &[Transform]) -> Option<usize> {
+        backend.device_tiles_in_flight(
+            side,
+            side,
+            3,
+            FuseMethod::Laplacian {
+                levels: 5,
+                range_projection: None,
+            },
+            transforms,
+            SampleFormat::U16,
+        )
+    }
+
+    #[test]
+    fn device_tiles_in_flight_is_the_most_permits_the_gate_holds_at_its_cap() {
+        let warp = [Transform::translation(1.0, 0.0)];
+        let Some(open) = integrated_backend(None) else {
+            return;
+        };
+        for (side, warped) in [(1152, true), (2048, true), (1152, false), (2048, false)] {
+            let transforms: &[Transform] = if warped { &warp } else { &[] };
+            let held = tiles_at(&open, side, transforms).expect("an integrated backend reports");
+            let model = device_bytes_per_tile(side, side, 3, 5, warped, SampleFormat::U16);
+            // The claim of `held` tiles fits the cap, one more does not.
+            assert!(
+                integrated_device_budget(model, warped, held) <= INTEGRATED_BUDGET_CAP_BYTES,
+                "{side} px warped {warped}: {held}"
+            );
+            assert!(
+                integrated_device_budget(model, warped, held + 1) > INTEGRATED_BUDGET_CAP_BYTES,
+                "{side} px warped {warped}: {held}"
+            );
+        }
+        assert!(
+            tiles_at(&open, 2048, &[]) > tiles_at(&open, 2048, &warp),
+            "an unwarped tile holds fewer permit bytes"
+        );
+        // No claim is in force, yet the count is the gate at the cap.
+        assert_eq!(
+            tiles_at(&open, 1152, &warp),
+            Some(
+                (crate::budget::gate_bytes(INTEGRATED_BUDGET_CAP_BYTES, true)
+                    / device_bytes_per_tile(1152, 1152, 3, 5, true, SampleFormat::U16))
+                    as usize
+            )
+        );
+
+        let low = integrated_backend(Some(INTEGRATED_BUDGET_CAP_BYTES / 4)).expect("device is up");
+        let held = |backend: &GpuBackend| tiles_at(backend, 1152, &warp).unwrap();
+        assert!(held(&low) < held(&open), "a ceiling lowers the count");
+        let above = integrated_backend(Some(u64::MAX)).expect("device is up");
+        assert_eq!(held(&above), held(&open), "a ceiling above the cap is idle");
+    }
+
+    const WEIGHTED: FuseMethod = FuseMethod::WeightedAverage {
+        radius: 5,
+        exponent: 4.0,
+    };
+
+    #[test]
+    fn weighted_average_bytes_size_the_tiles_the_device_holds() {
+        let warp = [Transform::translation(1.0, 0.0)];
+        let Some(open) = integrated_backend(None) else {
+            return;
+        };
+        let mut differs_from_laplacian = false;
+        for (side, warped) in [(1152, true), (2048, false), (512, true), (1536, false)] {
+            let transforms: &[Transform] = if warped { &warp } else { &[] };
+            let model = weighted_average_bytes_per_tile(side, side, 3, warped, SampleFormat::U16);
+            let permit = permit_bytes(model, warped, true);
+            let held =
+                open.device_tiles_in_flight(side, side, 3, WEIGHTED, transforms, SampleFormat::U16);
+            assert_eq!(
+                held,
+                Some((open.budget.gate_bytes_at_cap() / permit) as usize),
+                "{side} px warped {warped}"
+            );
+            differs_from_laplacian |= held
+                != open.device_tiles_in_flight(
+                    side,
+                    side,
+                    3,
+                    FuseMethod::Laplacian {
+                        levels: 5,
+                        range_projection: None,
+                    },
+                    transforms,
+                    SampleFormat::U16,
+                );
+        }
+        assert!(
+            differs_from_laplacian,
+            "the count follows this method's model, not the Laplacian's"
+        );
+    }
+
+    #[test]
+    fn weighted_average_bytes_set_the_shortfall() {
+        let model = weighted_average_bytes_per_tile(1536, 1536, 3, false, SampleFormat::U16);
+        if integrated_backend(None).is_none() {
+            return;
+        }
+        let shortfall = |ceiling| {
+            integrated_backend(Some(ceiling))
+                .expect("the device is up")
+                .tile_budget_shortfall(1536, 1536, 3, WEIGHTED, &[], SampleFormat::U16)
+        };
+        assert_eq!(shortfall(model), None);
+        assert_eq!(
+            shortfall(model - 1),
+            tile_shortfall_message(1536, 1536, model, model - 1)
+        );
+        assert!(shortfall(model - 1).is_some());
+    }
+
+    const DEPTH: FuseMethod = FuseMethod::DepthMap {
+        score_radius: 3,
+        smoothing_radius: 11,
+    };
+
+    #[test]
+    fn depth_map_bytes_size_the_tiles_the_device_holds() {
+        let warp = [Transform::translation(1.0, 0.0)];
+        let Some(open) = integrated_backend(None) else {
+            return;
+        };
+        let mut differs_from_weighted = false;
+        for (side, warped) in [(1152, true), (2048, false), (512, true), (1536, false)] {
+            let transforms: &[Transform] = if warped { &warp } else { &[] };
+            let model = depth_map_bytes_per_tile(side, side, 3, warped, SampleFormat::U16);
+            let permit = permit_bytes(model, warped, true);
+            let held =
+                open.device_tiles_in_flight(side, side, 3, DEPTH, transforms, SampleFormat::U16);
+            assert_eq!(
+                held,
+                Some((open.budget.gate_bytes_at_cap() / permit) as usize),
+                "{side} px warped {warped}"
+            );
+            differs_from_weighted |= held
+                != open.device_tiles_in_flight(
+                    side,
+                    side,
+                    3,
+                    WEIGHTED,
+                    transforms,
+                    SampleFormat::U16,
+                );
+        }
+        assert!(
+            differs_from_weighted,
+            "the count follows this method's model, not the weighted average's"
+        );
+    }
+
+    #[test]
+    fn depth_map_bytes_set_the_shortfall() {
+        let model = depth_map_bytes_per_tile(1536, 1536, 3, false, SampleFormat::U16);
+        if integrated_backend(None).is_none() {
+            return;
+        }
+        let shortfall = |ceiling| {
+            integrated_backend(Some(ceiling))
+                .expect("the device is up")
+                .tile_budget_shortfall(1536, 1536, 3, DEPTH, &[], SampleFormat::U16)
+        };
+        assert_eq!(shortfall(model), None);
+        assert_eq!(
+            shortfall(model - 1),
+            tile_shortfall_message(1536, 1536, model, model - 1)
+        );
+    }
+
+    #[test]
+    fn a_weighted_average_tile_the_device_cannot_finish_is_no_device_loss() {
+        let Ok(backend) = GpuBackend::with_max_device_bytes(8 * GIB) else {
+            return;
+        };
+        // Scores far past the 16-bit window ceiling.
+        let frame = |offset: usize| -> Vec<f32> {
+            (0..256)
+                .map(|i| {
+                    if (i + offset).is_multiple_of(2) {
+                        0.0
+                    } else {
+                        1.0e6
+                    }
+                })
+                .collect()
+        };
+        let frames = MemStack::new(16, 16, 1, vec![frame(0), frame(1)]);
+        let rect = Rect::new(0, 0, 16, 16);
+        let error = backend
+            .warp_fuse_tile_f32(
+                &frames,
+                (16, 16),
+                &TransformSlots::from(vec![Transform::identity(); 2]),
+                rect,
+                rect,
+                1,
+                WEIGHTED,
+            )
+            .expect_err("the tile finishes on the host");
+        assert!(
+            matches!(error, AlgorithmError::HostRequired { .. }),
+            "{error}"
+        );
+        assert!(!backend.device_lost(), "a host-required tile is no loss");
+    }
+
+    #[test]
+    fn only_warped_tiles_on_a_discrete_adapter_keep_host_workers() {
+        let (Ok(device), Some(integrated)) = (shared_device(), integrated_backend(None)) else {
+            return;
+        };
+        let discrete = GpuBackend::with_budget(
+            device,
+            DeviceBudget::explicit(8 * GIB),
+            None,
+            false,
+            INTEGRATED_BUDGET_CAP_BYTES,
+        );
+        let warp = [Transform::translation(1.0, 0.0)];
+        let methods = [
+            FuseMethod::Laplacian {
+                levels: 5,
+                range_projection: None,
+            },
+            WEIGHTED,
+            DEPTH,
+        ];
+        for method in methods {
+            assert!(
+                discrete.derived_tiles_keep_host_workers(method, &warp),
+                "{method:?} warped, discrete"
+            );
+            assert!(
+                !discrete.derived_tiles_keep_host_workers(method, &[]),
+                "{method:?} unwarped, discrete"
+            );
+            assert!(
+                !integrated.derived_tiles_keep_host_workers(method, &warp),
+                "{method:?} warped, integrated"
+            );
+            assert!(
+                !integrated.derived_tiles_keep_host_workers(method, &[]),
+                "{method:?} unwarped, integrated"
+            );
+        }
+    }
+
+    #[test]
+    fn device_tiles_in_flight_on_a_discrete_backend_follows_its_budget_and_ceiling() {
+        let Ok(device) = shared_device() else {
+            return;
+        };
+        let backend = |ceiling| {
+            GpuBackend::with_budget(
+                device,
+                DeviceBudget::explicit(8 * GIB),
+                ceiling,
+                false,
+                INTEGRATED_BUDGET_CAP_BYTES,
+            )
+        };
+        let model = device_bytes_per_tile(1536, 1536, 3, 5, false, SampleFormat::U16);
+        assert_eq!(
+            tiles_at(&backend(None), 1536, &[]),
+            Some((8 * GIB / model) as usize)
+        );
+        assert_eq!(
+            tiles_at(&backend(Some(2 * GIB)), 1536, &[]),
+            Some((2 * GIB / model) as usize),
+            "a ceiling lowers it"
+        );
+        assert_eq!(
+            tiles_at(&backend(Some(64 * GIB)), 1536, &[]),
+            tiles_at(&backend(None), 1536, &[]),
+            "a ceiling above the budget is idle"
+        );
     }
 }

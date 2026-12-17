@@ -23,6 +23,11 @@ preferred-dark-theme = "coal"
 additional-css = ["theme/focusforge.css"]
 additional-js = ["theme/focusforge.js"]
 
+# Translates paragraphs from po/<language>.po. The language is set per build
+# (MDBOOK_BOOK__LANGUAGE), so every build needs mdbook-i18n-helpers on PATH.
+[preprocessor.gettext]
+after = ["links"]
+
 # Chapters with sub-chapters fold; the path to the open page stays expanded.
 [output.html.fold]
 enable = true

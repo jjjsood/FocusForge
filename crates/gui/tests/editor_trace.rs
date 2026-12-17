@@ -319,7 +319,8 @@ fn trace_path(name: &str) -> PathBuf {
 
 fn diagnostics_options() -> Options {
     Options {
-        data_dir: None,
+        log_dir: None,
+        crash_dir: None,
         verbosity: -1,
     }
 }

@@ -15,107 +15,85 @@ export component FFToolbar inherits FFAppear {
     in property <bool> start-blocked: false;
 
     height: ShellGeometry.toolbar-height;
-    background: Theme.surface-raised;
+    background: Theme.surface-base;
 
-    property <length> button-y: (root.height - ShellGeometry.toolbar-button-height) / 2;
-    property <length> second-button-x: Theme.space-3 + ShellGeometry.toolbar-button-width
-        + ShellGeometry.toolbar-button-gap;
+    property <length> button-y: (root.height - 1px - ShellGeometry.button-height) / 2;
     property <string> fuse-state: Shell.live-stack-selected ? "" : Shell.toolbar-run-state;
     property <bool> is-idle: root.fuse-state != "running" && root.fuse-state != "paused"
         && root.fuse-state != "cancelling" && root.fuse-state != "failed"
         && root.fuse-state != "queued" && !Shell.live-stack-selected;
 
-    if root.fuse-state == "running": pause-button := FFButton {
+    // The fuse transport: buttons hugging their labels, in one row.
+    HorizontalLayout {
         x: Theme.space-3;
         y: root.button-y;
-        width: ShellGeometry.toolbar-button-width;
-        compact: true;
-        has-icon: true;
-        icon-source: @image-url("../../../../assets/icons/pause.svg");
-        text: "Pause";
-        clicked => { Shell.pause-or-resume-requested(); }
-    }
-    if root.fuse-state == "paused": resume-button := FFButton {
-        x: Theme.space-3;
-        y: root.button-y;
-        width: ShellGeometry.toolbar-button-width;
-        compact: true;
-        has-icon: true;
-        icon-source: @image-url("../../../../assets/icons/play.svg");
-        text: "Resume";
-        clicked => { Shell.pause-or-resume-requested(); }
-    }
-    // A queued tab has no pause/resume button, so `Cancel` takes the first
-    // slot -- the one button a queued row needs, in the place `Fuse stack`
-    // would otherwise sit.
-    if root.fuse-state == "running" || root.fuse-state == "paused" || root.fuse-state == "queued": cancel-button := FFButton {
-        x: root.fuse-state == "queued" ? Theme.space-3 : root.second-button-x;
-        y: root.button-y;
-        width: ShellGeometry.toolbar-button-width;
-        compact: true;
-        has-icon: true;
-        icon-source: @image-url("../../../../assets/icons/square.svg");
-        text: "Cancel";
-        clicked => { Shell.cancel-requested(); }
-    }
-    if root.fuse-state == "cancelling": cancelling-button := FFButton {
-        x: Theme.space-3;
-        y: root.button-y;
-        width: ShellGeometry.toolbar-button-width;
-        compact: true;
-        kind: "quiet";
-        has-icon: true;
-        icon-source: @image-url("../../../../assets/icons/square.svg");
-        text: "Cancelling…";
-        enabled: false;
-    }
-    if root.fuse-state == "failed": retry-button := FFButton {
-        x: Theme.space-3;
-        y: root.button-y;
-        width: ShellGeometry.toolbar-button-width;
-        compact: true;
-        kind: "primary";
-        has-icon: true;
-        icon-source: @image-url("../../../../assets/icons/rotate-cw.svg");
-        text: Shell.toolbar-would-queue ? "Queued" : "Retry";
-        clicked => { Shell.retry-requested(); }
-    }
-    if root.is-idle: fuse-button := FFButton {
-        x: Theme.space-3;
-        y: root.button-y;
-        width: ShellGeometry.toolbar-button-width;
-        compact: true;
-        kind: "primary";
-        has-icon: true;
-        icon-source: @image-url("../../../../assets/icons/play.svg");
-        text: Shell.toolbar-would-queue ? "Queued" : "Fuse stack";
-        enabled: Shell.fuse-enabled;
-        clicked => { Shell.fuse-requested(); }
+        height: ShellGeometry.button-height;
+        width: root.width - 2 * Theme.space-3;
+        alignment: start;
+        spacing: ShellGeometry.toolbar-button-gap;
+
+        if root.fuse-state == "running": pause-button := FFButton {
+            tooltip: @tr("Toolbar, pause tooltip" => "Hold the run until you resume it");
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/pause.svg");
+            text: @tr("Toolbar, button" => "Pause");
+            clicked => { Shell.pause-or-resume-requested(); }
+        }
+        if root.fuse-state == "paused": resume-button := FFButton {
+            tooltip: @tr("Toolbar, resume tooltip" => "Continue the run where it was held");
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/play.svg");
+            text: @tr("Toolbar, button" => "Resume");
+            clicked => { Shell.pause-or-resume-requested(); }
+        }
+        // A queued tab has no pause/resume button, so `Cancel` takes the first
+        // slot -- the one button a queued row needs, in the place `Fuse stack`
+        // would otherwise sit.
+        if root.fuse-state == "running" || root.fuse-state == "paused" || root.fuse-state == "queued": cancel-button := FFButton {
+            tooltip: @tr("Toolbar, cancel tooltip" => "Stop this run before it finishes");
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/square.svg");
+            text: @tr("Toolbar, button" => "Cancel");
+            clicked => { Shell.cancel-requested(); }
+        }
+        if root.fuse-state == "cancelling": cancelling-button := FFButton {
+            tooltip: @tr("Toolbar, cancelling tooltip" => "The run is being stopped");
+            kind: "quiet";
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/square.svg");
+            text: @tr("Toolbar, button" => "Cancelling…");
+            enabled: false;
+        }
+        if root.fuse-state == "failed": retry-button := FFButton {
+            tooltip: Shell.toolbar-would-queue
+                ? @tr("Toolbar, retry tooltip" => "Fuse this stack again once the running fusion is done")
+                : @tr("Toolbar, retry tooltip" => "Fuse this stack again");
+            kind: "primary";
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/rotate-cw.svg");
+            text: Shell.toolbar-would-queue ? @tr("Toolbar, button" => "Queued") : @tr("Toolbar, button" => "Retry");
+            clicked => { Shell.retry-requested(); }
+        }
+        if root.is-idle: fuse-button := FFButton {
+            tooltip: Shell.toolbar-would-queue
+                ? @tr("Toolbar, fuse tooltip" => "Fuse this stack once the running fusion is done")
+                : @tr("Toolbar, fuse tooltip" => "Combine the images into one sharp result");
+            kind: "primary";
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/play.svg");
+            text: Shell.toolbar-would-queue
+                ? @tr("Toolbar, button" => "Queued")
+                : @tr("Toolbar, button" => "Fuse stack");
+            enabled: Shell.fuse-enabled;
+            clicked => { Shell.fuse-requested(); }
+        }
     }
 
-    property <length> start-capture-width: 148px;
     property <string> capture-state: Shell.live-stack-selected ? Shell.toolbar-run-state : "";
     property <bool> capture-resumable: root.capture-state == "resumable";
     property <bool> capture-idle: Shell.live-stack-selected && root.capture-state != "running"
         && root.capture-state != "paused" && root.capture-state != "stopping"
         && !root.capture-resumable;
-    property <length> capture-button-width: 112px;
-    property <length> capture-stop-width: 96px;
-    // Beside Resume, Start capture takes the second place, outlined.
-    if root.capture-idle || root.capture-resumable: start-capture-button := FFButton {
-        x: root.capture-resumable
-            ? Theme.space-3 + root.capture-button-width + Theme.space-2 : Theme.space-3;
-        y: root.button-y;
-        width: root.start-capture-width;
-        compact: true;
-        has-icon: true;
-        icon-source: @image-url("../../../../assets/icons/play.svg");
-        text: "Start capture";
-        kind: root.capture-resumable ? "outlined" : self.enabled ? "primary" : "default";
-        enabled: Shell.start-capture-reason == "" && !root.start-blocked;
-        clicked => { Shell.start-capture-requested(); }
-    }
-
     // The line after the buttons: a refused start, then why a button is
     // greyed -- Resume's reason first, else Start capture's.
     property <string> greyed-reason: root.capture-idle ? Shell.start-capture-reason
@@ -123,86 +101,91 @@ export component FFToolbar inherits FFAppear {
             ? (Shell.capture-resume-reason != "" ? Shell.capture-resume-reason : Shell.start-capture-reason) : "";
     property <bool> error-shown: (root.capture-idle || root.capture-resumable)
         && Shell.capture-error != "";
-    if root.error-shown || root.greyed-reason != "": HorizontalLayout {
-        x: Theme.space-3 + Theme.space-3
-            + (root.capture-resumable
-                ? root.capture-button-width + Theme.space-2 + root.start-capture-width
-                : root.start-capture-width);
-        y: 0px;
-        width: root.width - self.x - Theme.space-3;
-        height: root.height;
-        alignment: start;
-        spacing: Theme.space-3;
 
-        if root.error-shown: HorizontalLayout {
-            spacing: Theme.space-2;
-            VerticalLayout {
-                alignment: center;
-                capture-error-glyph := FFNotificationGlyph { kind: "failure"; }
+    // The capture transport: pills hugging their labels, then the line.
+    HorizontalLayout {
+        x: Theme.space-3;
+        y: root.button-y;
+        height: ShellGeometry.button-height;
+        width: root.width - 2 * Theme.space-3;
+        alignment: start;
+        spacing: Theme.space-2;
+
+        if root.capture-state == "running": capture-pause-button := FFButton {
+            tooltip: @tr("Capture toolbar, pause tooltip" => "Wait after the current shot until you resume");
+            min-width: self.preferred-width;
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/pause.svg");
+            text: @tr("Capture toolbar, button" => "Pause");
+            clicked => { Shell.capture-pause-requested(); }
+        }
+        if root.capture-state == "paused" || root.capture-resumable: capture-resume-button := FFButton {
+            tooltip: @tr("Capture toolbar, resume tooltip" => "Continue the unfinished capture");
+            min-width: self.preferred-width;
+            kind: root.capture-resumable && self.enabled ? "primary" : "default";
+            enabled: !root.capture-resumable || (Shell.capture-resume-reason == "" && !root.start-blocked);
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/play.svg");
+            text: @tr("Capture toolbar, button" => "Resume");
+            clicked => { Shell.capture-resume-requested(); }
+        }
+        // Beside Resume, Start capture takes the second place.
+        if root.capture-idle || root.capture-resumable: start-capture-button := FFButton {
+            tooltip: @tr("Capture toolbar, start tooltip" => "Move the rail and shoot from Start to End");
+            min-width: self.preferred-width;
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/play.svg");
+            text: @tr("Capture toolbar, button" => "Start capture");
+            kind: !root.capture-resumable && self.enabled ? "primary" : "default";
+            enabled: Shell.start-capture-reason == "" && !root.start-blocked;
+            clicked => { Shell.start-capture-requested(); }
+        }
+        if root.capture-state == "running" || root.capture-state == "paused": capture-stop-button := FFButton {
+            tooltip: @tr("Capture toolbar, stop tooltip" => "End the capture now; you can resume it later");
+            min-width: self.preferred-width;
+            has-icon: true;
+            failure-icon: true;
+            icon-source: @image-url("../../../../assets/icons/square.svg");
+            text: @tr("Capture toolbar, button" => "Stop");
+            clicked => { Shell.capture-stop-requested(); }
+        }
+        if root.capture-state == "stopping": capture-stopping-button := FFButton {
+            tooltip: @tr("Capture toolbar, stopping tooltip" => "The capture is ending");
+            min-width: self.preferred-width;
+            has-icon: true;
+            icon-source: @image-url("../../../../assets/icons/square.svg");
+            text: @tr("Capture toolbar, button" => "Stopping\u{2026}");
+            enabled: false;
+        }
+        if root.error-shown || root.greyed-reason != "": HorizontalLayout {
+            padding-left: Theme.space-1;
+            spacing: Theme.space-3;
+
+            if root.error-shown: HorizontalLayout {
+                spacing: Theme.space-2;
+                VerticalLayout {
+                    alignment: center;
+                    capture-error-glyph := FFNotificationGlyph { kind: "failure"; }
+                }
+                // A long error elides and leaves the reason its room.
+                capture-error-text := FFStatusText {
+                    text: Shell.capture-error;
+                    tone: "failure";
+                    overflow: elide;
+                }
             }
-            // A long error elides and leaves the reason its room.
-            capture-error-text := FFStatusText {
-                text: Shell.capture-error;
-                tone: "failure";
-                overflow: elide;
+            if root.greyed-reason != "": HorizontalLayout {
+                spacing: Theme.space-2;
+                VerticalLayout {
+                    alignment: center;
+                    greyed-reason-glyph := FFNotificationGlyph { kind: "notice"; }
+                }
+                greyed-reason-text := FFStatusText {
+                    min-width: self.preferred-width;
+                    text: root.greyed-reason;
+                }
             }
         }
-        if root.greyed-reason != "": HorizontalLayout {
-            spacing: Theme.space-2;
-            VerticalLayout {
-                alignment: center;
-                greyed-reason-glyph := FFNotificationGlyph { kind: "notice"; }
-            }
-            greyed-reason-text := FFStatusText {
-                min-width: self.preferred-width;
-                text: root.greyed-reason;
-            }
-        }
-    }
-    if root.capture-state == "running": capture-pause-button := FFButton {
-        x: Theme.space-3;
-        y: root.button-y;
-        width: root.capture-button-width;
-        compact: true;
-        has-icon: true;
-        icon-source: @image-url("../../../../assets/icons/pause.svg");
-        text: "Pause";
-        clicked => { Shell.capture-pause-requested(); }
-    }
-    if root.capture-state == "paused" || root.capture-resumable: capture-resume-button := FFButton {
-        x: Theme.space-3;
-        y: root.button-y;
-        width: root.capture-button-width;
-        compact: true;
-        kind: root.capture-resumable && self.enabled ? "primary" : "default";
-        enabled: !root.capture-resumable || (Shell.capture-resume-reason == "" && !root.start-blocked);
-        has-icon: true;
-        icon-source: @image-url("../../../../assets/icons/play.svg");
-        text: "Resume";
-        clicked => { Shell.capture-resume-requested(); }
-    }
-    if root.capture-state == "running" || root.capture-state == "paused": capture-stop-button := FFButton {
-        x: Theme.space-3 + root.capture-button-width + Theme.space-2;
-        y: root.button-y;
-        width: root.capture-stop-width;
-        compact: true;
-        kind: "outlined";
-        has-icon: true;
-        failure-icon: true;
-        icon-source: @image-url("../../../../assets/icons/square.svg");
-        text: "Stop";
-        clicked => { Shell.capture-stop-requested(); }
-    }
-    if root.capture-state == "stopping": capture-stopping-button := FFButton {
-        x: Theme.space-3;
-        y: root.button-y;
-        width: root.capture-button-width;
-        compact: true;
-        kind: "quiet";
-        has-icon: true;
-        icon-source: @image-url("../../../../assets/icons/square.svg");
-        text: "Stopping\u{2026}";
-        enabled: false;
     }
 
     // The 1 px rule along the toolbar's bottom edge, over the canvas width

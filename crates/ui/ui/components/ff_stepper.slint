@@ -5,8 +5,11 @@
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFIconButton } from "ff_icon_button.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFStepper inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
     in property <string> text: "";
     // False at the lower bound: minus is inert.
     in property <bool> can-decrement: true;
@@ -18,7 +21,7 @@ export component FFStepper inherits Rectangle {
 
     width: 104px;
     height: ShellGeometry.field-height;
-    border-radius: Theme.radius-sm;
+    border-radius: Theme.radius-small;
     border-width: 1px;
     border-color: Theme.border-default;
     background: Theme.surface-overlay;
@@ -31,7 +34,8 @@ export component FFStepper inherits Rectangle {
         pad: (ShellGeometry.field-height - Theme.icon-md) / 2;
         icon: @image-url("../../../../assets/icons/minus.svg");
         quiet: true;
-        name: "Decrease " + root.name;
+        name: @tr("Stepper, button" => "Decrease {}", root.name);
+        tooltip: self.name;
         enabled: root.can-decrement;
         triggered => { root.decremented(); }
     }
@@ -51,8 +55,13 @@ export component FFStepper inherits Rectangle {
         pad: (ShellGeometry.field-height - Theme.icon-md) / 2;
         icon: @image-url("../../../../assets/icons/plus.svg");
         quiet: true;
-        name: "Increase " + root.name;
+        name: @tr("Stepper, button" => "Increase {}", root.name);
+        tooltip: self.name;
         enabled: root.can-increment;
         triggered => { root.incremented(); }
+    }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

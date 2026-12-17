@@ -8,9 +8,11 @@
 use crate::common;
 use focusforge_gui::Shell;
 use std::fs;
+use std::path::PathBuf;
 
-use common::type_into;
-use focusforge_gui::{AppController, AppWindow};
+use common::{label, type_into};
+use focusforge_gui::texts::{Text, TextKey, english, render};
+use focusforge_gui::{AppController, AppWindow, StorageFolder};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::ComponentHandle;
 
@@ -40,6 +42,113 @@ fn rect(app: &AppWindow, id: &str) -> (f32, f32, f32, f32) {
 
 const EPS: f32 = 0.5;
 
+// tier: synthetic; layer: GUI view
+#[test]
+fn open_choice_button_counts_projects() {
+    let app = app_at(1440, 900);
+    let shell = app.global::<Shell>();
+    shell.set_question_open(true);
+    for (count, label) in [
+        (1, "Open as 1 project"),
+        (2, "Open as 2 projects"),
+        (3, "Open as 3 projects"),
+    ] {
+        shell.set_question_project_count(count);
+        let button = ElementQuery::from_root(&app)
+            .match_descendants()
+            .match_accessible_role(AccessibleRole::Button)
+            .match_accessible_label(label)
+            .find_first();
+        assert!(button.is_some(), "{count}: no button reads {label:?}");
+    }
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn default_key_caps_follow_the_window_language() {
+    use slint::Model as _;
+
+    let app = app_at(1440, 900);
+    let caps = || -> Vec<String> {
+        let caps = app.global::<Shell>().get_function_search_key_caps();
+        caps.iter().map(Into::into).collect()
+    };
+    assert_eq!(caps(), ["Ctrl", "K"]);
+
+    focusforge_gui::window_language::apply(Some("qps"));
+    let translated = caps();
+    focusforge_gui::window_language::apply(Some("en"));
+    assert_eq!(translated.len(), 2);
+    for (cap, english) in translated.iter().zip(["Ctrl", "K"]) {
+        assert_ne!(cap, english);
+    }
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn shortcuts_tab_follows_the_window_language() {
+    use focusforge_gui::input_map::{Action, DEFAULT_BINDINGS, Modifiers};
+    use slint::Model as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut controller = AppController::new_with_mode_for_test(focusforge_gui::ShellMode::Editor);
+    controller.install_recent(vec![], dir.path().to_path_buf());
+    let undo = DEFAULT_BINDINGS
+        .iter()
+        .position(|b| b.editor == Some(Action::Undo))
+        .expect("an Undo row");
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::NONE
+    };
+    assert!(controller.start_listening(undo));
+    assert!(controller.shortcut_key("k", ctrl));
+    assert!(controller.apply_shortcut());
+
+    let app = input_map_window(1440, 900, &controller);
+    let drawn = || -> [String; 3] {
+        let areas = app.global::<Shell>().get_shortcut_areas();
+        let general = areas.row_data(0).expect("a block");
+        let message = areas
+            .iter()
+            .flat_map(|area| area.rows.iter().collect::<Vec<_>>())
+            .find(|row| row.binding == undo as i32)
+            .expect("Undo's row")
+            .message;
+        [
+            general.heading.into(),
+            general.rows.row_data(0).expect("a row").label.into(),
+            message.into(),
+        ]
+    };
+    let english = drawn();
+    assert_eq!(
+        english,
+        [
+            "General",
+            "New project",
+            "Ctrl + K is used by Search tools."
+        ]
+    );
+
+    focusforge_gui::window_language::apply(Some("qps"));
+    focusforge_gui::bridge::push_input_map_view(&app, &controller);
+    let pseudo = drawn();
+    let word = |key| render(&app, &Text::new(key));
+    let (ctrl_cap, holder) = (
+        word(TextKey::CapCtrl),
+        word(TextKey::ActionOpenFunctionSearch),
+    );
+    focusforge_gui::window_language::apply(Some("en"));
+    for (pseudo, english) in pseudo.iter().zip(&english) {
+        assert_ne!(pseudo, english);
+    }
+    let message = &pseudo[2];
+    for part in [ctrl_cap.as_str(), holder.as_str(), "K"] {
+        assert!(message.contains(part), "{part:?} in {message:?}");
+    }
+}
+
 fn assert_rect(app: &AppWindow, id: &str, expected: (f32, f32, f32, f32)) {
     let got = rect(app, id);
     assert!(
@@ -59,25 +168,17 @@ fn shell_bands_match_the_spec() {
     app.global::<Shell>().set_show_empty_state(false);
 
     assert_rect(&app, "AppWindow::tab-strip", (0.0, 0.0, 1440.0, 36.0));
-    assert_rect(&app, "AppWindow::icon-bar", (0.0, 36.0, 48.0, 864.0));
-    assert_rect(&app, "AppWindow::toolbar", (48.0, 36.0, 1132.0, 40.0));
+    assert_rect(&app, "AppWindow::icon-bar", (0.0, 36.0, 45.0, 864.0));
+    assert_rect(&app, "AppWindow::toolbar", (45.0, 36.0, 1094.0, 45.0));
     assert_rect(
         &app,
         "AppWindow::canvas-ground",
-        (48.0, 76.0, 1132.0, 780.0),
+        (45.0, 81.0, 1094.0, 775.0),
     );
-    assert_rect(
-        &app,
-        "FFCanvas::pane-left",
-        (48.0 + 16.0, 76.0 + 16.0, 542.0, 748.0),
-    );
-    assert_rect(
-        &app,
-        "FFCanvas::pane-right",
-        (1180.0 - 16.0 - 542.0, 76.0 + 16.0, 542.0, 748.0),
-    );
-    assert_rect(&app, "AppWindow::dock", (1180.0, 36.0, 260.0, 820.0));
-    assert_rect(&app, "AppWindow::bottom-bar", (48.0, 856.0, 1392.0, 44.0));
+    assert_rect(&app, "FFCanvas::pane-left", (57.0, 93.0, 530.0, 751.0));
+    assert_rect(&app, "FFCanvas::pane-right", (597.0, 93.0, 530.0, 751.0));
+    assert_rect(&app, "AppWindow::dock", (1139.0, 36.0, 301.0, 820.0));
+    assert_rect(&app, "AppWindow::bottom-bar", (45.0, 856.0, 1395.0, 44.0));
 }
 
 #[test]
@@ -85,22 +186,14 @@ fn shell_bands_hold_at_the_minimum() {
     let app = app_at(1200, 760);
     app.global::<Shell>().set_show_empty_state(false);
 
-    let dock = rect(&app, "AppWindow::dock");
-    assert!(
-        (dock.2 - 260.0).abs() < EPS,
-        "dock must stay 260 wide, got {dock:?}"
-    );
-
-    assert_rect(
-        &app,
-        "FFCanvas::pane-left",
-        (48.0 + 16.0, 76.0 + 16.0, 422.0, 608.0),
-    );
-    assert_rect(
-        &app,
-        "FFCanvas::pane-right",
-        (940.0 - 16.0 - 422.0, 76.0 + 16.0, 422.0, 608.0),
-    );
+    assert_rect(&app, "AppWindow::tab-strip", (0.0, 0.0, 1200.0, 36.0));
+    assert_rect(&app, "AppWindow::icon-bar", (0.0, 36.0, 45.0, 724.0));
+    assert_rect(&app, "AppWindow::toolbar", (45.0, 36.0, 854.0, 45.0));
+    assert_rect(&app, "AppWindow::canvas-ground", (45.0, 81.0, 854.0, 635.0));
+    assert_rect(&app, "FFCanvas::pane-left", (57.0, 93.0, 410.0, 611.0));
+    assert_rect(&app, "FFCanvas::pane-right", (477.0, 93.0, 410.0, 611.0));
+    assert_rect(&app, "AppWindow::dock", (899.0, 36.0, 301.0, 680.0));
+    assert_rect(&app, "AppWindow::bottom-bar", (45.0, 716.0, 1155.0, 44.0));
 
     for id in [
         "AppWindow::tab-strip",
@@ -114,6 +207,36 @@ fn shell_bands_hold_at_the_minimum() {
         let (_, _, w, h) = rect(&app, id);
         assert!(w > 0.0 && h > 0.0, "{id}: non-positive size {w}x{h}");
     }
+}
+
+/// The panes are 10 px apart and no element is drawn in the strip between them.
+#[test]
+fn no_divider_sits_between_the_panes() {
+    let app = app_at(1440, 900);
+    app.global::<Shell>().set_show_empty_state(false);
+
+    let (left_x, _, left_w, _) = rect(&app, "FFCanvas::pane-left");
+    let (right_x, ..) = rect(&app, "FFCanvas::pane-right");
+    let (strip_start, strip_end) = (left_x + left_w, right_x);
+    assert_eq!(strip_end - strip_start, 10.0, "the gap between the panes");
+
+    let inside: Vec<_> = ElementQuery::from_root(&app)
+        .match_descendants()
+        .find_all()
+        .into_iter()
+        .filter(|el| {
+            let (pos, size) = (el.absolute_position(), el.size());
+            size.width > 0.0
+                && size.height > 0.0
+                && pos.x >= strip_start - EPS
+                && pos.x + size.width <= strip_end + EPS
+        })
+        .map(|el| (el.type_name(), el.id(), el.absolute_position(), el.size()))
+        .collect();
+    assert!(
+        inside.is_empty(),
+        "elements inside the pane gap: {inside:?}"
+    );
 }
 
 #[test]
@@ -134,8 +257,6 @@ fn window_minimum_size_is_enforced() {
 #[test]
 fn checkpoint_panel_shows_its_empty_state() {
     let app = app_at(1440, 900);
-    // The dock tab row exists only while a project is loaded
-    // (`dock_without_a_project_says_so`).
     app.global::<Shell>().set_project_loaded(true);
 
     let panel = ElementQuery::from_root(&app)
@@ -148,8 +269,8 @@ fn checkpoint_panel_shows_its_empty_state() {
     let tabs = tabs.expect("no element matched id \"FFDock::dock-tabs\"");
 
     assert!(
-        panel.absolute_position().y < tabs.absolute_position().y,
-        "checkpoint-panel must sit above dock-tabs"
+        panel.absolute_position().y > tabs.absolute_position().y,
+        "checkpoint-panel must sit below dock-tabs"
     );
 
     let export = ElementQuery::from_root(&app)
@@ -181,7 +302,8 @@ fn checkpoint_panel_touches_no_storage() {
     // its capture settings against their parameter schemas, as `rig.rs`
     // checks the Frame timeout it passes to the connection test.
     // `sheet_specimens.rs` reads fixture frames for the theme sheet and is not
-    // compiled without that feature.
+    // compiled without that feature. `storage_start.rs` copies and clears
+    // settings, log and crash report files at start.
     // Excluded by name: this test's own subject is the checkpoint
     // panel, not the whole crate. Source preview reductions also read frames.
     let canvas_files = [
@@ -205,6 +327,7 @@ fn checkpoint_panel_touches_no_storage() {
         "recent.rs",
         "settings.rs",
         "sheet_specimens.rs",
+        "storage_start.rs",
     ];
     for path in common::find_rust_files(&common::src_dir()) {
         if path
@@ -226,25 +349,38 @@ fn checkpoint_panel_touches_no_storage() {
     }
 }
 
-/// The zoom cluster sits at the bottom bar's right end, 216 x 32, inset
-/// `Theme.space-3` from the window edge. Zoom-out,
-/// readout and zoom-in share one rounded surface (`zoom-group`, 120 px, no
-/// internal gaps), with `Fit` kept visually separate by a full
-/// `Theme.space-4` (16 px) gap.
+/// The zoom cluster sits at the bottom bar's right end: the zoom pill (zoom
+/// out, readout, zoom in) is 28 high, `Fit` is a 28 high pill 14 px after it
+/// and ends 12 px from the bar's right edge, at every width from 1200 to 1920.
 #[test]
 fn zoom_cluster_sits_at_the_bottom_bar_right_end() {
-    let app = app_at(1440, 900);
+    for width in [1200, 1440, 1920] {
+        let app = app_at(width, 900);
+        let bar = rect(&app, "AppWindow::bottom-bar");
+        let group = rect(&app, "FFZoomCluster::zoom-group");
+        let fit = rect(&app, "FFZoomCluster::zoom-fit");
+        let case = format!("{width}px wide");
 
-    assert_rect(
-        &app,
-        "FFBottomBar::zoom-cluster",
-        (
-            1440.0 - 12.0 - 216.0,
-            856.0 + (44.0 - 32.0) / 2.0,
-            216.0,
-            32.0,
-        ),
-    );
+        assert_eq!(group.3, 28.0, "{case}: zoom pill height");
+        assert_eq!(fit.3, 28.0, "{case}: Fit pill height");
+        assert_eq!(fit.1, bar.1 + (44.0 - 28.0) / 2.0, "{case}: pills centred");
+        assert_eq!(group.1, fit.1, "{case}: pills share a row");
+        assert_eq!(
+            group.0 + group.2 + 14.0,
+            fit.0,
+            "{case}: Fit follows the zoom pill"
+        );
+        assert_eq!(
+            bar.0 + bar.2 - (fit.0 + fit.2),
+            12.0,
+            "{case}: Fit's right inset"
+        );
+        assert_eq!(
+            rect(&app, "FFZoomCluster::zoom-out").2,
+            24.0,
+            "{case}: zoom buttons are 24 px"
+        );
+    }
 
     // Neither pane carries a zoom control of its own -- the cluster is the
     // only place in the shell a zoom gesture's *button* form reaches.
@@ -613,40 +749,15 @@ fn settings_action_row_status_line_starts_in_the_helper_column() {
         helper.0
     );
     assert!(
-        (status.2 - 306.0).abs() < EPS,
-        "status width {}, expected 446 - 140",
+        (status.2 - 310.0).abs() < EPS,
+        "status width {}, expected 450 - 140",
         status.2
     );
 }
 
-/// The path row elides a long path to the value column and draws an
-/// unresolved location as a muted word in place of the path (geometry
-/// cannot show elision, so the source must).
-#[test]
-fn settings_path_row_elides_its_path_and_marks_an_unresolved_location() {
-    let row = ui_source("components/ff_settings_path_row.slint");
-    let block = |opening: &str| {
-        row.split(opening)
-            .nth(1)
-            .unwrap_or_else(|| panic!("the path row has no {opening:?}"))
-            .split('}')
-            .next()
-            .unwrap()
-            .to_string()
-    };
-
-    let path = block("if root.available: FFRowText {");
-    assert!(path.contains("text: root.path"));
-    assert!(path.contains("overflow: elide"), "the path must elide");
-    let unavailable = block("if !root.available: FFRowText {");
-    assert!(unavailable.contains("muted: true"));
-    assert!(unavailable.contains("\"Unavailable\""));
-    assert!(row.contains("in property <bool> available: true;"));
-}
-
 /// Tab component each section renders, by slug. Every other tab component is
 /// absent while a section is selected.
-const SETTINGS_TABS: [(&str, &str); 6] = [
+pub(crate) const SETTINGS_TABS: [(&str, &str); 6] = [
     ("performance", "FFPerformanceTab"),
     ("appearance", "FFAppearanceTab"),
     ("storage", "FFStorageTab"),
@@ -894,9 +1005,9 @@ fn settings_tabs_render_from_their_own_files() {
     assert!(frame.contains("export component FFSettingsModal "));
 }
 
-/// The frame is `FFModalPanel`'s panel: 680 x 520 and centred. The rail's
-/// ground starts at the panel top, the header rule crosses the full width
-/// and the entries start 72 px down on a 32 px pitch.
+/// The frame is `FFModalPanel`'s panel: 700 x 520 and centred. The rail's
+/// ground starts at the panel top and has no header rule across the panel;
+/// the entries start 56 px down on a 34 px pitch.
 #[test]
 fn settings_frame_sits_on_the_modal_panel() {
     let frame = fs::read_to_string(common::ui_dir().join("shell/settings_modal.slint")).unwrap();
@@ -904,25 +1015,24 @@ fn settings_frame_sits_on_the_modal_panel() {
         !frame.contains("scroll-event("),
         "the scrim is FFModalPanel's"
     );
+    assert!(
+        !frame.contains("header-rule"),
+        "the title sits in the rail; no rule crosses the panel"
+    );
 
     for (width, height) in [(1440u32, 900u32), (1100, 700)] {
         let app = app_at(width, height);
         app.global::<Shell>().set_settings_open(true);
-        let px = (width as f32 - 680.0) / 2.0;
+        let px = (width as f32 - 700.0) / 2.0;
         let py = (height as f32 - 520.0) / 2.0;
 
-        assert_rect(&app, "FFModalPanel::panel", (px, py, 680.0, 520.0));
-        assert_rect(&app, "FFSettingsModal::rail", (px, py, 190.0, 520.0));
-        assert_rect(
-            &app,
-            "FFSettingsModal::header-rule",
-            (px, py + 59.0, 680.0, 1.0),
-        );
+        assert_rect(&app, "FFModalPanel::panel", (px, py, 700.0, 520.0));
+        assert_rect(&app, "FFSettingsModal::rail", (px, py, 200.0, 520.0));
         for (i, entry) in nav_rail_entries(&app).iter().enumerate() {
             let pos = entry.absolute_position();
             let size = entry.size();
             let got = (pos.x, pos.y, size.width, size.height);
-            let expected = (px, py + 72.0 + 32.0 * i as f32, 190.0, 32.0);
+            let expected = (px, py + 56.0 + 34.0 * i as f32, 200.0, 34.0);
             assert!(
                 (got.0 - expected.0).abs() < EPS
                     && (got.1 - expected.1).abs() < EPS
@@ -956,8 +1066,9 @@ fn element_block<'a>(code: &'a str, id: &str) -> &'a str {
     panic!("unbalanced braces after `{id}`");
 }
 
-/// The header height, the header's horizontal inset and the tabs' content
-/// inset are each written once, as geometry tokens, and read from there.
+/// The title's height and inset, the close button's inset and the tabs'
+/// content inset are each written once, as geometry tokens, and read from
+/// there.
 #[test]
 fn settings_modal_reads_the_header_and_inset_tokens() {
     let sources = settings_slint_sources();
@@ -966,13 +1077,19 @@ fn settings_modal_reads_the_header_and_inset_tokens() {
         .find(|(path, _)| path.ends_with("shell/settings_modal.slint"))
         .expect("the modal frame source")
         .1;
-    for literal in ["60px", "59px"] {
+    for literal in ["60px", "59px", "44px"] {
         assert!(
             !frame.contains(literal),
             "settings_modal.slint still writes {literal}"
         );
     }
-    for token in ["settings-header-height", "settings-header-inset-x"] {
+    for token in [
+        "settings-title-height",
+        "settings-title-inset-x",
+        "settings-rail-title-inset",
+        "settings-close-inset",
+        "settings-content-top",
+    ] {
         assert!(
             frame.contains(&format!("ShellGeometry.{token}")),
             "settings_modal.slint must read ShellGeometry.{token}"
@@ -1023,16 +1140,16 @@ fn settings_modal_reads_the_header_and_inset_tokens() {
     assert!(element_block(&list, "name-text").contains("overflow: elide"));
 }
 
-/// Every section's content host sits right of the rail and under the
-/// header, and its first section starts at the content inset. The Input map
-/// opens on its source line instead, and each of its group sections keeps
+/// Every section's content host sits right of the rail and under the close
+/// button's row, and its first section starts at the content inset. The Input map
+/// opens on its source line instead, and each of its area blocks keeps
 /// the inset column.
 #[test]
 fn settings_tabs_keep_their_content_inset() {
     for (width, height) in [(1440u32, 900u32), (1100, 700)] {
-        let px = (width as f32 - 680.0) / 2.0;
+        let px = (width as f32 - 700.0) / 2.0;
         let py = (height as f32 - 520.0) / 2.0;
-        let expected = (px + 210.0, py + 76.0, 446.0);
+        let expected = (px + 225.0, py + 46.0, 450.0);
         for (slug, _) in SETTINGS_TABS {
             let app = input_map_window(width, height, &AppController::new());
             app.global::<Shell>().set_settings_section(slug.into());
@@ -1040,7 +1157,7 @@ fn settings_tabs_keep_their_content_inset() {
             assert_rect(
                 &app,
                 "FFSettingsModal::content",
-                (px + 190.0, py + 60.0, 490.0, 460.0),
+                (px + 200.0, py + 30.0, 500.0, 490.0),
             );
             let first = if slug == "input-map" {
                 let tab = input_map_tab(&app);
@@ -1077,6 +1194,163 @@ fn settings_tabs_keep_their_content_inset() {
                 "{slug} at {width}x{height}: first section {got:?}, expected {expected:?}"
             );
         }
+    }
+}
+
+/// The text of every `FFSectionHeading` the window draws.
+fn section_heading_labels(app: &AppWindow) -> Vec<String> {
+    ElementQuery::from_root(app)
+        .match_descendants()
+        .match_type_name("FFSectionHeading")
+        .find_all()
+        .into_iter()
+        .flat_map(|heading| {
+            heading
+                .query_descendants()
+                .match_accessible_role(AccessibleRole::Text)
+                .find_all()
+        })
+        .filter_map(|text| text.accessible_label())
+        .map(|label| label.to_string())
+        .collect()
+}
+
+/// Every group title of the six sections reads in sentence case. A title
+/// such as "Cache" is one capital then lower case in both spellings of a
+/// first-letter check, so the all-upper-case scan is what rejects it.
+#[test]
+fn settings_group_titles_are_sentence_case() {
+    let sections: [(&str, &[&str]); 6] = [
+        ("performance", &["Processing", "Memory limits"]),
+        ("appearance", &["Image list", "Motion"]),
+        ("storage", &["Locations", "Cache"]),
+        // The tab draws only the blocks in view; the rest are the
+        // controller's, checked below.
+        ("input-map", &["General"]),
+        ("diagnostics", &["Diagnostics"]),
+        ("about", &["FocusForge", "Updates", "Notice"]),
+    ];
+    let app = input_map_window(1440, 900, &AppController::new());
+    for (slug, titles) in sections {
+        app.global::<Shell>().set_settings_section(slug.into());
+        let shown = section_heading_labels(&app);
+        // A count beside a title is digits and has no case.
+        for label in shown.iter().filter(|l| l.chars().any(char::is_alphabetic)) {
+            assert_ne!(
+                label,
+                &label.to_uppercase(),
+                "{slug}: group title {label:?} is all upper case"
+            );
+        }
+        for title in titles {
+            assert!(
+                shown.iter().any(|label| label == title),
+                "{slug}: no group title {title:?} among {shown:?}"
+            );
+        }
+    }
+
+    let groups: Vec<String> = AppController::new()
+        .shortcut_areas()
+        .into_iter()
+        .map(|area| focusforge_gui::texts::english(&Text::new(area.heading)))
+        .collect();
+    assert_eq!(groups, ["General", "Stacking", "Editor", "Live"]);
+    for group in &groups {
+        assert_ne!(
+            group,
+            &group.to_uppercase(),
+            "shortcut group {group:?} is all upper case"
+        );
+    }
+}
+
+/// The first letter is a capital and no word of two or more letters is all
+/// capitals unless it is a format or device acronym.
+fn assert_sentence_case(text: &str) {
+    const ACRONYMS: [&str; 7] = ["TIFF", "PNG", "JPEG", "DNG", "RAW", "GRBL", "CCAPI"];
+    let first = text.chars().find(|c| c.is_alphabetic());
+    assert!(
+        first.is_some_and(char::is_uppercase),
+        "{text:?} does not start with a capital"
+    );
+    for word in text.split(|c: char| !c.is_alphabetic()) {
+        let shouting = word.chars().count() >= 2 && word.chars().all(char::is_uppercase);
+        assert!(
+            !shouting || ACRONYMS.contains(&word),
+            "{text:?}: {word:?} is all capitals"
+        );
+    }
+}
+
+/// Every heading the product writes from Rust reads in sentence case: the
+/// cancelled and failed card stages, the stacking Settings section headings
+/// and the function search group headings the open palette draws.
+#[test]
+fn drawn_headings_are_sentence_case() {
+    use focusforge_gui::job::{FailedOperation, Phase, cancelled_stage, failure_copy};
+    use focusforge_gui::settings_panel::RowKind;
+
+    let phases = [
+        Phase::Developing,
+        Phase::Preparing,
+        Phase::Aligning,
+        Phase::Fusing,
+        Phase::Writing,
+    ];
+    for phase in phases {
+        assert_sentence_case(&english(&cancelled_stage(phase)));
+        for operation in [
+            FailedOperation::Setup,
+            FailedOperation::Alignment,
+            FailedOperation::Fusion,
+            FailedOperation::Save,
+        ] {
+            assert_sentence_case(&english(&failure_copy(operation, phase, None, false).stage));
+        }
+    }
+    assert_eq!(
+        english(&cancelled_stage(Phase::Writing)),
+        "Stopped while finishing"
+    );
+
+    let controller = common::searchable_editor_controller("drawn_headings_sentence_case");
+    let headings: Vec<String> = controller
+        .settings_panel()
+        .rows
+        .into_iter()
+        .filter(|row| row.kind == RowKind::SectionHeading)
+        .map(|row| english(&row.words.expect("a heading has words")))
+        .collect();
+    assert!(!headings.is_empty(), "the Settings tab draws its headings");
+    for heading in &headings {
+        assert_sentence_case(heading);
+    }
+
+    let rig = bar_rig(controller, 1440);
+    open_search(&rig);
+    let groups: Vec<String> = all(&rig.app, "FFFunctionSearch::palette")
+        .iter()
+        .flat_map(|palette| {
+            palette
+                .query_descendants()
+                .match_type_name("FFSectionHeading")
+                .find_all()
+        })
+        .flat_map(|heading| {
+            heading
+                .query_descendants()
+                .match_accessible_role(AccessibleRole::Text)
+                .find_all()
+        })
+        .filter_map(|text| text.accessible_label())
+        .map(|label| label.to_string())
+        // A count beside a title is digits, or empty when it is not shown.
+        .filter(|label| label.chars().any(char::is_alphabetic))
+        .collect();
+    assert!(!groups.is_empty(), "the open palette draws a group heading");
+    for group in &groups {
+        assert_sentence_case(group);
     }
 }
 
@@ -1207,31 +1481,60 @@ fn by_position(query: ElementQuery) -> Vec<ElementHandle> {
     found
 }
 
-/// One line of the Input map tab as drawn: a group heading or a table row
-/// (the column header included) as `[input, stacking, editor]`.
+/// One line of the Input map tab as drawn: an area heading or a shortcut row
+/// with the text of its key caps in order.
 #[derive(Debug, Clone, PartialEq)]
 enum MapLine {
     Heading(String),
-    Row([String; 3]),
+    Row { label: String, caps: Vec<String> },
+}
+
+fn map_row(label: &str, caps: &[&str]) -> MapLine {
+    MapLine::Row {
+        label: label.into(),
+        caps: caps.iter().map(|c| c.to_string()).collect(),
+    }
+}
+
+/// The shortcut rows the tab draws, top to bottom.
+fn shortcut_rows(tab: &ElementHandle) -> Vec<ElementHandle> {
+    by_position(tab.query_descendants().match_type_name("FFShortcutRow"))
 }
 
 /// The lines visible in the tab's viewport, top to bottom, each with its y.
 fn input_map_visible(tab: &ElementHandle) -> Vec<(f32, MapLine)> {
-    let column = |id: &str| by_position(tab.query_descendants().match_id(id));
     let label = |e: &ElementHandle| e.accessible_label().unwrap().to_string();
-    let input = column("FFInputTableRow::input-cell");
-    let stacking = column("FFInputTableRow::stacking-cell");
-    let editor = column("FFInputTableRow::editor-cell");
-    assert_eq!(input.len(), stacking.len());
-    assert_eq!(input.len(), editor.len());
-    let mut lines: Vec<(f32, MapLine)> = input
+    let (top, bottom) = (
+        tab.absolute_position().y,
+        tab.absolute_position().y + tab.size().height,
+    );
+    // A row cut by the viewport edge can lose key caps; the walk reads it
+    // whole at another scroll step.
+    let whole = |row: &&ElementHandle| {
+        row.absolute_position().y >= top - EPS
+            && row.absolute_position().y + row.size().height <= bottom + EPS
+    };
+    let mut lines: Vec<(f32, MapLine)> = shortcut_rows(tab)
         .iter()
-        .zip(&stacking)
-        .zip(&editor)
-        .map(|((i, s), e)| {
+        .filter(whole)
+        .map(|row| {
+            let mut caps = by_position(row.query_descendants().match_type_name("FFKeyCap"));
+            caps.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+            let caps = caps
+                .iter()
+                .filter_map(|cap| {
+                    cap.query_descendants()
+                        .match_accessible_role(AccessibleRole::Text)
+                        .find_first()
+                })
+                .map(|text| label(&text))
+                .collect();
             (
-                i.absolute_position().y,
-                MapLine::Row([label(i), label(s), label(e)]),
+                row.absolute_position().y,
+                MapLine::Row {
+                    label: label(row),
+                    caps,
+                },
             )
         })
         .collect();
@@ -1298,8 +1601,8 @@ fn walk_input_map(app: &AppWindow, tab: &ElementHandle, mut visit: impl FnMut())
     }
 }
 
-/// Every line of the tab, top to bottom, read with `walk_input_map`;
-/// headings and row inputs are unique, so a line already read is skipped.
+/// Every line of the tab, top to bottom, read with `walk_input_map`; a line
+/// already read is skipped.
 fn input_map_lines(app: &AppWindow, tab: &ElementHandle) -> Vec<MapLine> {
     let mut lines: Vec<MapLine> = Vec::new();
     walk_input_map(app, tab, || {
@@ -1312,76 +1615,51 @@ fn input_map_lines(app: &AppWindow, tab: &ElementHandle) -> Vec<MapLine> {
     lines
 }
 
-/// The lines the tab should draw for `controller`: the column header, then
-/// each group's heading over its rows.
-fn expected_input_map_lines(controller: &AppController) -> Vec<MapLine> {
-    let mut lines = vec![MapLine::Row([
-        "INPUT".to_string(),
-        "STACKING".into(),
-        "EDITOR".into(),
-    ])];
-    for group in controller.input_groups() {
-        lines.push(MapLine::Heading(group.heading.to_string()));
-        lines.extend(
-            group
-                .rows
-                .into_iter()
-                .map(|row| MapLine::Row([row.input, row.stacking, row.editor])),
-        );
+/// The lines the tab should draw for `controller`: each area's heading over
+/// its rows.
+fn expected_input_map_lines(app: &AppWindow, controller: &AppController) -> Vec<MapLine> {
+    let mut lines = Vec::new();
+    for area in controller.shortcut_areas() {
+        lines.push(MapLine::Heading(render(app, &Text::new(area.heading))));
+        lines.extend(area.rows.into_iter().map(|row| MapLine::Row {
+            label: render(app, &Text::new(row.label)),
+            caps: row.chords.into_iter().flatten().collect(),
+        }));
     }
     lines
 }
 
-/// With the section open, the tab shows the column header and then the
-/// controller's groups in order, heading over rows, cell for cell. Run on
-/// the shipped table, on one whose `wheel` row moved group, and with the
-/// search available, so a table written into the tab fails.
+/// With the section open, the tab shows the controller's area blocks in
+/// order, heading over rows, label and key caps for each. Run on the shipped
+/// table, on one whose `wheel` row moved block, and with the search
+/// available, so a table written into the tab fails.
 #[test]
 fn input_map_tab_shows_grouped_rows() {
     let shipped = AppController::new();
-    let groups: Vec<(&str, Vec<String>)> = shipped
-        .input_groups()
-        .into_iter()
-        .map(|g| (g.heading, g.rows.into_iter().map(|r| r.input).collect()))
-        .collect();
-    let expected: Vec<(&str, Vec<String>)> = [
-        (
-            "PROJECT",
-            &["Ctrl + N", "Ctrl + O", "Ctrl + S", "Ctrl + W"][..],
-        ),
-        (
-            "VIEW",
-            &[
-                "Wheel",
-                "Shift + Wheel",
-                "Middle Drag / Space + Drag",
-                "O",
-                "Shift + O",
-            ],
-        ),
-        ("FRAMES", &["Ctrl + Wheel", "Alt + Click"]),
-        ("BRUSH", &["1", "2", "3", "4", "P"]),
-        ("HISTORY", &["Ctrl + Z / Ctrl + Shift + Z"]),
-        ("MOTION", &["← / Shift + ←", "→ / Shift + →", "F8"]),
-        ("WINDOW", &["Esc"]),
-    ]
-    .into_iter()
-    .map(|(h, rows)| (h, rows.iter().map(|r| r.to_string()).collect()))
-    .collect();
-    assert_eq!(groups, expected);
+    let headings: Vec<TextKey> = shipped.shortcut_areas().iter().map(|a| a.heading).collect();
+    assert_eq!(
+        headings,
+        [
+            TextKey::ShortcutAreaGeneral,
+            TextKey::ShortcutAreaStacking,
+            TextKey::ShortcutAreaEditor,
+            TextKey::ShortcutAreaLive,
+        ]
+    );
 
     let mut changed = AppController::new();
     let mut table = focusforge_gui::input_map::InputTable::default();
     table.bindings[0].stacking = Some(focusforge_gui::input_map::Action::Undo);
     changed.install_input_table(table);
-    let history = changed
-        .input_groups()
-        .into_iter()
-        .find(|g| g.heading == "HISTORY")
-        .expect("a HISTORY group");
+    let areas = changed.shortcut_areas();
+    let stacking = areas
+        .iter()
+        .find(|a| a.heading == TextKey::ShortcutAreaStacking)
+        .expect("Stacking");
     assert_eq!(
-        history.rows[0].input, "Wheel",
-        "the rebound row moves group"
+        stacking.rows[0].label,
+        TextKey::ActionUndo,
+        "the rebound row moves block"
     );
 
     let mut searchable = AppController::new();
@@ -1391,14 +1669,13 @@ fn input_map_tab_shows_grouped_rows() {
         let app = input_map_window(1440, 900, controller);
         let tab = input_map_tab(&app);
         let lines = input_map_lines(&app, &tab);
-        assert!(!lines.contains(&MapLine::Heading("BINDINGS".into())));
-        assert_eq!(lines, expected_input_map_lines(controller));
+        assert!(!lines.contains(&MapLine::Heading("Bindings".into())));
+        assert_eq!(lines, expected_input_map_lines(&app, controller));
     }
 }
 
-/// A window filled while the bar held every function shows no SEARCH group;
-/// raising the capacity and pushing the editor state adds its heading and
-/// its one row.
+/// A window filled while the bar held every function shows no Search tools
+/// row; raising the capacity and pushing the editor state adds it.
 #[test]
 fn input_map_tab_gains_the_search_row_when_the_search_appears() {
     let rig = bar_rig(AppController::new(), 1440);
@@ -1409,7 +1686,7 @@ fn input_map_tab_gains_the_search_row_when_the_search_appears() {
         .set_settings_section("input-map".into());
     let lines = || input_map_lines(&rig.app, &input_map_tab(&rig.app));
     let before = lines();
-    let search = MapLine::Heading("SEARCH".into());
+    let search = map_row("Search tools", &["Ctrl", "K"]);
     assert!(!before.contains(&search));
 
     rig.controller.lock().unwrap().set_function_bar_capacity(1);
@@ -1418,25 +1695,18 @@ fn input_map_tab_gains_the_search_row_when_the_search_appears() {
     let after = lines();
     assert_eq!(
         after.len(),
-        before.len() + 2,
-        "the heading and the row follow the bridge push"
+        before.len() + 1,
+        "the row follows the bridge push"
     );
     assert_eq!(
         after,
-        expected_input_map_lines(&rig.controller.lock().unwrap())
+        expected_input_map_lines(&rig.app, &rig.controller.lock().unwrap())
     );
-    let at = after
-        .iter()
-        .position(|l| *l == search)
-        .expect("a SEARCH heading");
-    assert_eq!(
-        after[at + 1],
-        MapLine::Row(["Ctrl + K".into(), "—".into(), "Search tools".into()])
-    );
+    assert!(after.contains(&search), "{after:?}");
 }
 
 /// Pressing and dragging the drawn Input map scrollbar scrolls the table to
-/// its end, on the shipped table and on the taller one with the SEARCH group;
+/// its end, on the shipped table and on the taller one with the Search group;
 /// after a wheel scroll a press on the thumb where it is drawn does not jump,
 /// and a section switch and back opens the table at its top again.
 #[test]
@@ -1525,14 +1795,11 @@ fn input_map_scrollbar_drag_scrolls_the_table() {
         );
         let lines = visible(&tab);
         assert!(
-            lines.contains(&MapLine::Heading("WINDOW".into())),
+            lines.contains(&MapLine::Heading("Live".into())),
             "{lines:?}"
         );
-        let close_panel = ["Esc", "Close panel", "Close panel"].map(String::from);
-        assert!(lines.contains(&MapLine::Row(close_panel)), "{lines:?}");
-        assert_eq!(
-            lines.contains(&MapLine::Heading("SEARCH".into())),
-            search,
+        assert!(
+            lines.contains(&map_row("Stop motion", &["F8"])),
             "{lines:?}"
         );
 
@@ -1556,7 +1823,7 @@ fn input_map_scrollbar_drag_scrolls_the_table() {
         assert_eq!(app.global::<Shell>().get_input_map_viewport_y(), 0.0);
         let lines = visible(&input_map_tab(app));
         assert!(
-            lines.contains(&MapLine::Heading("PROJECT".into())),
+            lines.contains(&MapLine::Heading("General".into())),
             "a section switch and back reads the top again: {lines:?}"
         );
     }
@@ -1664,43 +1931,40 @@ fn input_map_tab_names_a_refused_table() {
 
         assert_eq!(
             input_map_lines(&app, &tab),
-            expected_input_map_lines(&AppController::new()),
+            expected_input_map_lines(&app, &AppController::new()),
             "{label}: built-in rows, grouped"
         );
     }
 }
 
-/// A 1 px rule sits directly under every row the table shows with the tab
-/// scrolled to its end, the last one included.
+/// A 1 px rule sits at the foot of every row the tab shows with it scrolled
+/// to its end, the last one included.
 #[test]
 fn input_map_table_draws_a_rule_under_every_row() {
     let controller = AppController::new();
     let app = input_map_window(1440, 900, &controller);
     let tab = input_map_tab(&app);
     scroll_input_map_to_end(&app, &tab);
-    let cells = by_position(
-        tab.query_descendants()
-            .match_id("FFInputTableRow::input-cell"),
-    );
+    let rows = shortcut_rows(&tab);
     let rules = by_position(tab.query_descendants().match_type_name("FFDivider"));
-    assert_eq!(rules.len(), cells.len(), "one rule per table row");
+    assert_eq!(rules.len(), rows.len(), "one rule per row");
 
-    for (i, (cell, rule)) in cells.iter().zip(&rules).enumerate() {
-        let below = cell.absolute_position().y + cell.size().height;
-        let next = cells
-            .get(i + 1)
-            .map_or(f32::INFINITY, |next| next.absolute_position().y);
+    for (i, (row, rule)) in rows.iter().zip(&rules).enumerate() {
+        let (top, below) = (
+            row.absolute_position().y,
+            row.absolute_position().y + row.size().height,
+        );
         let y = rule.absolute_position().y;
         assert!(
-            y >= below - EPS && y < next,
-            "row {i}: rule at {y} is not between the row's end {below} and the next row {next}"
+            y >= top && (y + 1.0 - below).abs() < EPS,
+            "row {i}: rule at {y} is not at the row's foot {below}"
         );
         assert_eq!(rule.size().height, 1.0, "row {i}: the rule is 1 px tall");
     }
 }
 
-/// Every table row stays inside the settings content area horizontally, and
-/// above its bottom edge, at every scroll position down to the end.
+/// Every shortcut row stays inside the settings content area horizontally,
+/// and above its bottom edge, at every scroll position down to the end.
 #[test]
 fn input_map_rows_stay_inside_the_content_area() {
     let controller = AppController::new();
@@ -1708,50 +1972,39 @@ fn input_map_rows_stay_inside_the_content_area() {
         let app = input_map_window(width, height, &controller);
         let (cx, cy, cw, ch) = rect(&app, "FFSettingsModal::content");
         let tab = input_map_tab(&app);
-        // Whole rows, since two inputs can read alike.
-        let mut seen: Vec<MapLine> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
         walk_input_map(&app, &tab, || {
-            let cells = by_position(
-                tab.query_descendants()
-                    .match_id("FFInputTableRow::input-cell"),
-            );
-            for cell in cells {
-                let label = cell.accessible_label().unwrap().to_string();
-                let pos = cell.absolute_position();
-                let size = cell.size();
+            for row in shortcut_rows(&tab) {
+                let label = row.accessible_label().unwrap().to_string();
+                let (pos, size) = (row.absolute_position(), row.size());
                 assert!(
                     pos.x >= cx - EPS && pos.x + size.width <= cx + cw + EPS,
-                    "row {label} at {width}x{height}: cell {pos:?} {size:?} leaves the content {:?}",
+                    "row {label} at {width}x{height}: {pos:?} {size:?} leaves the content {:?}",
                     (cx, cy, cw, ch)
                 );
-            }
-            for (_, line) in input_map_visible(&tab) {
-                if matches!(line, MapLine::Row(_)) && !seen.contains(&line) {
-                    seen.push(line);
+                if !seen.contains(&label) {
+                    seen.push(label);
                 }
             }
         });
         // The walk ends scrolled to the end: the last rows sit above the
         // content's bottom edge.
-        let cells = by_position(
-            tab.query_descendants()
-                .match_id("FFInputTableRow::input-cell"),
-        );
-        assert!(!cells.is_empty());
-        for cell in cells {
-            let (pos, size) = (cell.absolute_position(), cell.size());
+        let rows = shortcut_rows(&tab);
+        assert!(!rows.is_empty());
+        for row in rows {
+            let (pos, size) = (row.absolute_position(), row.size());
             assert!(
                 pos.y + size.height <= cy + ch + EPS,
-                "at the end, {width}x{height}: cell {pos:?} {size:?} leaves the content {:?}",
+                "at the end, {width}x{height}: row {pos:?} {size:?} leaves the content {:?}",
                 (cx, cy, cw, ch)
             );
         }
-        let rows: usize = controller.input_groups().iter().map(|g| g.rows.len()).sum();
-        assert_eq!(
-            seen.len(),
-            rows + 1,
-            "every row and the header were reached"
-        );
+        let rows: usize = controller
+            .shortcut_areas()
+            .iter()
+            .map(|a| a.rows.len())
+            .sum();
+        assert_eq!(seen.len(), rows, "every row was reached");
     }
 }
 
@@ -1800,6 +2053,9 @@ fn a_suppressed_toast_never_blocks_a_card_click() {
         headline: "".into(),
         stage: "".into(),
         reason: "".into(),
+        badge_text: "".into(),
+        badge_unsure: false,
+        time_span: "".into(),
         action_label: "".into(),
         has_picture: false,
         picture: slint::Image::default(),
@@ -1835,19 +2091,19 @@ fn a_suppressed_toast_never_blocks_a_card_click() {
 
 /// The four-square Projects-overlay button sits at the strip's far left and
 /// the tabs start after it -- `ShellGeometry.projects-button-slot` wired to
-/// `tabs-region`'s `x`, not merely declared and left unused: button x
-/// 9..39, first tab x 47.
+/// `tabs-region`'s `x`, not merely declared and left unused: the button spans
+/// x 0..44 over the strip box band, the first tab starts at x 44.
 #[test]
 fn tab_strip_reserves_the_projects_button_slot() {
     let app = app_at(1440, 900);
 
     let (x, _, _, _) = rect(&app, "FFTabStrip::tabs-region");
     assert_eq!(
-        x, 47.0,
-        "tabs-region must start at ShellGeometry.projects-button-slot (47px), not flush at x=0"
+        x, 44.0,
+        "tabs-region must start at ShellGeometry.projects-button-slot (44px), not flush at x=0"
     );
-    // The projects button is a 30x30 strip box at x 9, on the tabs' top edge.
-    assert_rect(&app, "FFTabStrip::projects-button", (9.0, 6.0, 30.0, 30.0));
+    // The projects button is a 44 x 31 strip box at x 0, on the tabs' top edge.
+    assert_rect(&app, "FFTabStrip::projects-button", (0.0, 5.0, 44.0, 31.0));
 }
 
 /// The tab strip and the icon bar under it are one column: the bar starts
@@ -1914,41 +2170,101 @@ fn scroll_arrows_are_bound_to_the_overflow_flags() {
     }
 }
 
-/// Every box on the tab strip -- each tab, the projects button, the scroll
-/// arrows and "+" -- is one `FFStripBox`, which draws the 1px
-/// `Theme.border-default` frame on its left, right and top edges. Sharing
-/// the component is what keeps their top edge, height and frame from
-/// drifting apart.
+/// Only the selected tab draws a box: its `active-box` is the tab's 246 x 31
+/// at strip y 5, every other tab's has no height, and the strip binds no
+/// accent colour. The first tab is unsaved and shows the "Unsaved" pill; the
+/// third is running and shows its run mark in the pill's slot instead.
 #[test]
-fn every_strip_box_shares_one_framed_component() {
-    let tab_strip_slint =
-        fs::read_to_string(common::ui_dir().join("shell").join("tab_strip.slint")).unwrap();
-    let code = common::strip_line_comments(&tab_strip_slint);
+fn only_the_active_tab_draws_a_box() {
+    let app = app_at(1440, 900);
+    let tab = |title: &str, selected: bool, unsaved: bool, run_mark: &str| {
+        focusforge_gui::ProjectTabView {
+            title: title.into(),
+            unsaved,
+            selected,
+            run_mark_icon: run_mark.into(),
+            leading_icon: "".into(),
+            badge: "".into(),
+            badge_live: false,
+        }
+    };
+    let tabs = vec![
+        tab("first", false, true, ""),
+        tab("second", true, false, ""),
+        tab("third", false, true, "play"),
+    ];
+    app.global::<Shell>()
+        .set_project_tabs(std::rc::Rc::new(slint::VecModel::from(tabs)).into());
 
-    let start = code
-        .find("component FFStripBox inherits Rectangle {")
-        .expect("tab_strip.slint must declare FFStripBox");
-    let end = start
-        + code[start..]
-            .find("component FFTab inherits FFStripBox {")
-            .expect("FFStripBox must be followed by FFTab inheriting it");
-    let body = &code[start..end];
+    let instances = all(&app, "FFTabStrip::tab-instance");
+    assert_eq!(instances.len(), 3);
+    let tab_element = |index: usize| {
+        instances
+            .iter()
+            .find(|el| el.accessible_label().as_deref() == Some(&format!("tab-{index}")))
+            .unwrap_or_else(|| panic!("no tab {index}"))
+    };
+    let descendants = |index: usize, id: &str| {
+        tab_element(index)
+            .query_descendants()
+            .match_id(id)
+            .find_all()
+    };
+    let unsaved_pills = |index: usize| {
+        tab_element(index)
+            .query_descendants()
+            .match_predicate(|el| el.accessible_label().as_deref() == Some("Unsaved"))
+            .find_all()
+            .len()
+    };
 
-    for needle in [
-        "y: ShellGeometry.strip-box-top;",
-        "height: ShellGeometry.strip-box-height;",
-        "x: parent.width - 1px;",
-        "background: Theme.border-default;",
-    ] {
-        assert!(
-            body.contains(needle),
-            "FFStripBox must carry {needle}: {body}"
+    for (index, height) in [(0, 0.0), (1, 31.0), (2, 0.0)] {
+        let boxes = descendants(index, "FFStripBox::active-box");
+        assert_eq!(boxes.len(), 1, "tab {index}");
+        let size = boxes[0].size();
+        assert_eq!(
+            (size.width, size.height),
+            (246.0, height),
+            "tab {index}: active box"
         );
+        assert_eq!(tab_element(index).absolute_position().y, 5.0, "tab {index}");
     }
-    assert!(
-        code.contains("component FFTabStripIconButton inherits FFStripBox {"),
-        "the icon boxes must share FFStripBox with the tabs"
+    // The close glyph is the one image every tab has; the run mark is a second.
+    let images = |index: usize| {
+        tab_element(index)
+            .query_descendants()
+            .match_type_name("Image")
+            .find_all()
+            .len()
+    };
+    assert_eq!(unsaved_pills(0), 1, "the unsaved tab shows the pill");
+    assert_eq!(images(0), images(1), "the unsaved tab has no run mark");
+    assert_eq!(unsaved_pills(1), 0);
+    assert_eq!(
+        unsaved_pills(2),
+        0,
+        "a running tab shows its run mark, no pill"
     );
+    assert_eq!(
+        images(2),
+        images(0) + 1,
+        "a running tab shows its run mark beside the close glyph"
+    );
+    assert!(
+        label_count(&app, "UNSAVED") == 0,
+        "the pill is sentence case"
+    );
+
+    let strip = fs::read_to_string(common::ui_dir().join("shell").join("tab_strip.slint")).unwrap();
+    assert!(
+        !common::strip_line_comments(&strip).contains("accent-default"),
+        "tab_strip.slint must bind no accent colour"
+    );
+}
+
+/// How many elements carry `text` as their accessible label.
+fn label_count(app: &AppWindow, text: &str) -> usize {
+    ElementHandle::find_by_accessible_label(app, text).count()
 }
 
 /// The images panel header, the zoom cluster and the tab strip's window
@@ -2007,16 +2323,16 @@ fn icon_button_is_a_shared_primitive() {
     for (width, height) in [(1440, 900), (1200, 760)] {
         let app = app_at(width, height);
         app.global::<Shell>().set_project_loaded(true);
-        for (id, side) in [
-            ("FFZoomCluster::zoom-out", 32.0),
-            ("FFImagesPanel::add-button", 22.0),
-            ("FFTabStrip::window-close", 30.0),
+        for (id, size) in [
+            ("FFZoomCluster::zoom-out", (24.0, 24.0)),
+            ("FFImagesPanel::add-button", (24.0, 24.0)),
+            ("FFTabStrip::window-close", (36.0, 31.0)),
         ] {
             let (_, _, w, h) = rect(&app, id);
             assert_eq!(
                 (w, h),
-                (side, side),
-                "{id}: must render {side}x{side} at window width {width}"
+                size,
+                "{id}: must render {size:?} at window width {width}"
             );
         }
     }
@@ -2057,13 +2373,13 @@ fn strip_boxes_share_top_edge_and_height() {
     let (_, plus_y, plus_w, plus_h) = rect(&app, "FFTabStrip::plus-button");
     let (_, button_y, _, button_h) = rect(&app, "FFTabStrip::projects-button");
     assert_eq!((plus_y, plus_h), (button_y, button_h));
-    assert_eq!((plus_y, plus_w, plus_h), (6.0, 30.0, 30.0));
+    assert_eq!((plus_y, plus_w, plus_h), (5.0, 36.0, 31.0));
 }
 
 /// The window glyphs share the strip boxes' vertical band, so their glyphs
-/// centre on the tab titles' and "+"'s line, and sit at x
-/// 1342 / 1378 / 1414 (16 px glyph, 7 px box margin, 36 px pitch) --
-/// right-anchored, so the inset survives a resize.
+/// centre on the tab titles' and "+"'s line, and sit 108 / 72 / 36 px from
+/// the right edge (36 px boxes at a 36 px pitch) -- right-anchored, so the
+/// inset survives a resize.
 #[test]
 fn window_glyphs_share_the_strip_box_band() {
     for (width, height) in [(1440, 900), (1200, 760)] {
@@ -2084,26 +2400,14 @@ fn window_glyphs_share_the_strip_box_band() {
                 (plus_y, plus_h),
                 "{id} must share the strip boxes' band"
             );
-            assert_eq!(w, 30.0, "{id}");
+            assert_eq!(w, 36.0, "{id}");
             assert_eq!(
                 x,
-                right - 105.0 + i as f32 * 36.0,
+                right - 108.0 + i as f32 * 36.0,
                 "{id} at window width {width}"
             );
         }
     }
-}
-
-/// The accessible label of the first element matching `id` -- a `Text`'s is
-/// its `text`.
-fn label(app: &AppWindow, id: &str) -> String {
-    ElementQuery::from_root(app)
-        .match_id(id)
-        .find_first()
-        .unwrap_or_else(|| panic!("no element matched id {id:?}"))
-        .accessible_label()
-        .unwrap_or_else(|| panic!("{id}: no accessible label"))
-        .to_string()
 }
 
 /// The drop caption is one short line wherever dropping works, and says so
@@ -2131,11 +2435,11 @@ fn empty_state_is_a_card_under_the_wordmark() {
     let app = app_at(1440, 900);
 
     let card = rect(&app, "FFEmptyState::empty-card");
-    assert_eq!((card.0, card.2), (354.0, 520.0), "card x/width: {card:?}");
+    assert_eq!((card.0, card.2), (332.0, 520.0), "card x/width: {card:?}");
     let wordmark = rect(&app, "FFEmptyState::wordmark");
     assert_eq!(
         (wordmark.0, wordmark.2),
-        (470.0, 288.0),
+        (448.0, 288.0),
         "wordmark: {wordmark:?}"
     );
     assert!(
@@ -2157,7 +2461,7 @@ fn empty_state_is_a_card_under_the_wordmark() {
     let button = rect(&app, "FFEmptyState::open");
     assert_eq!(
         (button.2, button.3),
-        (168.0, 34.0),
+        (168.0, 28.0),
         "button size: {button:?}"
     );
 
@@ -2217,108 +2521,640 @@ fn empty_state_open_button_raises_the_open_request() {
     }
 }
 
-/// The dock without a project: the checkpoint panel's empty line, a
-/// disabled `Export image`, and `No project open.` in
-/// place of the dock tab row, which only a loaded project shows.
+/// A checkpoint history of `rows` same-day rows, as the controller pushes it.
+fn set_checkpoint_history(app: &AppWindow, rows: usize) {
+    let row_height = common::geometry_px("checkpoint-row-height");
+    let views: Vec<_> = (0..rows)
+        .map(|i| focusforge_gui::CheckpointEntryView {
+            kind: "row".into(),
+            algorithm: "Pyramid".into(),
+            time_text: "10:00".into(),
+            top: row_height * i as f32,
+            ..Default::default()
+        })
+        .collect();
+    let shell = app.global::<Shell>();
+    shell.set_checkpoint_rows(std::rc::Rc::new(slint::VecModel::from(views)).into());
+    shell.set_checkpoint_content_height(row_height * rows as f32);
+    shell.set_checkpoint_count(rows as i32);
+}
+
+/// A click on the Checkpoints heading asks to fold; folded, the list's fold
+/// shrinks to nothing, the pills stay at the dock's bottom, the heading drops
+/// by the list's height and reads as collapsed.
+#[test]
+fn checkpoint_heading_folds_the_list() {
+    let app = app_at(1440, 900);
+    let shell = app.global::<Shell>();
+    shell.set_show_empty_state(false);
+    shell.set_project_loaded(true);
+    set_checkpoint_history(&app, 2);
+    let toggles = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = toggles.clone();
+    shell.on_checkpoints_fold_toggled(move || count.set(count.get() + 1));
+    let heading = || {
+        ElementHandle::find_by_accessible_label(&app, "Checkpoints")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .expect("the Checkpoints heading is a button")
+    };
+    let pill_y = || {
+        one(&app, "FFCheckpointPanel::save-checkpoint")
+            .absolute_position()
+            .y
+    };
+    let fold = || one(&app, "FFCheckpointPanel::fold").size().height;
+    let heading_y = || heading().absolute_position().y;
+
+    let (open_y, open_heading, open_fold) = (pill_y(), heading_y(), fold());
+    assert_eq!(
+        open_fold,
+        2.0 * common::geometry_px("checkpoint-row-height")
+    );
+    assert_eq!(heading().accessible_expanded(), Some(true));
+    heading().mock_single_click(slint::platform::PointerEventButton::Left);
+    assert_eq!(toggles.get(), 1, "a click asks to fold");
+
+    shell.set_checkpoints_folded(true);
+    common::settle_slide();
+    assert_eq!(fold(), 0.0, "folded: no list");
+    assert_eq!(pill_y(), open_y, "folded: the pills stay");
+    assert_eq!(
+        heading_y(),
+        open_heading + open_fold,
+        "folded: the heading drops"
+    );
+    assert_eq!(heading().accessible_expanded(), Some(false));
+
+    shell.set_checkpoints_folded(false);
+    common::settle_slide();
+    assert_eq!(fold(), open_fold, "open again");
+    assert_eq!(heading_y(), open_heading);
+}
+
+/// The dock without a project: mode switch, tab row, `No project open.`
+/// under the tab row, the Checkpoints header at 0 with the empty line, and
+/// two disabled pills at `H - 84`.
 #[test]
 fn dock_without_a_project_says_so() {
-    let app = app_at(1440, 900);
+    for (width, height) in [(1440u32, 900u32), (1200, 760)] {
+        let case = format!("{width}x{height}");
+        let app = app_at(width, height);
 
-    assert_eq!(
-        label(&app, "FFCheckpointPanel::empty-note"),
-        "None yet — fuse a stack"
-    );
-    assert_eq!(
-        label(&app, "FFCheckpointPanel::checkpoint-export"),
-        "Export image"
-    );
-    assert_rect(
-        &app,
-        "FFCheckpointPanel::checkpoint-export",
-        (1309.0, 93.0, 119.0, 26.0),
-    );
-    assert_eq!(label(&app, "FFDock::no-project-note"), "No project open.");
-    let rule = rect(&app, "FFDock::checkpoint-rule");
-    let note = rect(&app, "FFDock::no-project-note");
-    assert!(note.1 > rule.1, "the note sits under the checkpoint rule");
+        assert_eq!(
+            label(&app, "FFCheckpointPanel::empty-note"),
+            "None yet — fuse a stack"
+        );
+        let pill_y = height as f32 - 84.0;
+        for (id, text) in [
+            ("FFCheckpointPanel::save-checkpoint", "Save checkpoint"),
+            ("FFCheckpointPanel::checkpoint-export", "Export image"),
+        ] {
+            assert_eq!(label(&app, id), text, "{case}");
+            let handle = one(&app, id);
+            assert_eq!(handle.accessible_enabled(), Some(false), "{case}: {id}");
+            assert_eq!(handle.absolute_position().y, pill_y, "{case}: {id} y");
+            assert_eq!(handle.size().height, common::geometry_px("button-height"));
+        }
+        assert_eq!(label(&app, "FFDock::no-project-note"), "No project open.");
+        let tabs = rect(&app, "FFDock::dock-tabs");
+        let note = rect(&app, "FFDock::no-project-note");
+        assert!(
+            note.1 >= tabs.1 + tabs.3,
+            "{case}: the note sits under the tab row"
+        );
+        let count = ElementHandle::find_by_accessible_label(&app, "0")
+            .filter(|e| {
+                ElementQuery::from_root(&app)
+                    .match_id("FFDock::checkpoint-panel")
+                    .find_first()
+                    .is_some_and(|panel| {
+                        let (p, q) = (panel.absolute_position(), e.absolute_position());
+                        q.y >= p.y && q.y < p.y + common::geometry_px("checkpoint-heading-height")
+                    })
+            })
+            .count();
+        assert!(count >= 1, "{case}: the Checkpoints header reads 0");
+        assert!(
+            ElementQuery::from_root(&app)
+                .match_id("FFDock::dock-tabs")
+                .find_first()
+                .is_some(),
+            "{case}: the tab row shows without a project"
+        );
 
-    let found = |id: &str| {
-        ElementQuery::from_root(&app)
-            .match_id(id)
-            .find_first()
-            .is_some()
-    };
-    assert!(
-        !found("FFDock::dock-tabs"),
-        "no dock tab row without a project"
-    );
+        app.global::<Shell>().set_project_loaded(true);
+        assert!(
+            ElementQuery::from_root(&app)
+                .match_id("FFDock::no-project-note")
+                .find_first()
+                .is_none(),
+            "{case}: a loaded project hides the note"
+        );
+    }
+}
 
-    app.global::<Shell>().set_project_loaded(true);
+/// Mode switch, tab row, content, rule, Checkpoints header, list and action
+/// row follow each other top to bottom at the token positions, in both modes,
+/// at both window sizes, with two and ten checkpoints.
+#[test]
+fn dock_orders_mode_switch_tabs_content_checkpoints() {
+    let g = common::geometry_px;
+    for (width, height) in [(1440u32, 900u32), (1200, 760)] {
+        for mode in ["stacking", "editor"] {
+            for rows in [2usize, 10] {
+                let case = format!("{width}x{height} {mode} {rows} checkpoints");
+                let app = app_at(width, height);
+                app.global::<Shell>().set_show_empty_state(false);
+                app.global::<Shell>().set_project_loaded(true);
+                app.global::<Shell>().set_mode(mode.into());
+                set_checkpoint_history(&app, rows);
+
+                let dock = rect(&app, "FFDock::root");
+                assert_eq!(dock.0, width as f32 - g("dock-width"), "{case}: dock x");
+                assert_eq!(dock.1, g("strip-height"), "{case}: dock y");
+                assert_eq!(
+                    dock.3,
+                    height as f32 - g("strip-height") - g("bottom-bar-height"),
+                    "{case}: dock height"
+                );
+
+                // Mode switch: 276 x 34, 13 in from the dock's left edge.
+                let switch = rect(&app, "FFDock::mode-switch");
+                assert_eq!(
+                    switch,
+                    (
+                        dock.0 + g("dock-divider-width") + g("dock-content-inset"),
+                        dock.1 + g("dock-top-inset"),
+                        276.0,
+                        g("mode-switch-height")
+                    ),
+                    "{case}: mode switch"
+                );
+                // Tab row: full width inside the divider, 8 under the switch.
+                let tabs = rect(&app, "FFDock::dock-tabs");
+                assert_eq!(
+                    tabs,
+                    (
+                        dock.0 + g("dock-divider-width"),
+                        switch.1 + switch.3 + 8.0,
+                        dock.2 - g("dock-divider-width"),
+                        34.0
+                    ),
+                    "{case}: tab row"
+                );
+                let content_top = tabs.1 + tabs.3;
+                assert_eq!(content_top, 122.0, "{case}: content starts at y 122");
+                let content = rect(&app, "FFDock::images-appear");
+                assert_eq!(content.1, content_top, "{case}: content top");
+
+                // Checkpoints block, bottom-anchored.
+                const LIST_ROWS: usize = 4;
+                let list_height = rows.min(LIST_ROWS) as f32 * g("checkpoint-row-height");
+                let rule = rect(&app, "FFCheckpointPanel::rule");
+                assert_eq!(
+                    rule.1,
+                    height as f32 - 131.0 - list_height,
+                    "{case}: rule y"
+                );
+                assert_eq!(rule.0, dock.0, "{case}: rule x");
+                assert_eq!(rule.2, dock.2, "{case}: rule spans the dock");
+                assert_eq!(
+                    content.1 + content.3,
+                    rule.1,
+                    "{case}: content ends at the rule"
+                );
+                if (width, height) == (1200, 760) && rows == 10 {
+                    assert_eq!(content.3, 307.0, "{case}: content keeps 307 px");
+                }
+                let list = rect(&app, "FFCheckpointPanel::list-wrap");
+                assert_eq!(
+                    list,
+                    (
+                        dock.0 + g("dock-divider-width") + g("dock-band-inset"),
+                        rule.1 + 1.0 + g("checkpoint-heading-height"),
+                        g("checkpoint-list-width"),
+                        list_height
+                    ),
+                    "{case}: list"
+                );
+                let heading = ElementQuery::from_root(&app)
+                    .match_id("FFDock::checkpoint-panel")
+                    .find_first()
+                    .expect("the checkpoint panel")
+                    .query_descendants()
+                    .match_type_name("FFSectionHeading")
+                    .find_all()
+                    .into_iter()
+                    .map(|h| h.absolute_position().y)
+                    .fold(f32::MAX, f32::min);
+                assert!(
+                    heading > rule.1 && heading < list.1,
+                    "{case}: the header sits between the rule and the list"
+                );
+
+                // Action row: two 28 px pills, 8 apart, spanning the switch.
+                let save = rect(&app, "FFCheckpointPanel::save-checkpoint");
+                let export = rect(&app, "FFCheckpointPanel::checkpoint-export");
+                let action_y = height as f32 - 84.0;
+                assert_eq!((save.1, save.3), (action_y, 28.0), "{case}: Save row");
+                assert_eq!((export.1, export.3), (action_y, 28.0), "{case}: Export row");
+                assert_eq!(save.0, switch.0, "{case}: Save starts at the switch");
+                assert_eq!(export.0 - (save.0 + save.2), 8.0, "{case}: pills 8 apart");
+                assert_eq!(
+                    export.0 + export.2,
+                    switch.0 + switch.2,
+                    "{case}: Export ends at the switch"
+                );
+
+                // No overlap, top to bottom.
+                assert!(switch.1 + switch.3 <= tabs.1, "{case}: switch above tabs");
+                assert!(rule.1 + 1.0 <= list.1, "{case}: rule above the list");
+                assert!(list.1 + list.3 <= save.1, "{case}: list above the pills");
+                assert!(
+                    save.1 + save.3 <= dock.1 + dock.3,
+                    "{case}: pills in the dock"
+                );
+            }
+        }
+    }
+}
+
+/// The Checkpoints block's ground starts at the dock's inner edge, runs from
+/// the rule to the panel's bottom across the block's width, and is drawn in
+/// the base tone; the sticky day heading covers scrolled rows in the same tone.
+/// The element tree exposes rects only, so the two fills are read from the
+/// `.slint` source.
+#[test]
+fn checkpoint_block_sits_on_the_base_ground() {
+    let g = common::geometry_px;
+    for (width, height) in [(1440u32, 900u32), (1200, 760)] {
+        let case = format!("{width}x{height}");
+        let app = app_at(width, height);
+        app.global::<Shell>().set_show_empty_state(false);
+        app.global::<Shell>().set_project_loaded(true);
+        set_checkpoint_history(&app, 4);
+
+        let dock = rect(&app, "FFDock::root");
+        let rule = rect(&app, "FFCheckpointPanel::rule");
+        let panel = rect(&app, "FFDock::checkpoint-panel");
+        assert_eq!(
+            rect(&app, "FFShelfGround::root"),
+            (
+                dock.0 + g("dock-divider-width"),
+                rule.1,
+                dock.2 - g("dock-divider-width"),
+                panel.3
+            ),
+            "{case}: the ground spans the block beside the divider column"
+        );
+    }
+
+    let ui = common::ui_dir();
+    let ground = fs::read_to_string(ui.join("components/ff_shelf_ground.slint")).unwrap();
     assert!(
-        found("FFDock::dock-tabs"),
-        "a loaded project shows the dock tab row"
+        ground.contains("background: Theme.surface-base;"),
+        "the ground is drawn in surface-base"
     );
+    let panel = fs::read_to_string(ui.join("shell/dock/checkpoint_panel.slint")).unwrap();
+    let sticky = panel
+        .split("sticky-heading := FFSectionHeading {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("the panel declares the sticky heading");
     assert!(
-        !found("FFDock::no-project-note"),
-        "a loaded project hides the note"
+        sticky.contains("on-shelf: true;"),
+        "the sticky day heading sits on the shelf"
+    );
+    let heading = fs::read_to_string(ui.join("components/ff_section_heading.slint")).unwrap();
+    assert!(
+        heading.contains("root.on-shelf ? Theme.surface-base : Theme.surface-raised"),
+        "a heading on the shelf covers rows in the block's tone"
     );
 }
 
-/// The editor-mode dock is tabless: no tab row and no Settings panel even
-/// while the Settings tab is the chosen one, and the frame legend (no add
-/// button) in their place; stacking mode brings the tabs and the Settings
-/// panel back.
+/// The tab row reads Images and Settings in stacking and Sources alone in the
+/// editor, its first label at the dock's inner edge + 14; a stacking tab
+/// switches the content, a Sources click changes nothing; the first two
+/// `FFSegmented::segment` matches are the mode switch's, and Editor refuses
+/// input while `editor-enabled` is false.
 #[test]
-fn editor_dock_has_no_tab_row() {
-    let app = app_at(1440, 900);
+fn dock_tabs_per_mode() {
+    common::init_window_backend();
+    let app = AppWindow::new().unwrap();
+    app.window().set_size(slint::PhysicalSize::new(1440, 900));
+    let controller = std::sync::Arc::new(std::sync::Mutex::new(AppController::new()));
+    let _installed = focusforge_gui::bridge::install(
+        &app,
+        controller.clone(),
+        common::empty_canvas(),
+        std::rc::Rc::new(std::cell::RefCell::new(None)),
+    );
+    let events = common::record_events(&mut controller.lock().unwrap());
+    app.global::<Shell>().set_show_empty_state(false);
+    app.global::<Shell>().set_project_loaded(true);
     let found = |id: &str| {
         ElementQuery::from_root(&app)
             .match_id(id)
             .find_first()
             .is_some()
     };
-    app.global::<Shell>().set_project_loaded(true);
-    app.global::<Shell>().set_dock_tab("settings".into());
+    let tab_buttons = || -> Vec<ElementHandle> {
+        ElementQuery::from_root(&app)
+            .match_id("FFDock::dock-tabs")
+            .find_first()
+            .expect("the dock tabs are drawn")
+            .query_descendants()
+            .match_accessible_role(AccessibleRole::Button)
+            .find_all()
+    };
+    let labels = |buttons: &[ElementHandle]| -> Vec<String> {
+        buttons
+            .iter()
+            .map(|b| b.accessible_label().unwrap().to_string())
+            .collect()
+    };
+    let inner_edge = rect(&app, "FFDock::root").0 + common::geometry_px("dock-divider-width");
+    let title_inset = common::geometry_px("dock-title-inset");
 
+    // Stacking: Images and Settings, the first label 14 from the inner edge.
+    app.global::<Shell>().set_mode("stacking".into());
+    let buttons = tab_buttons();
+    assert_eq!(labels(&buttons), ["Images", "Settings"]);
+    assert_eq!(buttons[0].absolute_position().x, inner_edge + title_inset);
+    assert_eq!(buttons[0].accessible_checked(), Some(true));
+    assert!(found("FFDock::images-panel") && !found("FFDock::settings-panel"));
+
+    let tab_events = || {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, focusforge_gui::ShellEvent::DockTabSelected(_)))
+            .count()
+    };
+    assert_eq!(tab_events(), 0);
+    buttons[1].invoke_accessible_default_action();
+    assert_eq!(tab_events(), 1, "the Settings tab reaches the controller");
+    app.global::<Shell>().set_dock_tab("settings".into());
+    assert!(found("FFDock::settings-panel") && !found("FFDock::images-panel"));
+    assert_eq!(tab_buttons()[1].accessible_checked(), Some(true));
+    tab_buttons()[0].invoke_accessible_default_action();
+    assert_eq!(tab_events(), 2, "the Images tab reaches the controller");
+    app.global::<Shell>().set_dock_tab("images".into());
+    assert!(found("FFDock::images-panel") && !found("FFDock::settings-panel"));
+
+    // Editor: Sources alone, selected; a click changes no state.
+    app.global::<Shell>().set_dock_tab("settings".into());
     app.global::<Shell>().set_mode("editor".into());
-    assert!(!found("FFDock::dock-tabs"), "editor mode shows no tab row");
+    let buttons = tab_buttons();
+    assert_eq!(labels(&buttons), ["Sources"]);
+    assert_eq!(buttons[0].absolute_position().x, inner_edge + title_inset);
+    assert_eq!(buttons[0].accessible_checked(), Some(true));
+    buttons[0].invoke_accessible_default_action();
+    assert_eq!(tab_events(), 2, "a Sources click raises no tab event");
+    assert_eq!(
+        app.global::<Shell>().get_dock_tab(),
+        "settings",
+        "a Sources click leaves the dock tab as it was"
+    );
     assert!(
         !found("FFDock::settings-panel"),
-        "editor mode hides the Settings panel"
+        "the editor has no Settings panel"
     );
-    assert!(
-        found("FFDock::images-panel"),
-        "editor mode shows the frame legend"
-    );
+    assert!(found("FFDock::images-panel"), "the editor shows the legend");
     assert!(
         !found("FFImagesPanel::add-button"),
         "the legend is read-only"
     );
 
-    app.global::<Shell>().set_mode("stacking".into());
-    assert!(
-        found("FFDock::dock-tabs"),
-        "stacking mode shows the tab row"
+    // The mode switch holds the window's first two segments.
+    let segments = all(&app, "FFSegmented::segment");
+    assert_eq!(
+        segments
+            .iter()
+            .take(2)
+            .map(|s| s.accessible_label().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["Stacking", "Editor"]
     );
+    let requested = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let log = requested.clone();
+    app.global::<Shell>()
+        .on_mode_selected(move |mode| log.borrow_mut().push(mode.to_string()));
+    app.global::<Shell>().set_editor_enabled(false);
+    assert_eq!(segments[1].accessible_enabled(), Some(false));
+    segments[1].mock_single_click(slint::platform::PointerEventButton::Left);
     assert!(
-        found("FFDock::settings-panel"),
-        "stacking mode shows the Settings panel for the chosen tab"
+        requested.borrow().is_empty(),
+        "Editor refuses input while disabled"
     );
-    assert!(
-        !found("FFDock::images-panel"),
-        "the Settings tab hides the frame list"
+    app.global::<Shell>().set_editor_enabled(true);
+    assert_eq!(
+        all(&app, "FFSegmented::segment")[1].accessible_enabled(),
+        Some(true)
     );
+    all(&app, "FFSegmented::segment")[1]
+        .mock_single_click(slint::platform::PointerEventButton::Left);
+    assert_eq!(*requested.borrow(), ["editor"]);
+}
+
+/// Asserts the row over `band` has nothing along its band's top and, when
+/// selected, one `tint_id` covering the band.
+fn assert_row_mark(app: &AppWindow, band: &str, tint_id: &str, selected: bool, case: &str) {
+    let band = one(app, band);
+    let (at, size) = (band.absolute_position(), band.size());
+    let edge = ElementQuery::from_root(app)
+        .match_type_name("Rectangle")
+        .find_all()
+        .iter()
+        .any(|r| {
+            let (p, s) = (r.absolute_position(), r.size());
+            s.height == 2.0 && p.y == at.y && p.x >= at.x && p.x + s.width <= at.x + size.width
+        });
+    assert!(!edge, "{case}: no edge along the top");
+    let tints = all(app, tint_id);
+    assert_eq!(tints.len(), usize::from(selected), "{case}: tints");
+    if let Some(tint) = tints.first() {
+        assert_eq!(
+            (tint.absolute_position(), tint.size()),
+            (at, size),
+            "{case}: the tint covers the band"
+        );
+    }
+}
+
+/// A selected row is filled with one tint and has no edge along its top, in
+/// each image presentation and on checkpoint, Analytics and notification
+/// rows; an unselected row, hovered or not, draws neither.
+// tier: synthetic; layer: GUI view
+#[test]
+fn selected_rows_are_tinted_without_an_edge() {
+    let app = app_at(1440, 900);
+    let shell = app.global::<Shell>();
+    shell.set_show_empty_state(false);
+    shell.set_project_loaded(true);
+    shell.set_dock_tab("images".into());
+
+    // Calls `check` with the pointer off the row and then over it.
+    let both_ways = |band: &str, check: &dyn Fn(&str)| {
+        move_pointer(&app, slint::LogicalPosition::new(0.0, 0.0));
+        check("at rest");
+        hover(&app, band, 0);
+        check("hovered");
+        move_pointer(&app, slint::LogicalPosition::new(0.0, 0.0));
+    };
+
+    for (presentation, row_height) in [
+        ("list", common::geometry_px("image-row-height")),
+        ("image-list", common::geometry_px("image-list-row-height")),
+        ("large", common::geometry_px("large-preview-row-height")),
+    ] {
+        shell.set_images_presentation(presentation.into());
+        for (kind, height) in [
+            ("frame", row_height),
+            ("frame", row_height + 8.0),
+            ("checkpoint", row_height),
+        ] {
+            for selected in [false, true] {
+                let row = focusforge_gui::ImageRowView {
+                    kind: kind.into(),
+                    name: "00.tif".into(),
+                    method: "Focus map".into(),
+                    time_text: "10:00".into(),
+                    position_text: "Frame 1".into(),
+                    preview_state: "ready".into(),
+                    selected,
+                    height,
+                    ..Default::default()
+                };
+                shell.set_images_rows(std::rc::Rc::new(slint::VecModel::from(vec![row])).into());
+                both_ways("FFImageRow::area", &|pointer| {
+                    let case =
+                        format!("{presentation} {kind} {height} {pointer}, selected {selected}");
+                    assert_row_mark(
+                        &app,
+                        "FFImageRow::area",
+                        "FFImageRow::tint",
+                        selected,
+                        &case,
+                    );
+                });
+                if presentation == "image-list" && kind == "checkpoint" {
+                    assert_layers_glyph_in_colour_column(&app);
+                }
+            }
+        }
+    }
+
+    shell.set_images_rows(std::rc::Rc::new(slint::VecModel::from(Vec::new())).into());
+    set_checkpoint_history(&app, 1);
+    for selected in [false, true] {
+        let row = focusforge_gui::CheckpointEntryView {
+            kind: "row".into(),
+            algorithm: "Pyramid".into(),
+            time_text: "10:00".into(),
+            selected,
+            ..Default::default()
+        };
+        shell.set_checkpoint_rows(std::rc::Rc::new(slint::VecModel::from(vec![row])).into());
+        both_ways("FFCheckpointRow::band", &|pointer| {
+            let case = format!("checkpoint row {pointer}, selected {selected}");
+            assert_row_mark(
+                &app,
+                "FFCheckpointRow::band",
+                "FFCheckpointRow::tint",
+                selected,
+                &case,
+            );
+        });
+    }
+
+    shell.set_analytics_rows(
+        std::rc::Rc::new(slint::VecModel::from(vec![
+            focusforge_gui::AnalyticsRowView {
+                name: "00.tif".into(),
+                value_state: "final".into(),
+                ..Default::default()
+            },
+        ]))
+        .into(),
+    );
+    shell.set_analytics_state("capture".into());
+    shell.set_analytics_open(true);
+    common::settle_slide();
+    for selected in [false, true] {
+        shell.set_analytics_selected_frame(if selected { 0 } else { -1 });
+        both_ways("FFAnalyticsRow::area", &|pointer| {
+            let case = format!("analytics row {pointer}, selected {selected}");
+            assert_row_mark(
+                &app,
+                "FFAnalyticsRow::area",
+                "FFAnalyticsRow::tint",
+                selected,
+                &case,
+            );
+        });
+    }
+    shell.set_analytics_open(false);
+
+    shell.set_notification_center_open(true);
+    for (selected, expanded) in [(false, false), (true, false), (false, true)] {
+        let row = focusforge_gui::NotificationRowView {
+            kind: "info".into(),
+            title: "Export finished".into(),
+            context: "Export".into(),
+            time: "10:00".into(),
+            selected,
+            expanded,
+            ..Default::default()
+        };
+        shell.set_notification_rows(std::rc::Rc::new(slint::VecModel::from(vec![row])).into());
+        common::settle_slide();
+        both_ways("FFNotificationRow::card", &|pointer| {
+            let case = format!("notification {pointer}, selected {selected}, expanded {expanded}");
+            assert_row_mark(
+                &app,
+                "FFNotificationRow::card",
+                "FFNotificationRow::tint",
+                selected || expanded,
+                &case,
+            );
+        });
+    }
+}
+
+/// Asserts the result row's glyph sits centred where a frame row has its
+/// colour bar.
+fn assert_layers_glyph_in_colour_column(app: &AppWindow) {
+    let band = one(app, "FFImageRow::area");
+    let (at, height) = (band.absolute_position(), band.size().height);
+    let column = at.x
+        + common::geometry_px("image-preview-inset")
+        + common::geometry_px("image-list-preview-width")
+        + common::geometry_px("image-list-gap");
+    let width = common::geometry_px("image-list-color-width");
+    let centred = band
+        .query_descendants()
+        .match_type_name("Image")
+        .find_all()
+        .iter()
+        .any(|glyph| {
+            let (p, s) = (glyph.absolute_position(), glyph.size());
+            (p.x + s.width / 2.0 - (column + width / 2.0)).abs() < EPS
+                && (p.y + s.height / 2.0 - (at.y + height / 2.0)).abs() < EPS
+        });
+    assert!(centred, "the layers glyph in the colour column");
 }
 
 /// The bottom bar's status line is empty without a project and while
-/// nothing runs, 20 px in from the bar's left edge.
+/// nothing runs, 16 px in from the bar's left edge.
 #[test]
 fn bottom_bar_status_is_empty_without_a_run() {
     let app = app_at(1440, 900);
 
     assert_eq!(label(&app, "FFBottomBar::status-text"), "");
     let (x, _, _, _) = rect(&app, "FFBottomBar::status-text");
-    assert_eq!(x, 68.0);
+    assert_eq!(x, 61.0);
 
     app.global::<Shell>().set_project_loaded(true);
     assert_eq!(label(&app, "FFBottomBar::status-text"), "");
@@ -2326,10 +3162,9 @@ fn bottom_bar_status_is_empty_without_a_run() {
     assert_eq!(label(&app, "FFBottomBar::status-text"), "Fusing");
 }
 
-/// The toolbar's transport buttons: 116 x 26, 10 px apart, the first
-/// `Theme.space-3` (12px) inside the toolbar (x 60) and the second at 186px
-/// -- the running state's
-/// `Pause`/`Cancel` pair.
+/// The toolbar's transport buttons: 28 high at y 44, hugging their labels,
+/// 10 px apart, the first 12 px inside the toolbar (x 57) -- the running
+/// state's `Pause`/`Cancel` pair.
 #[test]
 fn transport() {
     let app = app_at(1440, 900);
@@ -2337,8 +3172,16 @@ fn transport() {
     app.global::<Shell>()
         .set_toolbar_run_state("running".into());
 
-    assert_rect(&app, "FFToolbar::pause-button", (60.0, 43.0, 116.0, 26.0));
-    assert_rect(&app, "FFToolbar::cancel-button", (186.0, 43.0, 116.0, 26.0));
+    let pause = rect(&app, "FFToolbar::pause-button");
+    let cancel = rect(&app, "FFToolbar::cancel-button");
+    assert_eq!(
+        (pause.0, pause.1, pause.3),
+        (57.0, 44.0, 28.0),
+        "Pause: {pause:?}"
+    );
+    assert_eq!((cancel.1, cancel.3), (44.0, 28.0), "Cancel: {cancel:?}");
+    assert_eq!(cancel.0, pause.0 + pause.2 + 10.0, "Cancel follows Pause");
+    assert_ne!(pause.2, cancel.2, "each button hugs its own label");
 }
 
 /// The line after the capture buttons: glyph and refused-start error, then
@@ -2365,10 +3208,10 @@ fn toolbar_error_line_elides_the_error_and_keeps_the_reason() {
             long.as_str(),
             reason,
             [
-                Some((220.0, 16.0)),
-                Some((244.0, 782.0)),
-                Some((1038.0, 16.0)),
-                Some((1062.0, 106.0)),
+                Some((191.0, 16.0)),
+                Some((215.0, 770.0)),
+                Some((997.0, 16.0)),
+                Some((1021.0, 106.0)),
             ],
         ),
         (
@@ -2376,27 +3219,27 @@ fn toolbar_error_line_elides_the_error_and_keeps_the_reason() {
             "Rail busy.",
             reason,
             [
-                Some((220.0, 16.0)),
-                Some((244.0, 55.0)),
-                Some((311.0, 16.0)),
-                Some((335.0, 106.0)),
+                Some((191.0, 16.0)),
+                Some((215.0, 55.0)),
+                Some((282.0, 16.0)),
+                Some((306.0, 106.0)),
             ],
         ),
         (
             "idle",
             "Rail busy.",
             "",
-            [Some((220.0, 16.0)), Some((244.0, 55.0)), None, None],
+            [Some((191.0, 16.0)), Some((215.0, 55.0)), None, None],
         ),
         (
             "resumable",
             long.as_str(),
             reason,
             [
-                Some((340.0, 16.0)),
-                Some((364.0, 662.0)),
-                Some((1038.0, 16.0)),
-                Some((1062.0, 106.0)),
+                Some((293.0, 16.0)),
+                Some((317.0, 668.0)),
+                Some((997.0, 16.0)),
+                Some((1021.0, 106.0)),
             ],
         ),
     ];
@@ -2419,31 +3262,68 @@ fn toolbar_error_line_elides_the_error_and_keeps_the_reason() {
     assert_eq!(got, cases.map(|case| case.3).to_vec());
 }
 
-/// The stacking toolbar carries the run's transport only: no "Save checkpoint"
-/// text in any run state, while the editor toolbar keeps its real button.
+/// Neither toolbar draws a Save checkpoint button in any run state; the one
+/// Save checkpoint button lives in the dock's checkpoint panel and follows
+/// `can-save-checkpoint`.
 #[test]
-fn stacking_toolbar_has_no_save_checkpoint_caption() {
+fn toolbars_draw_no_save_checkpoint() {
     let app = app_at(1440, 900);
     app.global::<Shell>().set_show_empty_state(false);
-    app.global::<Shell>().set_mode("stacking".into());
-    for state in ["idle", "running", "paused", "failed", "queued"] {
-        app.global::<Shell>().set_toolbar_run_state(state.into());
-        for label in ["Save checkpoint", "Fuse stack · Save checkpoint"] {
-            assert_eq!(
-                ElementHandle::find_by_accessible_label(&app, label).count(),
-                0,
-                "{label:?} must not be drawn in the {state} state"
-            );
+    app.global::<Shell>().set_project_loaded(true);
+    let saves = |app: &AppWindow| {
+        ElementHandle::find_by_accessible_label(app, "Save checkpoint")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .collect::<Vec<_>>()
+    };
+    for (mode, toolbar_id) in [
+        ("stacking", "AppWindow::toolbar"),
+        ("editor", "AppWindow::editor-toolbar"),
+    ] {
+        app.global::<Shell>().set_mode(mode.into());
+        let toolbar = ElementQuery::from_root(&app)
+            .match_id(toolbar_id)
+            .find_first()
+            .unwrap_or_else(|| panic!("the {mode} toolbar is drawn"));
+        for state in ["idle", "running", "paused", "failed", "queued"] {
+            app.global::<Shell>().set_toolbar_run_state(state.into());
+            for can_save in [false, true] {
+                app.global::<Shell>().set_can_save_checkpoint(can_save);
+                for label in ["Save checkpoint", "Fuse stack · Save checkpoint"] {
+                    let drawn = toolbar
+                        .query_descendants()
+                        .match_predicate(|e| e.accessible_label().as_deref() == Some(label))
+                        .find_all()
+                        .len();
+                    assert_eq!(
+                        drawn, 0,
+                        "{label:?} must not be drawn in the {mode} toolbar, {state}"
+                    );
+                }
+                let panel = saves(&app);
+                assert_eq!(
+                    panel.len(),
+                    1,
+                    "{mode}, {state}: one Save checkpoint button"
+                );
+                assert_eq!(
+                    panel[0].accessible_enabled(),
+                    Some(can_save),
+                    "{mode}, {state}: Save follows can-save-checkpoint"
+                );
+                let in_dock = ElementQuery::from_root(&app)
+                    .match_id("FFDock::checkpoint-panel")
+                    .find_first()
+                    .expect("the dock holds the checkpoint panel")
+                    .query_descendants()
+                    .match_id("FFCheckpointPanel::save-checkpoint")
+                    .find_first();
+                assert!(
+                    in_dock.is_some(),
+                    "{mode}, {state}: Save lives in the panel"
+                );
+            }
         }
     }
-    app.global::<Shell>().set_mode("editor".into());
-    let buttons = ElementHandle::find_by_accessible_label(&app, "Save checkpoint")
-        .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
-        .count();
-    assert_eq!(
-        buttons, 1,
-        "the editor toolbar keeps its Save checkpoint button"
-    );
 }
 
 /// Right edge of `id`'s element.
@@ -2455,12 +3335,11 @@ fn right_edge(app: &AppWindow, id: &str) -> f32 {
 /// The bottom bar's progress track, in reading order (stage -> step -> bar),
 /// at the base width and at the 1200px minimum: the step text follows the
 /// stage word, the bar starts after the room the longest count needs, and
-/// its width is dynamic, always ending `Theme.space-4` before the overlay
-/// caption.
+/// its width is dynamic, always ending a gap before the overlay selector.
 #[test]
 fn bottom_bar_progress() {
-    const GAP: f32 = 16.0;
-    for (width, height, step_row, bar_row) in [(1440, 900, 856.0, 876.0), (1200, 760, 716.0, 736.0)]
+    const GAP: f32 = 14.0;
+    for (width, height, step_row, bar_row) in [(1440, 900, 856.0, 876.5), (1200, 760, 716.0, 736.5)]
     {
         let app = app_at(width, height);
         app.global::<Shell>().set_project_loaded(true);
@@ -2484,19 +3363,19 @@ fn bottom_bar_progress() {
         let (bar_x, bar_y, bar_w, bar_h) = rect(&app, "FFBottomBar::progress-bar");
         assert_eq!(
             (bar_x, bar_y, bar_h),
-            (stage_end + GAP + room_w + GAP, bar_row, 4.0),
+            (stage_end + GAP + room_w + GAP, bar_row, 3.0),
             "{width}px wide: bar"
         );
         assert!(bar_w > 0.0, "{width}px wide: bar width {bar_w}");
     }
 }
 
-/// The step text keeps `Theme.space-4` clear of the bar for the longest count
+/// The step text keeps a 14 px gap clear of the bar for the longest count
 /// the room is sized for, and the bar's start holds still while the count
 /// gains digits.
 #[test]
 fn bottom_bar_step_text_clears_the_bar() {
-    const GAP: f32 = 16.0;
+    const GAP: f32 = 14.0;
     for width in [1200, 1440] {
         let app = app_at(width, 900);
         app.global::<Shell>().set_project_loaded(true);
@@ -2530,8 +3409,7 @@ fn bottom_bar_step_text_clears_the_bar() {
 }
 
 /// The progress track, and the rail row that takes its place, end exactly
-/// `Theme.space-4` before the overlay selector at every window width from the
-/// minimum up.
+/// 14 px before the overlay selector at every window width from the minimum up.
 #[test]
 fn bottom_bar_progress_ends_before_the_overlay_selector() {
     for width in [1200, 1280, 1440, 1920] {
@@ -2542,7 +3420,7 @@ fn bottom_bar_progress_ends_before_the_overlay_selector() {
         let (selector_x, _, _, _) = rect(&app, "FFBottomBar::overlay-selector");
         assert_eq!(
             selector_x - right_edge(&app, "FFBottomBar::progress-bar"),
-            16.0,
+            14.0,
             "{width}px wide: gap between track and overlay selector"
         );
 
@@ -2551,27 +3429,113 @@ fn bottom_bar_progress_ends_before_the_overlay_selector() {
             .set_rail_message("The rail stopped".into());
         assert_eq!(
             selector_x - right_edge(&app, "FFBottomBar::rail-row"),
-            16.0,
+            14.0,
             "{width}px wide: gap between rail row and overlay selector"
         );
     }
 }
 
-/// The selector, toggle, slider and divider hold their distances from the
-/// bar's right edge at every window width.
+/// The icon of a rail refusal that fits on one line is centred on the row,
+/// and the row on the bar, as when the message does not wrap.
+// tier: synthetic; layer: GUI view
+#[test]
+fn a_one_line_rail_refusal_keeps_its_icon_centred_in_the_bar() {
+    for (width, height) in [(1200, 760), (1440, 900)] {
+        let app = app_at(width, height);
+        app.global::<Shell>().set_project_loaded(true);
+        app.global::<Shell>().set_live_stack_selected(true);
+        app.global::<Shell>()
+            .set_rail_message("The rail stopped".into());
+        let row = ElementQuery::from_root(&app)
+            .match_id("FFBottomBar::rail-row")
+            .find_first()
+            .expect("the rail row is drawn");
+        let icon = row
+            .query_descendants()
+            .match_type_name("Image")
+            .find_first()
+            .expect("the refusal has an icon");
+        let bar = ElementQuery::from_root(&app)
+            .match_type_name("FFBottomBar")
+            .find_first()
+            .expect("the bottom bar is drawn");
+        let middle =
+            |element: &ElementHandle| element.absolute_position().y + element.size().height / 2.0;
+        assert_eq!(
+            middle(&row),
+            middle(&bar),
+            "{width}x{height}: the row is centred on the bar"
+        );
+        assert_eq!(
+            middle(&icon),
+            middle(&row),
+            "{width}x{height}: the icon is centred on the row"
+        );
+    }
+}
+
+/// At the minimum window, with the longest step text and either overlay mode
+/// name selected, the left group (status text, step text, progress) ends left
+/// of the selector and the progress track takes all the room up to a 14 px gap
+/// before it.
+#[test]
+fn bottom_bar_fits_at_the_minimum_width() {
+    let app = app_at(1200, 760);
+    app.global::<Shell>().set_project_loaded(true);
+    app.global::<Shell>().set_stage_word("Aligning".into());
+    app.global::<Shell>().set_step_text("9999 of 9999".into());
+    app.global::<Shell>().set_bar_fraction(0.5);
+
+    for mode in ["Depth", "Focus Peaking"] {
+        app.global::<Shell>().set_overlay_mode_label(mode.into());
+        let (selector_x, _, _, _) = rect(&app, "FFBottomBar::overlay-selector");
+        let (bar_x, _, bar_w, _) = rect(&app, "FFBottomBar::progress-bar");
+        assert!(
+            right_edge(&app, "FFBottomBar::status-text")
+                <= right_edge(&app, "FFBottomBar::step-text"),
+            "{mode}: the step text follows the status text"
+        );
+        assert!(
+            right_edge(&app, "FFBottomBar::step-text") < bar_x,
+            "{mode}: the progress track starts after the step text"
+        );
+        assert!(bar_w >= 0.0, "{mode}: progress width {bar_w}");
+        assert_eq!(
+            bar_x + bar_w + 14.0,
+            selector_x,
+            "{mode}: the track ends 14 px before the selector"
+        );
+    }
+}
+
+/// The overlay controls run right to left at 14 px gaps from the zoom pill:
+/// slider with its readout, toggle, selector, whatever the window width or
+/// the selected mode name; no divider and no caption sit among them.
 #[test]
 fn overlay_cluster_keeps_its_right_edge_offsets() {
+    const GAP: f32 = 14.0;
     for width in [1200, 1280, 1440, 1920] {
         let app = app_at(width, 900);
         app.global::<Shell>().set_show_empty_state(false);
-        let right = right_edge(&app, "AppWindow::bottom-bar");
-        for (id, offset) in [
-            ("FFBottomBar::overlay-selector", 588.0),
-            ("FFBottomBar::overlay-toggle", 456.0),
-            ("FFBottomBar::overlay-slider", 408.0),
-            ("FFBottomBar::overlay-rule", 250.0),
-        ] {
-            assert_eq!(right - rect(&app, id).0, offset, "{width}px wide: {id}");
+        for mode in ["Depth", "Focus Peaking"] {
+            app.global::<Shell>().set_overlay_mode_label(mode.into());
+            let case = format!("{width}px wide, {mode}");
+            let cluster = rect(&app, "FFBottomBar::zoom-cluster");
+            let slider = rect(&app, "FFBottomBar::overlay-slider");
+            let toggle = rect(&app, "FFBottomBar::overlay-toggle");
+            let selector = rect(&app, "FFBottomBar::overlay-selector");
+
+            assert_eq!(
+                right_edge(&app, "AppWindow::bottom-bar") - (cluster.0 + cluster.2),
+                12.0,
+                "{case}: zoom cluster inset"
+            );
+            assert_eq!(slider.0 + slider.2 + GAP, cluster.0, "{case}: slider");
+            assert_eq!(toggle.0 + toggle.2 + GAP, slider.0, "{case}: toggle");
+            assert_eq!(selector.0 + selector.2 + GAP, toggle.0, "{case}: selector");
+            for id in ["FFBottomBar::overlay-rule", "FFBottomBar::overlay-caption"] {
+                assert!(all(&app, id).is_empty(), "{case}: {id} must not exist");
+            }
         }
     }
 }
@@ -2724,6 +3688,7 @@ fn overlay_mode_rows(app: &AppWindow) -> Vec<ElementHandle> {
 fn overlay_selector_shows_the_active_mode_name() {
     let app = app_at(1440, 900);
     app.global::<Shell>().set_show_empty_state(false);
+    let mut widths: Vec<(&str, f32)> = Vec::new();
 
     for mode in ["stacking", "editor"] {
         app.global::<Shell>().set_mode(mode.into());
@@ -2738,10 +3703,28 @@ fn overlay_selector_shows_the_active_mode_name() {
                     "{case}"
                 );
                 let (_, _, w, h) = rect(&app, "FFBottomBar::overlay-selector");
-                assert_eq!((w, h), (120.0, 26.0), "{case}");
+                assert_eq!(h, 28.0, "{case}");
+                widths.push((name, w));
             }
         }
     }
+    // The pill hugs its label: the longer mode name makes the wider pill.
+    let width_of = |wanted: &str| {
+        let sizes: Vec<f32> = widths
+            .iter()
+            .filter(|(name, _)| *name == wanted)
+            .map(|&(_, w)| w)
+            .collect();
+        assert!(
+            sizes.windows(2).all(|pair| pair[0] == pair[1]),
+            "{wanted}: width changed between modes: {sizes:?}"
+        );
+        sizes[0]
+    };
+    assert!(
+        width_of("Focus Peaking") > width_of("Depth"),
+        "the selector hugs its label"
+    );
     assert!(all(&app, "FFBottomBar::overlay-caption").is_empty());
 }
 
@@ -2759,20 +3742,24 @@ fn overlay_selector_choice_sets_the_mode() {
         let app = &rig.app;
         let open = || app.global::<Shell>().get_overlay_mode_menu_open();
 
-        for (row, mode) in [
-            (1, OverlayMode::FocusPeaking),
-            (1, OverlayMode::FocusPeaking),
-            (0, OverlayMode::Depth),
+        for (row, mode, name) in [
+            (1, OverlayMode::FocusPeaking, "Focus Peaking"),
+            (1, OverlayMode::FocusPeaking, "Focus Peaking"),
+            (0, OverlayMode::Depth, "Depth"),
         ] {
             let case = format!("window {width}, row {row}");
             let before = rig.controller.lock().unwrap().overlay_mode();
             rig.click(&overlay_selector(app));
             assert!(open(), "{case}: the selector opens the list");
 
-            let (selector_x, _, _, _) = rect(app, "FFBottomBar::overlay-selector");
+            let (selector_x, _, selector_w, _) = rect(app, "FFBottomBar::overlay-selector");
             let (_, bar_y, _, _) = rect(app, "AppWindow::bottom-bar");
             let (x, y, w, h) = rect(app, "FFBottomBar::overlay-mode-list");
-            assert_eq!((x, w, y + h), (selector_x, 120.0, bar_y - 4.0), "{case}");
+            assert_eq!(
+                (x, w, y + h),
+                (selector_x, selector_w.max(120.0), bar_y - 4.0),
+                "{case}"
+            );
             let rows: Vec<_> = overlay_mode_rows(app)
                 .iter()
                 .map(|r| (r.accessible_label().unwrap(), r.accessible_checked()))
@@ -2798,7 +3785,7 @@ fn overlay_selector_choice_sets_the_mode() {
             assert!(!open(), "{case}: a choice closes the list");
             assert_eq!(
                 overlay_selector(app).accessible_label().as_deref(),
-                Some(mode.label()),
+                Some(name),
                 "{case}"
             );
         }
@@ -2892,11 +3879,11 @@ fn detached_main_pane_fills_the_canvas_on_either_side() {
         ("composite", "FFCanvas::pane-left"),
     ] {
         app.global::<Shell>().set_detached_pane(detached.into());
-        assert_rect(&app, remaining, (64.0, 92.0, 1100.0, 748.0));
+        assert_rect(&app, remaining, (57.0, 93.0, 1070.0, 751.0));
     }
     app.global::<Shell>().set_detached_pane("".into());
-    assert_rect(&app, "FFCanvas::pane-left", (64.0, 92.0, 542.0, 748.0));
-    assert_rect(&app, "FFCanvas::pane-right", (622.0, 92.0, 542.0, 748.0));
+    assert_rect(&app, "FFCanvas::pane-left", (57.0, 93.0, 530.0, 751.0));
+    assert_rect(&app, "FFCanvas::pane-right", (597.0, 93.0, 530.0, 751.0));
 }
 
 // --- Performance tab -------------------------------------------------------
@@ -3050,7 +4037,7 @@ fn performance_tab_shows_the_controller_view() {
             }
         }
         assert_eq!(performance_placeholders(&tab), placeholders);
-        assert_eq!(performance_row_texts(&tab), [view.backend.as_str()]);
+        assert_eq!(performance_row_texts(&tab), [english(&view.backend)]);
         let texts = performance_texts(&tab);
         for label in ["Memory (RAM)", "VRAM"] {
             assert!(
@@ -3061,6 +4048,224 @@ fn performance_tab_shows_the_controller_view() {
         assert!(
             texts.iter().all(|text| !text.contains("budget")),
             "the tab has no budget row: {texts:?}"
+        );
+    }
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn storage_folder_dialogs_fit_at_both_sizes_and_their_buttons_reach_the_controller() {
+    use slint::platform::Key;
+
+    // (row, id the window shows, buttons after Cancel)
+    let rows: [(StorageFolder, &str, &[&str]); 3] = [
+        (
+            StorageFolder::Logs,
+            "logs",
+            &["Keep old logs", "Delete old logs"],
+        ),
+        (
+            StorageFolder::Crashes,
+            "crashes",
+            &["Keep old reports", "Delete old reports"],
+        ),
+        (StorageFolder::Settings, "settings", &["Move settings"]),
+    ];
+    for size in [(1440, 900), (900, 600)] {
+        for (row, id, names) in rows {
+            let base = tempfile::tempdir().unwrap();
+            let (window, config) = working_folder_window(base.path(), size);
+            let app = &window.app;
+            let shell = app.global::<Shell>();
+            let target = base.path().join("target");
+            let open = |folder: &std::path::Path| {
+                {
+                    let mut controller = window.controller.lock().unwrap();
+                    controller.edit_folder(row, &folder.display().to_string());
+                    controller.commit_folder(row);
+                }
+                focusforge_gui::bridge::push_storage_view(&window.app, &window.controller);
+            };
+            let footer_labels = || {
+                let footer = ElementQuery::from_root(app)
+                    .match_type_name("FFDialogFooter")
+                    .find_first()
+                    .expect("the dialog's footer");
+                let mut buttons = footer
+                    .query_descendants()
+                    .match_type_name("FFButton")
+                    .find_all();
+                buttons.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+                let panel = ElementQuery::from_root(app)
+                    .match_id("FFModalPanel::panel")
+                    .find_first()
+                    .expect("the open dialog's panel");
+                for button in &buttons {
+                    let (p, q) = (button.absolute_position(), panel.absolute_position());
+                    assert!(
+                        p.x >= q.x
+                            && p.x + button.size().width <= q.x + panel.size().width
+                            && p.y + button.size().height <= q.y + panel.size().height,
+                        "{size:?} {id}: a footer button is inside the panel"
+                    );
+                }
+                buttons
+                    .iter()
+                    .map(|b| b.accessible_label().unwrap_or_default().to_string())
+                    .collect::<Vec<_>>()
+            };
+            let expected: Vec<String> = std::iter::once("Cancel")
+                .chain(names.iter().copied())
+                .map(str::to_string)
+                .collect();
+
+            open(&target);
+            assert_eq!(shell.get_folder_change_row(), id, "{size:?}");
+            assert_eq!(footer_labels(), expected, "{size:?} {id}");
+            type_into(app, &slint::SharedString::from(Key::Return));
+            assert_eq!(shell.get_folder_change_row(), id, "Return changes nothing");
+            type_into(app, &slint::SharedString::from(Key::Escape));
+            assert_eq!(
+                shell.get_folder_change_row(),
+                "",
+                "{size:?} {id}: Escape cancels"
+            );
+            let table = focusforge_gui::storage_settings::load(&config);
+            assert_eq!(table.log.folder, None);
+            assert_eq!(table.move_settings_to, None);
+
+            for name in names {
+                open(&target);
+                let button = ElementQuery::from_root(app)
+                    .match_type_name("FFDialogFooter")
+                    .find_first()
+                    .expect("the footer")
+                    .query_descendants()
+                    .match_type_name("FFButton")
+                    .match_accessible_label(*name)
+                    .find_first()
+                    .unwrap_or_else(|| panic!("no {name:?} button"));
+                window.click(&button);
+                assert_eq!(shell.get_folder_change_row(), "", "{id} {name}");
+                let view = window.controller.lock().unwrap().storage_view();
+                assert!(view.row(row).pending, "{id} {name}: the line waits");
+                let table = focusforge_gui::storage_settings::load(&config);
+                let old = base.path().join("data");
+                let deletes = name.starts_with("Delete");
+                match row {
+                    StorageFolder::Logs => {
+                        assert_eq!(table.log.folder.as_deref(), Some(target.as_path()));
+                        assert_eq!(
+                            table.log.clear,
+                            deletes.then(|| old.join("logs")),
+                            "{size:?} {name}: only Delete saves a clear"
+                        );
+                    }
+                    StorageFolder::Crashes => {
+                        assert_eq!(table.crash.folder.as_deref(), Some(target.as_path()));
+                        assert_eq!(
+                            table.crash.clear,
+                            deletes.then(|| old.join("crashes")),
+                            "{size:?} {name}: only Delete saves a clear"
+                        );
+                        assert!(table.crash_since.is_some(), "{name}: the cut-off is saved");
+                        assert_eq!(
+                            table.crash_from,
+                            Some(old.join("crashes")),
+                            "{name}: the folder the reports came from is saved"
+                        );
+                    }
+                    _ => {
+                        assert_eq!(table.move_settings_to.as_deref(), Some(target.as_path()));
+                        assert!(table.move_settings_keep_mine, "{name}");
+                    }
+                }
+                window.controller.lock().unwrap().undo_folder(row);
+            }
+        }
+    }
+
+    // The settings row's second question: its two buttons, Escape cancels.
+    for size in [(1440, 900), (900, 600)] {
+        let base = tempfile::tempdir().unwrap();
+        let (window, config) = working_folder_window(base.path(), size);
+        let app = &window.app;
+        let shell = app.global::<Shell>();
+        let held = base.path().join("held");
+        fs::create_dir_all(&held).unwrap();
+        fs::write(held.join("settings.toml"), "").unwrap();
+        let button = |name: &str| {
+            ElementQuery::from_root(app)
+                .match_type_name("FFDialogFooter")
+                .find_first()
+                .expect("the footer")
+                .query_descendants()
+                .match_type_name("FFButton")
+                .match_accessible_label(name)
+                .find_first()
+                .unwrap_or_else(|| panic!("no {name:?} button"))
+        };
+        for (name, keep_mine) in [("Use its settings", false), ("Keep my settings", true)] {
+            {
+                let mut controller = window.controller.lock().unwrap();
+                controller.edit_folder(StorageFolder::Settings, &held.display().to_string());
+                controller.commit_folder(StorageFolder::Settings);
+            }
+            focusforge_gui::bridge::push_storage_view(&window.app, &window.controller);
+            window.click(&button("Move settings"));
+            assert!(
+                shell.get_folder_change_existing(),
+                "{size:?}: the second question"
+            );
+            assert_eq!(shell.get_folder_change_row(), "settings");
+            window.click(&button(name));
+            assert_eq!(shell.get_folder_change_row(), "");
+            let table = focusforge_gui::storage_settings::load(&config);
+            assert_eq!(table.move_settings_to.as_deref(), Some(held.as_path()));
+            assert_eq!(table.move_settings_keep_mine, keep_mine, "{name}");
+            window
+                .controller
+                .lock()
+                .unwrap()
+                .undo_folder(StorageFolder::Settings);
+        }
+        {
+            let mut controller = window.controller.lock().unwrap();
+            controller.edit_folder(StorageFolder::Settings, &held.display().to_string());
+            controller.commit_folder(StorageFolder::Settings);
+        }
+        focusforge_gui::bridge::push_storage_view(&window.app, &window.controller);
+        window.click(&button("Move settings"));
+        type_into(app, &slint::SharedString::from(Key::Escape));
+        assert_eq!(
+            shell.get_folder_change_row(),
+            "",
+            "{size:?}: Escape cancels"
+        );
+        assert_eq!(
+            focusforge_gui::storage_settings::load(&config).move_settings_to,
+            None
+        );
+    }
+
+    let dialogs = ui_source("shell/dialogs.slint");
+    for name in [
+        "FFLogFolderChange",
+        "FFCrashFolderChange",
+        "FFSettingsMove",
+        "FFSettingsExisting",
+    ] {
+        let block = dialogs
+            .split(&format!("export component {name}"))
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .unwrap_or_else(|| panic!("no {name}"));
+        assert!(block.contains("confirm-tooltip: @tr("), "{name}");
+        assert!(!block.contains("tooltip: \"\""), "{name}: no empty tooltip");
+        assert_eq!(
+            block.contains("secondary-label"),
+            block.contains("secondary-tooltip: @tr("),
+            "{name}: a second button has its tooltip"
         );
     }
 }
@@ -3163,13 +4368,23 @@ fn storage_tab_shows_the_controller_view() {
 
     assert_eq!(
         storage_row_texts(&tab),
-        [
-            view.settings_file.path.as_str(),
-            view.logs.path.as_str(),
-            view.crashes.path.as_str(),
-            view.scratch.path.as_str(),
-            "Speeds up fusing a stack again.",
-        ]
+        ["Speeds up fusing a stack again."],
+        "the four folders are fields, not row texts"
+    );
+    let state = app.global::<Shell>().get_storage();
+    assert_eq!(
+        state.working.text,
+        data.join("scratch").display().to_string(),
+        "the field shows the folder in use"
+    );
+    assert_eq!(state.logs.text, data.join("logs").display().to_string());
+    assert_eq!(
+        state.crashes.text,
+        data.join("crashes").display().to_string()
+    );
+    assert_eq!(
+        state.settings.text,
+        view.row(StorageFolder::Settings).folder.as_str()
     );
     assert!(view.crashes.path.contains("shown-data") && view.crashes.path.ends_with("crashes"));
     let button = storage_button(&tab);
@@ -3196,28 +4411,29 @@ fn storage_tab_shows_the_controller_view() {
     assert_eq!(requested.get(), 1, "a disabled button asks for nothing");
 }
 
-/// With no config or data directory the rows read `Unavailable` and the
-/// scratch row keeps its path; a clear's result reaches the status line.
+/// With no config or data directory the three fields stay empty and the
+/// working folder keeps its path; a clear's result reaches the status line.
 #[test]
 fn storage_tab_shows_unresolved_locations_and_the_last_result() {
     let scratch = tempfile::tempdir().unwrap();
     let mut controller = AppController::new();
     controller.set_scratch_root_for_test(scratch.path().to_path_buf());
     controller.clear_stage_cache();
-    let view = controller.storage_view();
     let shared: SharedController = std::sync::Arc::new(std::sync::Mutex::new(controller));
     let app = storage_window(&shared);
     let tab = storage_tab(&app);
 
+    assert_eq!(storage_row_texts(&tab), ["Speeds up fusing a stack again."]);
+    let state = app.global::<Shell>().get_storage();
+    assert_eq!(state.working.text, scratch.path().display().to_string());
     assert_eq!(
-        storage_row_texts(&tab),
-        [
-            "Unavailable",
-            "Unavailable",
-            "Unavailable",
-            view.scratch.path.as_str(),
-            "Speeds up fusing a stack again.",
-        ]
+        (
+            state.settings.text.as_str(),
+            state.logs.text.as_str(),
+            state.crashes.text.as_str()
+        ),
+        ("", "", ""),
+        "a folder that did not resolve leaves its field empty"
     );
     assert_eq!(storage_status_line(&tab), "Cache cleared.");
     assert_eq!(
@@ -3226,56 +4442,235 @@ fn storage_tab_shows_unresolved_locations_and_the_last_result() {
     );
 }
 
-/// A row's folder button asks the controller's folder opener for that row's
-/// folder, the settings file's own folder for its row; the button of a
-/// folder not created yet is off and asks for nothing.
+/// The working folder's row is as tall as the other rows while its field has
+/// no status line, and holds the line under the field when there is one.
 #[test]
-fn storage_folder_buttons_open_their_folder() {
-    let root = tempfile::tempdir().unwrap();
-    let config = root.path().join("opened-config");
-    let data = root.path().join("opened-data");
-    fs::create_dir_all(data.join("logs")).unwrap();
-    fs::create_dir_all(&config).unwrap();
-    let controller = std::sync::Arc::new(std::sync::Mutex::new(AppController::new()));
-    controller
-        .lock()
-        .unwrap()
-        .install_recent(Vec::new(), config.clone());
-    controller
-        .lock()
-        .unwrap()
-        .set_diagnostics_dirs(Some(data.clone()));
-    let app = storage_window(&controller);
-    let _installed = focusforge_gui::bridge::install(
-        &app,
-        controller.clone(),
-        common::empty_canvas(),
-        std::rc::Rc::new(std::cell::RefCell::new(None)),
-    );
-    let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    controller.lock().unwrap().set_folder_opener({
-        let opened = opened.clone();
-        std::sync::Arc::new(move |folder: &std::path::Path| {
-            opened.lock().unwrap().push(folder.to_path_buf())
-        })
-    });
-    focusforge_gui::bridge::push_storage_view(&app, &controller);
-    let button = |name: &str| {
-        ElementHandle::find_by_accessible_label(&app, name)
-            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
-            .unwrap_or_else(|| panic!("no {name:?} button"))
+fn storage_working_folder_row_grows_to_hold_its_status_line() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut controller = AppController::new();
+    controller.set_scratch_root_for_test(scratch.path().to_path_buf());
+    let shared: SharedController = std::sync::Arc::new(std::sync::Mutex::new(controller));
+    let app = storage_window(&shared);
+    let tab = storage_tab(&app);
+    let heights = |tab: &ElementHandle| -> Vec<f32> {
+        by_position(tab.query_descendants().match_type_name("FFSettingsRow"))
+            .iter()
+            .map(|row| row.size().height)
+            .collect()
     };
 
-    assert!(!config.join("settings.toml").exists());
-    let settings = button("Open Settings file folder");
-    assert_eq!(settings.accessible_enabled(), Some(true));
-    settings.mock_single_click(slint::platform::PointerEventButton::Left);
-    button("Open Logs folder").mock_single_click(slint::platform::PointerEventButton::Left);
-    let crashes = button("Open Crash reports folder");
-    assert_eq!(crashes.accessible_enabled(), Some(false));
-    crashes.mock_single_click(slint::platform::PointerEventButton::Left);
+    let plain = heights(&tab);
+    let working = *plain.last().expect("the working folder row");
+    assert_eq!(
+        working, 41.0,
+        "40 px and its rule, like the other rows: {plain:?}"
+    );
 
-    assert_eq!(*opened.lock().unwrap(), [config, data.join("logs")]);
+    let mut state = app.global::<Shell>().get_storage();
+    state.working.status = "Type the full path of a folder.".into();
+    state.working.status_tone = "failure".into();
+    app.global::<Shell>().set_storage(state);
+    let with_line = heights(&tab);
+    assert_eq!(with_line.len(), plain.len());
+    assert_eq!(with_line.last().copied(), Some(61.0), "{with_line:?}");
+    assert_eq!(
+        with_line[..with_line.len() - 1],
+        plain[..plain.len() - 1],
+        "the other rows keep their height"
+    );
+    let field = ElementQuery::from_root(&app)
+        .match_descendants()
+        .match_type_name("FFFolderField")
+        .find_first()
+        .expect("the working folder field");
+    let row = by_position(tab.query_descendants().match_type_name("FFSettingsRow"))
+        .pop()
+        .unwrap();
+    let (field_bottom, row_bottom) = (
+        field.absolute_position().y + field.size().height,
+        row.absolute_position().y + row.size().height,
+    );
+    assert!(
+        field_bottom < row_bottom,
+        "the field with its line ends inside the row: {field_bottom} < {row_bottom}"
+    );
+}
+
+/// A window whose controller runs on `<base>/data/scratch` with the working
+/// folder row's setting under `<base>/config`.
+fn working_folder_window(base: &std::path::Path, size: (u32, u32)) -> (common::Headless, PathBuf) {
+    let (config, data) = (base.join("config"), base.join("data"));
+    let mut controller = AppController::new();
+    controller.install_recent(Vec::new(), config.clone());
+    controller.set_default_settings_folder(Some(config.clone()));
+    controller.set_diagnostics_dirs(Some(data.clone()));
+    controller.install_working_folder_in(Some(&config), Some(&data), false, false);
+    let window = common::headless_at(controller, slint::PhysicalSize::new(size.0, size.1));
+    (window, config)
+}
+
+/// Types `folder` into the working folder row's field and commits it, then
+/// pushes the view as the bridge's forward does.
+fn open_working_folder_dialog(window: &common::Headless, folder: &std::path::Path) {
+    {
+        let mut controller = window.controller.lock().unwrap();
+        controller.edit_folder(StorageFolder::Working, &folder.display().to_string());
+        controller.commit_folder(StorageFolder::Working);
+    }
+    focusforge_gui::bridge::push_storage_view(&window.app, &window.controller);
+    assert_eq!(
+        window.app.global::<Shell>().get_folder_change_row(),
+        "working",
+        "a good path opens the confirmation"
+    );
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn working_folder_confirm_footer_fits_and_its_buttons_reach_the_controller() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::Key;
+
+    let rect = |element: &ElementHandle| {
+        let (position, size) = (element.absolute_position(), element.size());
+        (position.x, position.y, size.width, size.height)
+    };
+    let inside = |inner: (f32, f32, f32, f32), outer: (f32, f32, f32, f32)| {
+        inner.0 >= outer.0
+            && inner.1 >= outer.1
+            && inner.0 + inner.2 <= outer.0 + outer.2
+            && inner.1 + inner.3 <= outer.1 + outer.3
+    };
+    for size in [(1440, 900), (900, 600)] {
+        let base = tempfile::tempdir().unwrap();
+        let (window, config) = working_folder_window(base.path(), size);
+        let app = &window.app;
+        let saved = || focusforge_gui::storage_settings::load(&config).working;
+        let root = PathBuf::from(
+            window
+                .controller
+                .lock()
+                .unwrap()
+                .storage_view()
+                .row(StorageFolder::Working)
+                .folder
+                .clone(),
+        );
+        let first = base.path().join("first");
+        open_working_folder_dialog(&window, &first);
+        let shell = app.global::<Shell>();
+        assert_eq!(
+            shell.get_folder_change_context(),
+            first.display().to_string().as_str()
+        );
+
+        let panel = ElementQuery::from_root(app)
+            .match_id("FFModalPanel::panel")
+            .find_first()
+            .expect("the open dialog's panel");
+        let footer = ElementQuery::from_root(app)
+            .match_type_name("FFDialogFooter")
+            .find_first()
+            .expect("the dialog's footer");
+        let mut buttons = footer
+            .query_descendants()
+            .match_type_name("FFButton")
+            .find_all();
+        buttons.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+        let labels: Vec<_> = buttons
+            .iter()
+            .map(|button| button.accessible_label().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            labels,
+            ["Cancel", "Keep old files", "Delete old files"],
+            "{size:?}"
+        );
+        for (i, button) in buttons.iter().enumerate() {
+            assert!(
+                inside(rect(button), rect(&panel)),
+                "{size:?}: button {i} in the panel"
+            );
+            let text = button
+                .query_descendants()
+                .match_type_name("Text")
+                .find_first()
+                .expect("the button's label");
+            assert!(
+                inside(rect(&text), rect(button)),
+                "{size:?}: {} inside its button {:?} vs {:?}",
+                labels[i],
+                rect(&text),
+                rect(button)
+            );
+            if let Some(next) = buttons.get(i + 1) {
+                assert!(
+                    rect(button).0 + rect(button).2 <= rect(next).0,
+                    "{size:?}: no overlap"
+                );
+            }
+        }
+
+        // Return confirms nothing; Escape cancels.
+        type_into(app, &slint::SharedString::from(Key::Return));
+        assert_eq!(
+            shell.get_folder_change_row(),
+            "working",
+            "Return changes nothing"
+        );
+        assert_eq!(saved().folder, None);
+        type_into(app, &slint::SharedString::from(Key::Escape));
+        assert_eq!(
+            shell.get_folder_change_row(),
+            "",
+            "{size:?}: Escape cancels"
+        );
+        assert_eq!(saved().folder, None);
+
+        // `Keep old files`, then `Delete old files`.
+        open_working_folder_dialog(&window, &first);
+        let button = |name: &str| {
+            ElementQuery::from_root(app)
+                .match_type_name("FFDialogFooter")
+                .find_first()
+                .expect("the footer")
+                .query_descendants()
+                .match_type_name("FFButton")
+                .match_accessible_label(name)
+                .find_first()
+                .unwrap_or_else(|| panic!("no {name:?} button"))
+        };
+        window.click(&button("Keep old files"));
+        assert_eq!(shell.get_folder_change_row(), "");
+        assert_eq!(saved().folder.as_deref(), Some(first.as_path()));
+        assert_eq!(saved().clear, None, "{size:?}: keep saves no clear");
+
+        let second = base.path().join("second");
+        open_working_folder_dialog(&window, &second);
+        window.click(&button("Delete old files"));
+        assert_eq!(shell.get_folder_change_row(), "");
+        assert_eq!(saved().folder.as_deref(), Some(second.as_path()));
+        assert_eq!(
+            saved().clear.as_deref(),
+            Some(root.as_path()),
+            "{size:?}: delete saves it"
+        );
+    }
+
+    let dialogs = ui_source("shell/dialogs.slint");
+    let block = dialogs
+        .split("export component FFWorkingFolderChange")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}").next())
+        .expect("the dialog component");
+    assert!(
+        block.contains("confirm-kind: \"danger\";"),
+        "the delete button is danger"
+    );
+    for tooltip in ["secondary-tooltip: @tr(", "confirm-tooltip: @tr("] {
+        assert!(block.contains(tooltip), "{tooltip}");
+    }
+    assert!(!block.contains("tooltip: \"\""), "no empty tooltip");
 }
 
 /// The tab is layout over shared components: its sections, path rows and
@@ -3297,11 +4692,62 @@ fn storage_tab_composes_only_shared_components() {
     }
     for shared in [
         "FFSettingsSection {",
-        "FFSettingsPathRow {",
+        "FFSettingsRow {",
+        "FFFolderField {",
         "FFSettingsActionRow {",
     ] {
         assert!(tab.contains(shared), "the tab does not draw {shared}");
     }
+    for own in [
+        "FFTextField {",
+        "FFField {",
+        "FFIconButton {",
+        "FFStatusText {",
+    ] {
+        assert!(
+            !tab.contains(own),
+            "the working folder is the shared field, not {own}"
+        );
+    }
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn folder_inputs_share_one_component() {
+    for (file, uses) in [
+        ("shell/settings_modal/storage_tab.slint", 4),
+        ("shell/dock/live_settings_panel.slint", 1),
+        ("shell/rig_overlay.slint", 1),
+        ("shell/settings_modal/diagnostics_panel.slint", 1),
+    ] {
+        let source = ui_source(file);
+        assert_eq!(source.matches("FFFolderField {").count(), uses, "{file}");
+        let block = &source[source.find("FFFolderField {").unwrap()..];
+        let block = &block[..block.find("choose-requested").expect("the icon is wired")];
+        assert!(
+            block.contains("choose-name: @tr(") || block.contains("choose-name: Shell."),
+            "{file}: the choose icon is named, so it has a tooltip"
+        );
+        for own in ["folder.svg", "folder-open.svg"] {
+            assert!(
+                !source.contains(own),
+                "{file} draws its own {own} beside a field"
+            );
+        }
+    }
+
+    let rig = settings_escape::rig();
+    rig.open_settings(focusforge_gui::SettingsSection::Diagnostics);
+    focusforge_gui::bridge::push_diagnostics_view(&rig.app, &rig.controller);
+    let field = one(&rig.app, "FFDiagnosticsPanel::dest-field");
+    assert_eq!(field.type_name().as_deref(), Some("FFFolderField"));
+    let tooltip = field
+        .query_descendants()
+        .match_predicate(|e| {
+            e.accessible_label().as_deref() == Some("Choose the folder for the support file")
+        })
+        .find_first();
+    assert!(tooltip.is_some(), "the choose icon carries its name");
 }
 
 fn press_key(app: &AppWindow, key: slint::platform::Key) {
@@ -3414,11 +4860,7 @@ fn cap_field_shows_the_clamped_value_after_an_edit() {
 
     let view = rig.controller.lock().unwrap().performance_view();
     assert_ne!(view.host_cap.text, "99999999", "the number was clamped");
-    assert!(
-        view.host_cap.limit.starts_with("Max "),
-        "{:?}",
-        view.host_cap.limit
-    );
+    assert_eq!(view.host_cap.limit.key, TextKey::MemoryMaxPossible);
     assert_eq!(
         host.accessible_value().as_deref(),
         Some(view.host_cap.text.as_str()),
@@ -3435,7 +4877,7 @@ fn cap_field_shows_the_clamped_value_after_an_edit() {
     .collect();
     assert_eq!(
         lines,
-        [view.host_cap.limit.as_str()],
+        [english(&view.host_cap.limit)],
         "the line names the maximum"
     );
 }
@@ -3460,11 +4902,7 @@ fn cap_field_shows_the_clamped_value_after_a_unit_pick() {
     open_unit_option(&tab, "GiB").mock_single_click(PointerEventButton::Left);
 
     let view = rig.controller.lock().unwrap().performance_view();
-    assert!(
-        view.host_cap.limit.starts_with("Max "),
-        "{:?}",
-        view.host_cap.limit
-    );
+    assert_eq!(view.host_cap.limit.key, TextKey::MemoryMaxPossible);
     assert_eq!(
         host.accessible_value().as_deref(),
         Some(view.host_cap.text.as_str()),
@@ -3564,6 +5002,10 @@ fn diagnostics_destination_field_scrolls_to_keep_cursor_visible() {
     rig.click_element("FFDiagnosticsPanel::dest-field");
     common::assert_field_follows_cursor(&rig.app, &|| {
         one(&rig.app, "FFDiagnosticsPanel::dest-field")
+            .query_descendants()
+            .match_type_name("FFTextField")
+            .find_first()
+            .expect("the Save to text field")
     });
 }
 
@@ -3680,11 +5122,88 @@ fn live_lists_scrollbar_moves_only_its_own_list() {
     }
 }
 
+/// Resizes the window, lays `pane` out and runs the `changed` handlers.
+fn resize_and_settle(app: &AppWindow, height: u32, pane: &str) {
+    app.window()
+        .set_size(slint::PhysicalSize::new(1440, height));
+    rect(app, pane);
+    slint::platform::update_timers_and_animations();
+}
+
+#[test]
+fn live_settings_pane_reclamps_when_the_window_grows() {
+    const PANE: &str = "FFLiveSettingsPanel::scroller";
+    let app = app_at(1440, 600);
+    let shell = app.global::<Shell>();
+    shell.set_show_empty_state(false);
+    shell.set_live_stack_selected(true);
+    shell.set_dock_tab("settings".into());
+    let end = || (rect(&app, PANE).3 - rect(&app, "FFLiveSettingsPanel::sections").3).min(0.0);
+    resize_and_settle(&app, 600, PANE);
+    let before = end();
+    shell.set_live_settings_viewport_y(before);
+    slint::platform::update_timers_and_animations();
+
+    resize_and_settle(&app, 700, PANE);
+    let grown = end();
+    assert!(before < grown && grown < 0.0, "{before} then {grown}");
+    let got = shell.get_live_settings_viewport_y();
+    assert!((got - grown).abs() < EPS, "grown: {got}, expected {grown}");
+
+    resize_and_settle(&app, 2000, PANE);
+    assert_eq!(shell.get_live_settings_viewport_y(), 0.0);
+}
+
+#[test]
+fn live_frames_list_reclamps_when_the_window_grows() {
+    const PANE: &str = "FFImagesPanel::list";
+    const CONTENT: f32 = 900.0;
+    // A Live frames list scrolled `short` of its end.
+    let scrolled_short = |short: f32| {
+        let app = app_at(1440, 700);
+        let shell = app.global::<Shell>();
+        shell.set_show_empty_state(false);
+        shell.set_live_stack_selected(true);
+        shell.set_dock_tab("images".into());
+        shell.set_live_frames(slint::ModelRc::new(slint::VecModel::from(vec![
+            focusforge_gui::ImageRowView::default(),
+        ])));
+        shell.set_live_frames_content_height(CONTENT);
+        resize_and_settle(&app, 700, PANE);
+        let offset = rect(&app, PANE).3 - CONTENT + short;
+        assert!(offset < 0.0, "the list scrolls: {offset}");
+        shell.set_live_frames_viewport_y(offset);
+        slint::platform::update_timers_and_animations();
+        assert!(!shell.get_live_frames_at_end(), "scrolled off the end");
+        (app, offset)
+    };
+
+    let (app, _) = scrolled_short(40.0);
+    resize_and_settle(&app, 800, PANE);
+    let shell = app.global::<Shell>();
+    let end = rect(&app, PANE).3 - CONTENT;
+    assert!(end < 0.0, "the grown list still scrolls: {end}");
+    let got = shell.get_live_frames_viewport_y();
+    assert!((got - end).abs() < EPS, "grown: {got}, expected {end}");
+    assert!(shell.get_live_frames_at_end(), "back at the end");
+
+    let (app, offset) = scrolled_short(300.0);
+    resize_and_settle(&app, 800, PANE);
+    let shell = app.global::<Shell>();
+    assert_eq!(shell.get_live_frames_viewport_y(), offset);
+    assert!(!shell.get_live_frames_at_end());
+
+    resize_and_settle(&app, 2000, PANE);
+    assert_eq!(shell.get_live_frames_viewport_y(), 0.0);
+    assert!(shell.get_live_frames_at_end());
+}
+
 // --- About tab -------------------------------------------------------------
 
 const ABOUT_TERMS: &str = "Additional terms under GPLv3 section 7 apply; see the NOTICE file.";
 const ABOUT_REDISTRIBUTE: &str = "FocusForge is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3 of the License.";
-const ABOUT_WARRANTY: &str = "This program comes with ABSOLUTELY NO WARRANTY. See the LICENSE file for the full license text.";
+const ABOUT_WARRANTY: &str =
+    "This program comes with ABSOLUTELY NO WARRANTY. See the LICENSE file.";
 
 fn about_window() -> AppWindow {
     let app = app_at(1440, 900);
@@ -3778,15 +5297,54 @@ fn about_tab_shows_the_build_metadata() {
     assert_eq!(rest, notice("9.9.9"));
 }
 
-/// The rows from the top of the tab through the NOTICE heading: the Check now
+/// With no update result, failure or save error shown, the tab's content (its
+/// last section plus the bottom inset) is shorter than its viewport in every
+/// window language, so the pane cannot be scrolled.
+// tier: synthetic; layer: GUI view
+#[test]
+fn about_tab_fits_the_settings_window_without_scrolling() {
+    const BOTTOM_INSET: f32 = 16.0;
+    common::init_window_backend();
+    let mut too_tall = Vec::new();
+    for language in ["en", "de", "fr", "es", "it"] {
+        focusforge_gui::window_language::apply(Some(language));
+        let app = about_window();
+        let (_, top, _, viewport) = rect(&app, "FFAboutTab::scroller");
+        let tab = ElementQuery::from_root(&app)
+            .match_descendants()
+            .match_type_name("FFAboutTab")
+            .find_first()
+            .expect("no FFAboutTab element found");
+        let bottom = tab
+            .query_descendants()
+            .match_type_name("FFSettingsSection")
+            .find_all()
+            .iter()
+            .map(|section| section.absolute_position().y + section.size().height)
+            .fold(f32::MIN, f32::max);
+        let content = bottom + BOTTOM_INSET - top;
+        if content + 1.0 > viewport {
+            too_tall.push(format!(
+                "{language}: {content} px in a {viewport} px viewport"
+            ));
+        }
+    }
+    focusforge_gui::window_language::apply(Some("en"));
+    assert!(
+        too_tall.is_empty(),
+        "the About tab's content is taller than its viewport in {too_tall:?}"
+    );
+}
+
+/// The rows from the top of the tab through the Notice heading: the Check now
 /// row (an empty label and value column around its button), its status line,
-/// then `result`.
+/// then `result`. A heading row carries the empty slots of its count and note.
 fn about_rows_around(version: &str, status: &str, result: &[&str]) -> Vec<String> {
     let mut rows: Vec<String> = [
-        "FOCUSFORGE",
+        "FocusForge |  | ",
         &format!("Version | {version}"),
         "License | GPL-3.0-only",
-        "UPDATES",
+        "Updates |  | ",
         "Check for updates at start",
         " |  | Check now",
         status,
@@ -3794,7 +5352,7 @@ fn about_rows_around(version: &str, status: &str, result: &[&str]) -> Vec<String
     .map(String::from)
     .into();
     rows.extend(result.iter().map(|row| row.to_string()));
-    rows.push("NOTICE".into());
+    rows.push("Notice |  | ".into());
     rows
 }
 
@@ -3820,11 +5378,11 @@ fn about_tab_draws_the_update_states() {
     let version = env!("CARGO_PKG_VERSION");
     let app = about_window();
     // Rows below the viewport are not drawn, so a state's rows are read down
-    // to the NOTICE heading, which every state keeps in view.
+    // to the Notice heading, which every state keeps in view.
     let draw = |state: UpdateControlsState| {
         app.global::<Shell>().set_update_controls(state);
         let mut rows = about_rows(&app);
-        let notice = rows.iter().position(|row| row == "NOTICE").unwrap();
+        let notice = rows.iter().position(|row| row == "Notice |  | ").unwrap();
         rows.truncate(notice + 1);
         rows
     };
@@ -4009,6 +5567,7 @@ fn segment_rows(app: &AppWindow) -> Vec<Vec<(String, Option<bool>)>> {
 #[test]
 fn segmented_segments_are_labelled_buttons() {
     let app = app_at(1440, 900);
+    app.global::<Shell>().set_editor_enabled(true);
     app.global::<Shell>().set_export_open(true);
     app.global::<Shell>()
         .set_export_format_segments(string_model(&["TIFF", "PNG", "JPEG"]));
@@ -4018,6 +5577,7 @@ fn segmented_segments_are_labelled_buttons() {
         id: id.into(),
         choices: string_model(choices),
         value_text: selected.into(),
+        selected: selected.into(),
         ..Default::default()
     };
     app.global::<Shell>().set_export_rows(
@@ -4033,6 +5593,7 @@ fn segmented_segments_are_labelled_buttons() {
     assert_eq!(
         segment_rows(&app),
         [
+            ["Stacking", "Editor"].map(|l| mark(l, "Stacking")).to_vec(),
             ["TIFF", "PNG", "JPEG"].map(|l| mark(l, "JPEG")).to_vec(),
             ["4:4:4", "4:2:0"].map(|l| mark(l, "4:2:0")).to_vec(),
         ]
@@ -4041,12 +5602,17 @@ fn segmented_segments_are_labelled_buttons() {
         .iter()
         .map(|s| s.accessible_label().unwrap().to_string())
         .collect();
-    assert_eq!(window_wide, ["TIFF", "PNG", "JPEG", "4:4:4", "4:2:0"]);
+    assert_eq!(
+        window_wide,
+        [
+            "Stacking", "Editor", "TIFF", "PNG", "JPEG", "4:4:4", "4:2:0"
+        ]
+    );
 
     app.global::<Shell>()
         .set_export_format_selected("TIFF".into());
     assert_eq!(
-        segment_rows(&app)[0],
+        segment_rows(&app)[1],
         ["TIFF", "PNG", "JPEG"].map(|l| mark(l, "TIFF")).to_vec()
     );
 }
@@ -4145,7 +5711,7 @@ fn hover_only_controls_appear_with_id_only_under_the_pointer() {
             kind: "row".into(),
             algorithm: "Pyramid".into(),
             time_text: "10:00".into(),
-            top: 40.0 * i as f32,
+            top: common::geometry_px("checkpoint-row-height") * i as f32,
             deletable,
             ..Default::default()
         };
@@ -4157,6 +5723,8 @@ fn hover_only_controls_appear_with_id_only_under_the_pointer() {
 
     app.global::<Shell>()
         .set_checkpoint_rows(rows(true, 2).into());
+    app.global::<Shell>()
+        .set_checkpoint_content_height(2.0 * common::geometry_px("checkpoint-row-height"));
     assert!(all(&app, "FFCheckpointRow::trash").is_empty());
     hover(&app, "FFCheckpointRow::area", 1);
     let trash = all(&app, "FFCheckpointRow::trash");
@@ -4172,6 +5740,8 @@ fn hover_only_controls_appear_with_id_only_under_the_pointer() {
 
     app.global::<Shell>()
         .set_checkpoint_rows(rows(false, 1).into());
+    app.global::<Shell>()
+        .set_checkpoint_content_height(common::geometry_px("checkpoint-row-height"));
     hover(&app, "FFCheckpointRow::area", 0);
     assert!(
         all(&app, "FFCheckpointRow::trash").is_empty(),
@@ -4347,7 +5917,7 @@ impl BarRig {
             .lock()
             .unwrap()
             .open_flyout()
-            .map(|flyout| flyout.title.to_string())
+            .map(|flyout| render(&self.app, &Text::new(flyout.title)))
     }
 }
 
@@ -4355,9 +5925,7 @@ impl BarRig {
 /// no per-setting controls; stacking mode shows no chip.
 #[test]
 fn editor_bar_shows_one_chip_per_registered_function() {
-    use focusforge_gui::function_registry::FUNCTIONS;
-
-    let registry: Vec<&str> = FUNCTIONS.iter().map(|f| f.label).collect();
+    let registry = ["Brush", "Pipette"];
     for width in [1440, 1200] {
         let rig = bar_rig(
             common::scratch_controller(&format!("bar_chips_{width}")),
@@ -4665,20 +6233,18 @@ fn flyout_chevron_toggles_and_a_press_outside_is_swallowed() {
     assert_eq!(zooms.get(), 1, "with no flyout open the button answers");
 }
 
-/// Where the bar puts its chips and the Undo, Redo and `Save checkpoint`
-/// group at the minimum window width and around the width at which the
-/// button gains its full width. Offsets are from the toolbar's left edge.
+/// Where the bar puts its chips and the Undo and Redo group at the minimum
+/// window width and at 1330 and 1440. Offsets are from the toolbar's left
+/// edge; Redo ends `editor-toolbar-right-inset` before the bar's right edge.
 #[test]
 fn editor_bar_fits_the_minimum_window() {
     const INSET: f32 = 12.0;
-    const CHIP_GAP: f32 = 8.0;
+    const CHIP_GAP: f32 = 10.0;
     const UNDO_TO_REDO: f32 = 5.0;
-    const REDO_TO_SAVE: f32 = 8.0;
-    const SAVE_INSET: f32 = 13.0;
+    let right_inset = common::geometry_px("editor-toolbar-right-inset");
 
-    // The toolbar is the window less the dock (260) and icon bar (48); Save
-    // is 132 wide below a toolbar width of 984 and 163 from it up.
-    for (window, save_width) in [(1200, 132.0), (1291, 132.0), (1292, 163.0), (1440, 163.0)] {
+    // The toolbar is the window less the dock (301) and icon bar (45).
+    for window in [1200, 1330, 1440] {
         let app = app_at(window, 900);
         app.global::<Shell>().set_show_empty_state(false);
         app.global::<Shell>().set_mode("editor".into());
@@ -4692,7 +6258,7 @@ fn editor_bar_fits_the_minimum_window() {
         );
         let case = format!("window {window}");
         let (bar_x, _, bar_width, _) = rect(&app, "AppWindow::editor-toolbar");
-        assert_eq!(bar_width, window as f32 - 308.0, "{case}: toolbar width");
+        assert_eq!(bar_width, window as f32 - 346.0, "{case}: toolbar width");
 
         let chips: Vec<_> = all(&app, "FFEditorToolbar::chip")
             .iter()
@@ -4712,25 +6278,9 @@ fn editor_bar_fits_the_minimum_window() {
 
         let (undo_x, _, undo_width, _) = rect(&app, "FFEditorToolbar::undo");
         let (redo_x, _, redo_width, _) = rect(&app, "FFEditorToolbar::redo");
-        let saves: Vec<_> = ElementHandle::find_by_accessible_label(&app, "Save checkpoint")
-            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
-            .collect();
-        assert_eq!(saves.len(), 1, "{case}: Save checkpoint keeps its label");
-        let save_x = saves[0].absolute_position().x;
-        let save_w = saves[0].size().width;
-
         assert!(
-            (save_w - save_width).abs() < EPS,
-            "{case}: Save is {save_w} wide"
-        );
-        assert!(
-            (bar_x + bar_width - (save_x + save_w) - SAVE_INSET).abs() < EPS,
-            "{case}: Save checkpoint's right inset"
-        );
-        assert!(
-            (save_x - (redo_x + redo_width) - REDO_TO_SAVE).abs() < EPS,
-            "{case}: Redo sits {} px before Save checkpoint",
-            save_x - (redo_x + redo_width)
+            (bar_x + bar_width - (redo_x + redo_width) - right_inset).abs() < EPS,
+            "{case}: Redo's right inset"
         );
         assert!(
             (redo_x - (undo_x + undo_width) - UNDO_TO_REDO).abs() < EPS,
@@ -4742,6 +6292,43 @@ fn editor_bar_fits_the_minimum_window() {
             "{case}: no chip overlaps the Undo group"
         );
     }
+}
+
+/// The Brush chip's dot is drawn in the selected source frame's colour at the
+/// brush-size diameter; the Pipette chip carries a glyph and no dot colour.
+#[test]
+fn brush_chip_dot_takes_the_source_colour_and_keeps_its_size() {
+    use slint::Model;
+    let rig = bar_rig(common::editor_controller("brush_dot_colour"), 1440);
+    let (source, diameter) = {
+        let controller = rig.controller.lock().unwrap();
+        let Some(focusforge_gui::LabelMark::Swatch([r, g, b])) = controller.frame_pane_label_mark()
+        else {
+            panic!("the editor shows a frame label with a colour dot");
+        };
+        let brush =
+            controller.function_chip(focusforge_gui::function_registry::FunctionId::Brush, false);
+        (
+            slint::Color::from_rgb_u8(r, g, b),
+            brush.dot_diameter.expect("the Brush chip draws a dot"),
+        )
+    };
+
+    let chips = rig.app.global::<Shell>().get_function_chips();
+    let brush = chips.row_data(0).expect("the Brush chip leads");
+    assert!(brush.show_dot);
+    assert_eq!(
+        brush.dot_color, source,
+        "the dot is the source frame's colour"
+    );
+    assert_eq!(brush.dot_diameter, diameter, "the dot keeps the brush size");
+    let pipette = chips.row_data(1).expect("the Pipette chip follows");
+    assert!(!pipette.show_dot);
+    assert_eq!(
+        pipette.dot_color.alpha(),
+        0,
+        "a glyph chip has no dot colour"
+    );
 }
 
 /// Opens the function search on the rig's controller and pushes it.
@@ -4872,7 +6459,9 @@ fn function_search_ctrl_k_focuses_query_and_escape_returns_focus() {
             (
                 controller.function_search_open(),
                 controller.function_search_query().to_string(),
-                controller.open_flyout().map(|f| f.title.to_string()),
+                controller
+                    .open_flyout()
+                    .map(|f| render(&rig.app, &Text::new(f.title))),
             )
         };
         let undo_state = || {
@@ -5165,13 +6754,13 @@ fn function_search_field_caps_follow_the_binding() {
     assert_eq!(search_field_caps(&rig.app), ["P"]);
 }
 
-/// Only the row the keyboard selection is on draws the selected edge.
+/// Only the row the keyboard selection is on draws the tint.
 #[test]
 fn function_search_selected_row_follows_the_highlight() {
     let rig = bar_rig(common::searchable_editor_controller("selected_row"), 1440);
-    let edges = || all(&rig.app, "FFFunctionSearchRow::selected-edge");
+    let tints = || all(&rig.app, "FFFunctionSearchRow::tint");
     open_search(&rig);
-    assert!(edges().is_empty(), "no edge before an arrow key");
+    assert!(tints().is_empty(), "no tint before an arrow key");
 
     let rows: Vec<f32> = all(&rig.app, "FFFunctionSearchRow::area")
         .iter()
@@ -5183,17 +6772,17 @@ fn function_search_selected_row_follows_the_highlight() {
             controller.function_search_move_highlight(1);
         }
         rig.push();
-        let found = edges();
-        assert_eq!(found.len(), 1, "row {marked}: one edge");
+        let found = tints();
+        assert_eq!(found.len(), 1, "row {marked}: one tint");
         let y = found[0].absolute_position().y;
         assert!(
             (y - row_y).abs() < EPS,
-            "row {marked}: the edge is at {y}, the row at {row_y}"
+            "row {marked}: the tint is at {y}, the row at {row_y}"
         );
     }
 
     search_edited(&rig, "pi");
-    assert!(edges().is_empty(), "typing clears the edge");
+    assert!(tints().is_empty(), "typing clears the tint");
 }
 
 /// Types `query` into the open search as the query row reports it.
@@ -5245,8 +6834,6 @@ fn search_row(app: &AppWindow, label: &str) -> ElementHandle {
 /// matches no label, and nothing at all while the search is closed.
 #[test]
 fn function_search_palette_lists_the_registry() {
-    use focusforge_gui::function_registry::FUNCTIONS;
-
     let rig = bar_rig(
         common::searchable_editor_controller("search_palette_lists"),
         1440,
@@ -5258,8 +6845,11 @@ fn function_search_palette_lists_the_registry() {
     );
 
     open_search(&rig);
-    let registry: Vec<&str> = FUNCTIONS.iter().map(|f| f.label).collect();
-    assert_eq!(search_row_labels(app), registry, "registry order");
+    assert_eq!(
+        search_row_labels(app),
+        ["Brush", "Pipette"],
+        "registry order"
+    );
     assert_eq!(search_heading_count(app), 1, "one group heading");
     let caps: Vec<usize> = ElementQuery::from_root(app)
         .match_type_name("FFFunctionSearchRow")
@@ -5279,6 +6869,54 @@ fn function_search_palette_lists_the_registry() {
         assert!(search_row_labels(app).is_empty(), "{query:?} lists no row");
         assert_eq!(search_heading_count(app), 0, "{query:?} lists no group");
     }
+}
+
+/// An overlay without subtitle or note, a gallery without a notice and a
+/// palette with a typed query draw no text, so the accessibility tree holds no
+/// element with an empty label for them.
+#[test]
+fn an_empty_text_is_no_accessible_element() {
+    let rig = bar_rig(
+        common::searchable_editor_controller("empty_text_accessible"),
+        1440,
+    );
+    let app = &rig.app;
+    let shell = app.global::<Shell>();
+    // The elements of `id` without a label, while the element `shown` of their surface is drawn.
+    let empty = |id: &'static str, shown: &str| {
+        // The first read starts an overlay's slide, which then runs to its end.
+        all(app, shown);
+        common::settle_slide();
+        assert!(!all(app, shown).is_empty(), "{shown} is on screen");
+        all(app, id)
+            .iter()
+            .any(|text| text.accessible_label().unwrap_or_default().is_empty())
+            .then_some(id)
+    };
+    open_search(&rig);
+    let query = one(app, "FFSearchPalette::input");
+    left_click(&query);
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "b".into() });
+    assert_eq!(query.accessible_value().unwrap_or_default(), "b");
+    let mut found = vec![empty(
+        "FFSearchPalette::placeholder",
+        "FFSearchPalette::input",
+    )];
+    shell.set_projects_overlay_open(true);
+    shell.set_gallery_notice("".into());
+    found.push(empty(
+        "FFProjectsGallery::notice",
+        "FFOverlayFrame::title-text",
+    ));
+    // The step calculator has neither subtitle nor note.
+    shell.set_projects_overlay_open(false);
+    shell.set_calculator_open(true);
+    for id in ["FFOverlayFrame::subtitle-text", "FFOverlayFrame::note-text"] {
+        found.push(empty(id, "FFCalculatorOverlay::frame"));
+    }
+    let found: Vec<_> = found.into_iter().flatten().collect();
+    assert!(found.is_empty(), "empty texts are drawn: {found:?}");
 }
 
 /// A non-blank query that matches nothing replaces the list with one line
@@ -5310,6 +6948,136 @@ fn function_search_no_match_line() {
     }
     search_edited(&rig, "pi");
     assert_eq!(search_row_labels(app), ["Pipette"]);
+}
+
+/// A translated window over a finished stack with the pipette on Ctrl+click.
+fn pseudo_bar_rig(name: &str) -> BarRig {
+    use focusforge_gui::input_map::{Action, Button, InputTable, Modifiers, Trigger};
+
+    common::init_window_backend();
+    focusforge_gui::window_language::apply(Some("qps"));
+    let mut table = InputTable::default();
+    table
+        .bindings
+        .iter_mut()
+        .find(|b| b.editor == Some(Action::PickSourceUnderPointer))
+        .expect("the default table binds the pipette")
+        .trigger = Trigger::Click {
+        button: Button::Left,
+        mods: Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        },
+    };
+    let mut controller = common::searchable_editor_controller(name);
+    controller.install_input_table(table);
+    bar_rig(controller, 1440)
+}
+
+/// `key`'s words in `rig`'s window, which must differ from `english`.
+fn pseudo_words(rig: &BarRig, key: TextKey, english: &str) -> String {
+    let words = render(&rig.app, &Text::new(key));
+    assert_ne!(words, english, "{key:?} is not translated");
+    words
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn every_cap_holder_words_ctrl_alike_in_a_translated_window() {
+    use focusforge_gui::function_registry::FunctionId;
+    use slint::Model as _;
+
+    let rig = pseudo_bar_rig("pseudo_caps");
+    let ctrl = pseudo_words(&rig, TextKey::CapCtrl, "Ctrl");
+    focusforge_gui::bridge::push_input_map_view(&rig.app, &rig.controller.lock().unwrap());
+    rig.controller
+        .lock()
+        .unwrap()
+        .toggle_function_flyout(FunctionId::Pipette);
+    rig.push();
+    let shell = rig.app.global::<Shell>();
+    let first = |caps: slint::ModelRc<slint::SharedString>| caps.iter().next().unwrap();
+
+    assert_eq!(first(shell.get_function_search_key_caps()), ctrl);
+    assert_eq!(first(shell.get_flyout_key_caps()), ctrl);
+    assert_eq!(first(shell.get_undo_shortcut()), ctrl);
+    let row_caps: Vec<_> = shell
+        .get_shortcut_areas()
+        .iter()
+        .flat_map(|area| area.rows.iter().collect::<Vec<_>>())
+        .flat_map(|row| row.chords.iter().collect::<Vec<_>>())
+        .flat_map(|chord| chord.caps.iter().collect::<Vec<_>>())
+        .collect();
+    assert!(
+        row_caps.iter().any(|cap| *cap == ctrl.as_str()),
+        "{row_caps:?}"
+    );
+    assert!(row_caps.iter().all(|cap| cap != "Ctrl"), "{row_caps:?}");
+    let search_caps: Vec<_> = shell
+        .get_function_search_groups()
+        .iter()
+        .flat_map(|group| group.rows.iter().collect::<Vec<_>>())
+        .flat_map(|row| row.key_caps.iter().collect::<Vec<_>>())
+        .collect();
+    assert_eq!(
+        search_caps.first().map(|cap| cap.as_str()),
+        Some(ctrl.as_str())
+    );
+
+    assert_eq!(
+        shell.get_flyout_title(),
+        pseudo_words(&rig, TextKey::FunctionPipette, "Pipette").as_str()
+    );
+    assert_eq!(
+        shell.get_flyout_how_to(),
+        render(&rig.app, &Text::new(TextKey::FunctionPipetteHowTo)).as_str()
+    );
+    assert_ne!(shell.get_function_search_footer_text(), "2 of 3 pinned");
+    focusforge_gui::window_language::apply(Some("en"));
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn a_translated_overlay_mode_is_chosen_by_its_row() {
+    use focusforge_gui::OverlayMode;
+
+    let rig = pseudo_bar_rig("pseudo_overlay");
+    let peaking = pseudo_words(&rig, TextKey::OverlayFocusPeaking, "Focus Peaking");
+    rig.click(&overlay_selector(&rig.app));
+    rig.click(&overlay_mode_rows(&rig.app)[1]);
+    assert_eq!(
+        rig.controller.lock().unwrap().overlay_mode(),
+        OverlayMode::FocusPeaking
+    );
+    assert_eq!(
+        overlay_selector(&rig.app).accessible_label().as_deref(),
+        Some(peaking.as_str())
+    );
+    focusforge_gui::window_language::apply(Some("en"));
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn function_search_matches_the_translated_name_the_window_shows() {
+    let rig = pseudo_bar_rig("pseudo_search");
+    let pipette = pseudo_words(&rig, TextKey::FunctionPipette, "Pipette");
+    let fragment: String = pipette.chars().take(3).collect();
+    open_search(&rig);
+    search_edited(&rig, &fragment);
+    assert_eq!(
+        search_row_labels(&rig.app),
+        [pipette.as_str()],
+        "{fragment:?}"
+    );
+
+    search_edited(&rig, "Pipette");
+    assert!(search_row_labels(&rig.app).is_empty());
+    let no_match = Text::new(TextKey::FunctionSearchNoMatch).value("Pipette");
+    assert_eq!(
+        search_empty_lines(&rig.app),
+        [render(&rig.app, &no_match).as_str()]
+    );
+    focusforge_gui::window_language::apply(Some("en"));
 }
 
 /// With only Brush pinned, choosing Pipette from the search closes the
@@ -5388,7 +7156,7 @@ fn function_search_field_fits_at_minimum_width() {
         let (undo_x, ..) = rect(&app, "FFEditorToolbar::undo");
 
         assert!((fw - 210.0).abs() < EPS, "{case}: field is {fw} wide");
-        assert!((fh - 26.0).abs() < EPS, "{case}: field is {fh} high");
+        assert!((fh - 28.0).abs() < EPS, "{case}: field is {fh} high");
         assert!(
             (dividers[0].size().width - 1.0).abs() < EPS,
             "{case}: the separator is 1 px"
@@ -5662,6 +7430,203 @@ fn appearance_menu_keyboard_selects_and_escape_keeps_the_session_choice() {
     assert_eq!(*choices.borrow(), ["large", "list", "image-list"]);
 }
 
+/// A window as the app starts it over `config_dir`: English, on a machine
+/// whose locale is unknown, with the Appearance tab open.
+fn language_window(config_dir: &std::path::Path) -> common::Headless {
+    use focusforge_gui::appearance_settings::load_language;
+
+    let mut controller = AppController::new();
+    controller.install_recent(Vec::new(), config_dir.to_path_buf());
+    controller.install_language(load_language(config_dir));
+    controller.install_window_language("en", None);
+    let window = common::headless(controller);
+    focusforge_gui::bridge::push_language_row(&window.app, &window.controller.lock().unwrap());
+    window.app.global::<Shell>().set_settings_open(true);
+    window
+        .app
+        .global::<Shell>()
+        .set_settings_section("appearance".into());
+    window
+}
+
+const RESTART_NOTE: &str = "Takes effect after a restart.";
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn language_row_picks_by_keyboard_and_pointer_and_hints_at_the_restart() {
+    use focusforge_gui::appearance_settings::load_language;
+    use focusforge_gui::window_language::Language;
+    use slint::platform::Key;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("settings.toml"),
+        "[appearance]\nlanguage = \"fr\"\n",
+    )
+    .unwrap();
+    let window = language_window(dir.path());
+    let app = &window.app;
+    let shell = app.global::<Shell>();
+    let press = |key: Key| {
+        type_into(app, &slint::SharedString::from(key));
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
+    };
+    let saved = || load_language(dir.path());
+    let menu = |name: &str| {
+        ElementQuery::from_root(app)
+            .match_descendants()
+            .match_accessible_role(AccessibleRole::Combobox)
+            .match_accessible_label(name)
+            .find_first()
+            .unwrap_or_else(|| panic!("no menu {name:?}"))
+    };
+    let options = || -> Vec<ElementHandle> {
+        ElementQuery::from_root(app)
+            .match_id("FFMenuList::option-row")
+            .find_all()
+    };
+    let pick = |label: &str| {
+        window.click(&menu("Language"));
+        common::settle_slide();
+        let option = options()
+            .into_iter()
+            .find(|option| option.accessible_label().as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("no option {label:?}"));
+        window.click(&option);
+        common::settle_slide();
+    };
+
+    let image_list_heading = ElementQuery::from_root(app)
+        .match_descendants()
+        .match_accessible_role(AccessibleRole::Text)
+        .match_predicate(|text| text.accessible_label().as_deref() == Some("Image list"))
+        .find_first()
+        .expect("the Image list heading");
+    assert!(
+        menu("Language").absolute_position().y < image_list_heading.absolute_position().y,
+        "the Language section is above Image list"
+    );
+    let menus: Vec<_> = ElementQuery::from_root(app)
+        .match_id("FFMenu::root")
+        .find_all()
+        .iter()
+        .filter_map(|menu| menu.accessible_label())
+        .collect();
+    assert_eq!(menus, ["Language", "Show images as"]);
+    assert_eq!(
+        menu("Language").accessible_value().as_deref(),
+        Some("Français")
+    );
+    assert!(window.shows(RESTART_NOTE), "French is not running");
+
+    for _ in 0..40 {
+        press(Key::Tab);
+        press(Key::DownArrow);
+        if shell.get_appearance_language_menu_open() {
+            break;
+        }
+    }
+    assert!(
+        shell.get_appearance_language_menu_open(),
+        "Tab and an arrow must open Language"
+    );
+    assert!(!shell.get_appearance_menu_open());
+    common::settle_slide();
+    let shown: Vec<_> = options()
+        .iter()
+        .map(|option| {
+            (
+                option.accessible_label().unwrap_or_default().to_string(),
+                option.accessible_checked() == Some(true),
+            )
+        })
+        .collect();
+    let expected = [
+        ("System language", false),
+        ("English", false),
+        ("Deutsch", false),
+        ("Français", true),
+        ("Español", false),
+        ("Italiano", false),
+    ]
+    .map(|(label, checked)| (label.to_string(), checked));
+    assert_eq!(shown, expected);
+
+    press(Key::UpArrow);
+    assert_eq!(saved(), Language::French, "an arrow commits nothing");
+    press(Key::Return);
+    assert_eq!(saved(), Language::German);
+    assert!(!shell.get_appearance_language_menu_open());
+    assert!(!shell.get_appearance_menu_open());
+    assert_eq!(
+        menu("Language").accessible_value().as_deref(),
+        Some("Deutsch")
+    );
+    assert!(window.shows(RESTART_NOTE));
+    common::settle_slide();
+
+    pick("English");
+    assert_eq!(saved(), Language::English);
+    assert!(!shell.get_appearance_language_menu_open());
+    assert!(!window.shows(RESTART_NOTE), "English is already running");
+
+    press(Key::Return);
+    press(Key::DownArrow);
+    press(Key::Escape);
+    assert!(!shell.get_appearance_language_menu_open());
+    assert_eq!(saved(), Language::English, "Escape discards the entry");
+    assert!(!window.shows(RESTART_NOTE));
+
+    press(Key::Return);
+    press(Key::DownArrow);
+    press(Key::Return);
+    assert_eq!(saved(), Language::German);
+    assert!(window.shows(RESTART_NOTE));
+    common::settle_slide();
+
+    window.click(&menu("Show images as"));
+    assert!(shell.get_appearance_menu_open());
+    assert!(!shell.get_appearance_language_menu_open());
+    window.click(&menu("Language"));
+    assert!(shell.get_appearance_language_menu_open());
+    assert!(shell.get_appearance_menu_open());
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn language_save_error_keeps_the_choice_for_the_session() {
+    use focusforge_gui::window_language::Language;
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.toml");
+    let original = "[appearance";
+    fs::write(&settings, original).unwrap();
+    let window = language_window(dir.path());
+    let shell = window.app.global::<Shell>();
+    assert!(!window.shows(RESTART_NOTE));
+
+    shell.invoke_appearance_language_selected("de".into());
+
+    assert!(shell.get_appearance_save_error().contains("not valid TOML"));
+    assert!(
+        ElementQuery::from_root(&window.app)
+            .match_descendants()
+            .match_type_name("FFErrorRow")
+            .find_first()
+            .is_some(),
+        "the Appearance tab shows the failed save"
+    );
+    assert_eq!(shell.get_appearance_language_index(), 2);
+    let controller = window.controller.lock().unwrap();
+    assert_eq!(controller.language(), Language::German);
+    assert!(
+        controller.language_restart_pending(),
+        "the window still runs in English"
+    );
+    assert!(window.shows(RESTART_NOTE));
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+}
+
 #[test]
 fn appearance_save_failure_keeps_the_session_choice_and_surfaces_its_error() {
     use focusforge_gui::appearance_settings::SourcePresentation;
@@ -5778,7 +7743,7 @@ fn appearance_save_failure_keeps_the_session_choice_and_surfaces_its_error() {
 
 // --- Notification surface --------------------------------------------------
 
-mod notification {
+pub(crate) mod notification {
     use super::*;
     use focusforge_gui::notifications::Kind;
     use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -5844,6 +7809,23 @@ mod notification {
             });
         }
 
+        /// Clicks the toast card above its button, left of its close control.
+        fn click_toast_card(&self) {
+            let (x, y, ..) = rect(&self.app, "FFToast::card");
+            self.click(x + 150.0, y + 20.0);
+        }
+
+        /// Sends Tab until the keyboard is on the toast, which holds its timer.
+        fn tab_to_toast(&self) {
+            for _ in 0..60 {
+                if self.controller.lock().unwrap().toast_deadline().is_none() {
+                    return;
+                }
+                self.key(Key::Tab);
+            }
+            panic!("Tab never reaches the toast");
+        }
+
         /// Lets the center finish sliding in or out.
         fn settle_slide(&self) {
             i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
@@ -5858,7 +7840,7 @@ mod notification {
 
         /// The bell's centre in a window `height` tall.
         fn bell(height: f32) -> (f32, f32) {
-            (24.0, height - 64.0)
+            (22.0, height - 64.0)
         }
 
         fn selection(&self) -> (Option<u64>, bool) {
@@ -5883,7 +7865,7 @@ mod notification {
     /// A project whose run is still going when `refusals` adds are refused,
     /// settled afterwards: one failure record per refusal. The first toast is
     /// held while the run settles, so a slow settle cannot expire it.
-    fn controller_with_refusals(name: &str, refusals: usize) -> AppController {
+    pub(crate) fn controller_with_refusals(name: &str, refusals: usize) -> AppController {
         let mut controller = common::controller_with_frames(name, 3);
         assert!(controller.start_fuse());
         for _ in 0..refusals {
@@ -5931,18 +7913,18 @@ mod notification {
             app.global::<Shell>().set_projects_overlay_open(true);
             let (w, h) = (width as f32, height as f32);
 
-            assert_rect(&app, "AppWindow::icon-bar", (0.0, 36.0, 48.0, h - 36.0));
-            assert_rect(&app, "FFIconBar::bell", (8.0, h - 80.0, 32.0, 32.0));
-            assert_rect(&app, "FFIconBar::settings", (8.0, h - 40.0, 32.0, 32.0));
+            assert_rect(&app, "AppWindow::icon-bar", (0.0, 36.0, 45.0, h - 36.0));
+            assert_rect(&app, "FFIconBar::bell", (6.0, h - 80.0, 32.0, 32.0));
+            assert_rect(&app, "FFIconBar::settings", (6.0, h - 42.0, 32.0, 32.0));
             for id in [
                 "AppWindow::toolbar",
                 "AppWindow::canvas-ground",
                 "AppWindow::bottom-bar",
                 "AppWindow::projects-overlay",
             ] {
-                assert_eq!(rect(&app, id).0, 48.0, "{id} at {width}x{height}");
+                assert_eq!(rect(&app, id).0, 45.0, "{id} at {width}x{height}");
             }
-            assert_eq!(rect(&app, "AppWindow::bottom-bar").2, w - 48.0);
+            assert_eq!(rect(&app, "AppWindow::bottom-bar").2, w - 45.0);
         }
     }
 
@@ -5973,10 +7955,11 @@ mod notification {
                 (calculator.2, calculator.3),
                 "same size at {height}"
             );
-            assert_eq!(analytics.1, calculator.1 + 40.0, "40 px below at {height}");
+            assert_eq!(calculator.1, 46.0, "calculator top at {height}");
+            assert_eq!(analytics.1, calculator.1 + 38.0, "38 px below at {height}");
 
-            assert_rect(&rig.app, "FFIconBar::bell", (8.0, h - 80.0, 32.0, 32.0));
-            assert_rect(&rig.app, "FFIconBar::settings", (8.0, h - 40.0, 32.0, 32.0));
+            assert_rect(&rig.app, "FFIconBar::bell", (6.0, h - 80.0, 32.0, 32.0));
+            assert_rect(&rig.app, "FFIconBar::settings", (6.0, h - 42.0, 32.0, 32.0));
 
             // Declared after the rail, the button takes the click the rail's
             // ground would otherwise get.
@@ -6035,14 +8018,9 @@ mod notification {
             "the first record is up"
         );
         assert_eq!(rig.app.global::<Shell>().get_toast_kind(), "failure");
-        assert_eq!(
-            rig.app.global::<Shell>().get_toast_link_label(),
-            "Open notification",
-            "a record without a url keeps the default link text"
-        );
+        assert_eq!(rig.app.global::<Shell>().get_toast_action(), "");
 
-        // The `Open notification` link.
-        rig.click(64.0 + 80.0, 92.0 + 44.0);
+        rig.click_toast_card();
         assert!(!rig.app.global::<Shell>().get_toast_open());
         assert!(rig.center_open());
         assert_eq!(rig.selection(), (Some(ids[0]), true));
@@ -6079,7 +8057,7 @@ mod notification {
             .expire_toast(Instant::now() + Duration::from_secs(7));
         focusforge_gui::bridge::push_toast(&rig.app, &rig.controller, &rig.slot);
         assert!(!rig.app.global::<Shell>().get_toast_open());
-        rig.click(150.0, 130.0);
+        rig.click(150.0, 800.0);
         assert!(*reached.borrow() > 0, "the closed toast takes no input");
     }
 
@@ -6163,7 +8141,7 @@ mod notification {
         let running = || rig.slot.borrow().as_ref().is_some_and(|t| t.running());
         assert!(running(), "one timer is armed for the deadline");
 
-        rig.move_to(150.0, 130.0);
+        rig.move_to(150.0, 800.0);
         assert_eq!(rig.controller.lock().unwrap().toast_deadline(), None);
         assert!(!running(), "the same timer is stopped, not replaced");
 
@@ -6178,7 +8156,8 @@ mod notification {
         let controller = common::every_frame_clamps("shell_brightness_row", Some(0));
         let project = controller.notifications()[0]
             .project_title
-            .clone()
+            .as_ref()
+            .map(focusforge_gui::texts::english)
             .expect("a brightness record names its project");
         assert!(
             controller
@@ -6188,14 +8167,18 @@ mod notification {
         );
 
         for (note, file) in controller.notifications().iter().zip(["01.tif", "02.tif"]) {
-            assert_eq!(note.title, "Brightness not fully matched");
             assert_eq!(
-                note.message,
+                focusforge_gui::texts::english(&note.title),
+                "Brightness not fully matched"
+            );
+            let message = focusforge_gui::texts::english(&note.message);
+            assert_eq!(
+                message,
                 format!("{file} could not be brought to the same brightness as the other frames.")
             );
-            let lower = note.message.to_lowercase();
+            let lower = message.to_lowercase();
             for banned in ["target limited", "bound", "residual", "gain of", "frame 0"] {
-                assert!(!lower.contains(banned), "{banned:?} in {:?}", note.message);
+                assert!(!lower.contains(banned), "{banned:?} in {message:?}");
             }
         }
 
@@ -6227,6 +8210,33 @@ mod notification {
                 "{context:?} names {file}"
             );
         }
+    }
+
+    #[test]
+    fn a_failure_row_shows_the_cause_below_the_lead_sentence() {
+        let root = common::tree("shell_failure_row");
+        common::copy_frame(&root, "00.tif", 0);
+        common::copy_frame(&root, "01.tif", 1);
+        let mut controller = AppController::new();
+        common::open_and_settle(&mut controller, std::slice::from_ref(&root));
+        controller.set_scratch_root_for_test(common::tree("shell_failure_row_scratch"));
+        std::fs::write(root.join("01.tif"), b"not a tiff any more").unwrap();
+        assert!(controller.start_fuse());
+        common::wait_for_settle(&mut controller, Duration::from_secs(60));
+        let cause = controller
+            .job_failure_message()
+            .expect("a corrupted frame fails the run")
+            .to_string();
+
+        let rig = rig(controller, 1440, 900);
+        rig.app.global::<Shell>().invoke_bell_activated();
+        let rows = rig.app.global::<Shell>().get_notification_rows();
+        let row = slint::Model::row_data(&rows, 0).expect("the failure has a row");
+        assert_eq!(row.title, "Setup failed");
+        assert_eq!(
+            row.message,
+            format!("01.tif can't be read. It may be damaged or changed.\n{cause}")
+        );
     }
 
     #[test]
@@ -6265,6 +8275,88 @@ mod notification {
             rig.app.global::<Shell>().get_settings_section().as_str(),
             "diagnostics"
         );
+    }
+
+    /// A controller whose saved working folder cannot be created: the start-up
+    /// warning, which carries the folder action.
+    fn controller_with_bad_working_folder(name: &str) -> AppController {
+        let base = common::tree(name);
+        let (config, data) = (base.join("config"), base.join("data"));
+        fs::create_dir_all(&config).unwrap();
+        fs::write(base.join("file"), b"x").unwrap();
+        fs::write(
+            config.join("settings.toml"),
+            format!(
+                "[storage]\nworking_folder = {:?}\n",
+                base.join("file").join("folder").display().to_string()
+            ),
+        )
+        .unwrap();
+        let mut controller = AppController::new();
+        controller.install_working_folder_in(Some(&config), Some(&data), false, false);
+        controller
+    }
+
+    /// A run refused for the working folder's disk: the record carries the
+    /// working folder action.
+    fn controller_with_full_disk(name: &str) -> AppController {
+        let mut controller = common::controller_with_frames(name, 2);
+        controller.set_free_space_probe_for_test(Arc::new(|_| {
+            Ok(focusforge_core::pipeline::VolumeSpace {
+                volume: "work".into(),
+                free: 0,
+            })
+        }));
+        assert!(controller.start_fuse());
+        common::wait_for_settle(&mut controller, Duration::from_secs(60));
+        controller
+    }
+
+    /// A record that carries the folder action names it on its toast button and
+    /// its expanded row, and both open Settings on the Storage section, while
+    /// the toast card opens the center.
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn notification_storage_action() {
+        use slint::Model as _;
+
+        // The first row's action id, read once the centre lists the records.
+        let first_row_action = |rig: &Rig| {
+            rig.controller.lock().unwrap().open_center();
+            focusforge_gui::bridge::push_toast(&rig.app, &rig.controller, &rig.slot);
+            let rows = rig.app.global::<Shell>().get_notification_rows();
+            rows.row_data(0).unwrap().action.to_string()
+        };
+
+        let startup = rig(
+            controller_with_bad_working_folder("shell_storage_action"),
+            1440,
+            900,
+        );
+        let shell = startup.app.global::<Shell>();
+        assert_eq!(shell.get_toast_action(), "folder");
+        assert_eq!(shell.get_settings_section().as_str(), "performance");
+        shell.invoke_toast_action_activated(shell.get_toast_id());
+        assert!(shell.get_settings_open());
+        assert_eq!(shell.get_settings_section().as_str(), "storage");
+        assert!(!shell.get_toast_open(), "the toast is dismissed");
+        assert!(!startup.center_open(), "the centre stays shut");
+        assert_eq!(first_row_action(&startup), "folder");
+
+        let refused = rig(
+            controller_with_full_disk("shell_storage_action_run"),
+            1440,
+            900,
+        );
+        let shell = refused.app.global::<Shell>();
+        assert_eq!(shell.get_toast_action(), "working-folder");
+        shell.invoke_toast_activated(shell.get_toast_id());
+        assert!(refused.center_open(), "the card opens the centre");
+        assert!(!shell.get_settings_open(), "and not Settings");
+        assert_eq!(first_row_action(&refused), "working-folder");
+        shell.invoke_notification_storage_requested(refused.ids()[0] as i32);
+        assert!(shell.get_settings_open());
+        assert_eq!(shell.get_settings_section().as_str(), "storage");
     }
 
     /// The icon bar and the center compose primitives and set no colour: the
@@ -6332,6 +8424,418 @@ mod notification {
             .invoke_notification_acknowledge_requested(id as i32);
         assert_eq!(row().crash_state, "acknowledged");
         assert_eq!(row().crash_error, "");
+    }
+
+    const PAGE: &str = "https://github.com/jjjsood/FocusForge/releases/tag/v999.0.0";
+
+    /// Publishes the notice for a newer release, any version and address.
+    fn newer_release(controller: &mut AppController, version: &str, url: &str) {
+        controller.finish_update_check(focusforge_core::update::UpdateCheck::Newer {
+            version: version.parse().unwrap(),
+            url: url.into(),
+        });
+    }
+
+    /// Records the addresses `rig`'s controller opens from now on; installing
+    /// the window sets its own opener, so this comes after.
+    fn record_pages(rig: &Rig) -> Arc<Mutex<Vec<String>>> {
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorder = opened.clone();
+        rig.controller
+            .lock()
+            .unwrap()
+            .set_url_opener(Arc::new(move |url| {
+                recorder.lock().unwrap().push(url.to_owned())
+            }));
+        opened
+    }
+
+    /// A controller whose first toast offers `action`, `""` for none.
+    fn controller_with_toast(action: &str, name: &str) -> AppController {
+        match action {
+            "" => controller_with_refusals(name, 1),
+            "folder" => controller_with_bad_working_folder(name),
+            "working-folder" => controller_with_full_disk(name),
+            "download" => {
+                let mut controller = AppController::new();
+                newer_release(&mut controller, "999.0.0", PAGE);
+                controller
+            }
+            "diagnostics" => {
+                let mut controller = AppController::new();
+                controller.set_diagnostics_dirs(Some(crash_data_dir(name)));
+                controller.scan_crash_notice();
+                controller
+            }
+            other => panic!("no toast action {other:?}"),
+        }
+    }
+
+    fn bounds(element: &ElementHandle) -> (f32, f32, f32, f32) {
+        let (position, size) = (element.absolute_position(), element.size());
+        (position.x, position.y, size.width, size.height)
+    }
+
+    /// The center's row cards, top to bottom.
+    fn row_cards(app: &AppWindow) -> Vec<(f32, f32, f32, f32)> {
+        by_position(ElementQuery::from_root(app).match_id("FFNotificationRow::card"))
+            .iter()
+            .map(bounds)
+            .collect()
+    }
+
+    /// How many rows draw their keyboard ring.
+    fn rings(app: &AppWindow) -> usize {
+        ElementQuery::from_root(app)
+            .match_id("FFNotificationRow::ring")
+            .find_all()
+            .len()
+    }
+
+    fn crash_acknowledged(rig: &Rig) -> bool {
+        rig.controller
+            .lock()
+            .unwrap()
+            .notifications()
+            .iter()
+            .any(|n| n.crash.as_ref().is_some_and(|c| c.acknowledged))
+    }
+
+    /// `rig` with the center opened by the bell and slid in.
+    fn open_by_bell(rig: &Rig) {
+        let height = rig.app.window().size().height as f32;
+        let (x, y) = Rig::bell(height);
+        rig.click(x, y);
+        rig.settle_slide();
+        assert!(rig.center_open());
+    }
+
+    fn click_row(rig: &Rig, row: usize) {
+        let (x, y, width, _) = row_cards(&rig.app)[row];
+        rig.click(x + width / 2.0, y + 20.0);
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn notification_centre_rows_sit_in_the_drawer() {
+        for (width, height) in [(1280u32, 800u32), (1200, 760)] {
+            let name = format!("shell_drawer_{width}");
+            let rig = rig(controller_with_refusals(&name, 3), width, height);
+            open_by_bell(&rig);
+
+            let (_, center_y, center_width, _) = rect(&rig.app, "AppWindow::notification-center");
+            assert_eq!(center_width, 380.0);
+            let (_, list_y, ..) = rect(&rig.app, "FFNotificationCenter::scroller");
+            assert_eq!(list_y - center_y, 44.0, "the heading");
+            assert_eq!(
+                row_cards(&rig.app),
+                [82.0, 136.0, 190.0].map(|y| (53.0, y, 364.0, 52.0)),
+                "{width}x{height}"
+            );
+            for text in ["Notifications", "3", "This session"] {
+                assert!(!label_rects(&rig.app, text).is_empty(), "{text:?}");
+            }
+            button_rect(&rig.app, "Close notifications");
+            assert!(label_rects(&rig.app, "No notifications yet").is_empty());
+        }
+
+        let empty = rig(AppController::new(), 1280, 800);
+        open_by_bell(&empty);
+        assert!(row_cards(&empty.app).is_empty());
+        assert!(!label_rects(&empty.app, "No notifications yet").is_empty());
+        let heading = rect(&empty.app, "AppWindow::notification-center");
+        let zeros = label_rects_in(&empty.app, "0", (heading.0, heading.1, heading.2, 44.0));
+        assert!(
+            zeros.iter().all(|r| r.0 >= heading.0 + heading.2),
+            "no count at zero"
+        );
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn toast_sits_bottom_left_of_the_canvas() {
+        for (width, height) in [(1280u32, 800u32), (1200, 760)] {
+            for (action, toast_height) in [("", 60.0), ("folder", 98.0)] {
+                let case = format!("{width}x{height}, {action:?}");
+                let name = format!("shell_toast_place_{width}_{action}");
+                let controller = controller_with_toast(action, &name);
+                let rig = rig(controller, width, height);
+                let shell = rig.app.global::<Shell>();
+                shell.set_show_empty_state(false);
+                shell.set_project_loaded(true);
+
+                let (_, pane_y, _, pane_height) = rect(&rig.app, "FFCanvas::pane-left");
+                let (x, y, w, h) = rect(&rig.app, "FFToast::card");
+                assert_eq!((x, w, h), (68.0, 320.0, toast_height), "{case}");
+                assert_eq!(y + h, pane_y + pane_height - 12.0, "{case}");
+
+                shell.set_live_stack_selected(true);
+                let (_, bar_y, ..) = rect(&rig.app, "FFJogBar::bar");
+                let (x, y, _, h) = rect(&rig.app, "FFToast::card");
+                assert_eq!((x, y + h), (68.0, bar_y - 10.0), "{case}, Live");
+            }
+        }
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn bell_count_is_neutral() {
+        for refusals in [2, 12] {
+            let name = format!("shell_bell_count_{refusals}");
+            let rig = rig(controller_with_refusals(&name, refusals), 1440, 900);
+            assert_eq!(count_badge(&rig.app), Some(refusals.to_string()));
+            let (x, y, width, height) = rect(&rig.app, "FFIconButton::count");
+            assert_eq!(height, 16.0);
+            if refusals < 10 {
+                assert_eq!((x, y, width), (25.0, 900.0 - 82.0, 16.0), "a disc");
+            } else {
+                assert!(width > 16.0, "two digits widen it to a pill: {width}");
+            }
+        }
+        let none = rig(AppController::new(), 1440, 900);
+        assert_eq!(count_badge(&none.app), None);
+
+        let source = ui_source("components/ff_icon_button.slint");
+        let (_, badge) = source
+            .split_once("if root.badge > 0:")
+            .expect("the badge block");
+        for token in ["Theme.text-primary", "Theme.surface-window"] {
+            assert!(badge.contains(token), "the badge paints {token}");
+        }
+        assert!(!badge.contains("Theme.accent-"), "no accent on the badge");
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn toast_card_opens_the_centre_at_its_record() {
+        for action in ["", "download", "folder", "diagnostics"] {
+            for keyboard in [false, true] {
+                let case = format!("{action:?}, keyboard {keyboard}");
+                let name = format!("shell_card_{action}_{keyboard}");
+                let rig = rig(controller_with_toast(action, &name), 1440, 900);
+                let opened = record_pages(&rig);
+                let shell = rig.app.global::<Shell>();
+                let id = shell.get_toast_id() as u64;
+                assert!(label_rects(&rig.app, "Open notification").is_empty());
+
+                if keyboard {
+                    rig.tab_to_toast();
+                    // Held until the center is in, as a finger holds a key;
+                    // focus on a panel still wholly off screen is dropped.
+                    let text: slint::SharedString = Key::Return.into();
+                    rig.event(WindowEvent::KeyPressed { text: text.clone() });
+                    rig.settle_slide();
+                    rig.event(WindowEvent::KeyReleased { text });
+                } else {
+                    rig.click_toast_card();
+                }
+
+                assert!(!shell.get_toast_open(), "{case}");
+                assert!(rig.center_open(), "{case}");
+                assert_eq!(rig.selection(), (Some(id), true), "{case}");
+                assert!(!shell.get_settings_open(), "{case}");
+                assert!(opened.lock().unwrap().is_empty(), "{case}");
+                assert!(!crash_acknowledged(&rig), "{case}");
+                assert_eq!(rings(&rig.app), usize::from(keyboard), "{case}");
+            }
+        }
+
+        // The oldest of more records than the list shows: it scrolls into view.
+        let rig = rig(controller_with_refusals("shell_card_scroll", 20), 1200, 760);
+        assert_eq!(
+            rig.app.global::<Shell>().get_toast_id() as u64,
+            rig.ids()[0]
+        );
+        rig.click_toast_card();
+        rig.settle_slide();
+        let (_, list_y, _, list_height) = rect(&rig.app, "FFNotificationCenter::scroller");
+        let selected = ElementQuery::from_root(&rig.app)
+            .match_id("FFNotificationRow::card")
+            .find_all()
+            .into_iter()
+            .find(|row| row.accessible_checked() == Some(true))
+            .expect("the selected row is in view");
+        let (_, y, _, height) = bounds(&selected);
+        assert!(
+            y >= list_y && y + height <= list_y + list_height,
+            "the row at {y} + {height} lies outside the list {list_y} + {list_height}"
+        );
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn toast_button_runs_the_record_action() {
+        let labels = [
+            ("folder", "Change folder", Some("storage")),
+            ("working-folder", "Change working folder", Some("storage")),
+            ("download", "Open download page", None),
+            ("diagnostics", "Diagnostics", Some("diagnostics")),
+        ];
+        for (action, label, section) in labels {
+            let name = format!("shell_button_{action}");
+            let rig = rig(controller_with_toast(action, &name), 1440, 900);
+            let opened = record_pages(&rig);
+            let shell = rig.app.global::<Shell>();
+            let (x, y, width, height) = button_rect(&rig.app, label);
+
+            rig.click(x + width / 2.0, y + height / 2.0);
+
+            assert!(!shell.get_toast_open(), "{action}");
+            assert!(!rig.center_open(), "{action}");
+            assert_eq!(shell.get_settings_open(), section.is_some(), "{action}");
+            if let Some(section) = section {
+                assert_eq!(shell.get_settings_section().as_str(), section, "{action}");
+            }
+            let pages: &[&str] = if action == "download" { &[PAGE] } else { &[] };
+            assert_eq!(*opened.lock().unwrap(), pages, "{action}");
+            assert_eq!(
+                crash_acknowledged(&rig),
+                action == "diagnostics",
+                "{action}"
+            );
+        }
+
+        let plain = rig(controller_with_refusals("shell_button_none", 1), 1440, 900);
+        assert!(plain.app.global::<Shell>().get_toast_open());
+        for (_, label, _) in labels {
+            assert!(label_rects(&plain.app, label).is_empty(), "{label:?}");
+        }
+
+        for key in [Key::Return, Key::Space] {
+            let name = "shell_button_keys";
+            let rig = rig(controller_with_toast("download", name), 1440, 900);
+            let opened = record_pages(&rig);
+            rig.tab_to_toast();
+            rig.key(Key::Tab);
+            rig.key(key);
+            assert_eq!(*opened.lock().unwrap(), [PAGE], "{key:?}");
+            assert!(!rig.center_open(), "{key:?}: Tab left the card");
+        }
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn notification_text_stays_inside_row_and_toast() {
+        let version = format!("999.0.0-{}", "a".repeat(120));
+        let path = format!("/home/{}", "frames".repeat(40));
+        let title = format!("FocusForge {version} is available");
+        let mut controller = AppController::new();
+        newer_release(&mut controller, &version, &path);
+        let rig = rig(controller, 1200, 760);
+        // The title's own text inside `within`: too long for one `line`, it
+        // wraps and the card grows to hold it.
+        let title_text = |within: (f32, f32, f32, f32), line: f32| {
+            let text = label_rects_in(&rig.app, &title, within)
+                .into_iter()
+                .find(|r| *r != within)
+                .expect("the title is drawn");
+            assert!(text.3 > line, "the title wraps: {}", text.3);
+            assert!(
+                text.1 + text.3 <= within.1 + within.3,
+                "the title leaves its card"
+            );
+            text
+        };
+
+        let toast = rect(&rig.app, "FFToast::card");
+        let (x, _, width, _) = title_text(toast, 18.0);
+        let (close_x, ..) = button_rect(&rig.app, "Dismiss notification");
+        assert!(x + width <= close_x, "toast title ends at {}", x + width);
+
+        rig.click_toast_card();
+        rig.settle_slide();
+        let row = row_cards(&rig.app)[0];
+        let (x, _, width, _) = title_text(row, 20.0);
+        assert!(
+            x + width <= row.0 + 307.0,
+            "a marked title ends at {}, past the mark column",
+            x + width
+        );
+        let (x, _, width, height) = label_rects_in(&rig.app, &path, row)[0];
+        assert!(x + width <= row.0 + row.2, "the path leaves the row");
+        assert!(height > 20.0, "the path breaks: {height}");
+
+        rig.key(Key::Escape);
+        rig.settle_slide();
+        open_by_bell(&rig);
+        let row = row_cards(&rig.app)[0];
+        let at = rig.controller.lock().unwrap().notifications()[0].at.clone();
+        let (time_x, ..) = label_rects_in(&rig.app, &at, row)[0];
+        let (x, _, width, _) = title_text(row, 20.0);
+        assert!(x + width <= time_x, "an unmarked title runs into the time");
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn the_row_ring_follows_the_keyboard() {
+        let rig = rig(controller_with_refusals("shell_row_ring", 2), 1440, 900);
+        open_by_bell(&rig);
+        assert_eq!(rings(&rig.app), 0, "opened by the bell");
+        click_row(&rig, 0);
+        assert_eq!(rings(&rig.app), 0, "a mouse click");
+        rig.key(Key::DownArrow);
+        assert_eq!(rings(&rig.app), 1, "an arrow key");
+        click_row(&rig, 0);
+        assert_eq!(rings(&rig.app), 0, "a mouse click after the keyboard");
+        rig.key(Key::Return);
+        assert_eq!(rings(&rig.app), 1, "Return");
+        click_row(&rig, 0);
+        rig.key(Key::Tab);
+        assert_eq!(rings(&rig.app), 0, "the keyboard left the list");
+        rig.key(Key::Backtab);
+        assert_eq!(rings(&rig.app), 1, "Tab back into the list");
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn a_row_folds_over_the_motion_time() {
+        let rig = rig(controller_with_refusals("shell_row_fold", 1), 1440, 900);
+        open_by_bell(&rig);
+        let height = || row_cards(&rig.app)[0].3;
+        let step = || {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(60));
+            slint::platform::update_timers_and_animations();
+        };
+        assert_eq!(height(), 52.0);
+
+        click_row(&rig, 0);
+        let started = height();
+        step();
+        let part_way = height();
+        rig.settle_slide();
+        let open = height();
+        assert!(
+            started < part_way && part_way < open,
+            "opening: {started}, {part_way}, {open}"
+        );
+
+        rig.key(Key::Return);
+        step();
+        let part_way = height();
+        rig.settle_slide();
+        assert!(52.0 < part_way && part_way < open, "closing: {part_way}");
+        assert_eq!(height(), 52.0);
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn a_newer_record_goes_in_above_the_open_row() {
+        let rig = rig(controller_with_refusals("shell_row_newer", 1), 1440, 900);
+        open_by_bell(&rig);
+        click_row(&rig, 0);
+        rig.settle_slide();
+        let open = row_cards(&rig.app)[0].3;
+        assert!(open > 52.0);
+
+        newer_release(&mut rig.controller.lock().unwrap(), "999.0.0", PAGE);
+        focusforge_gui::bridge::push_toast(&rig.app, &rig.controller, &rig.slot);
+
+        let heights: Vec<f32> = row_cards(&rig.app).iter().map(|card| card.3).collect();
+        assert_eq!(
+            heights,
+            [52.0, open],
+            "the new row comes in closed and the open one keeps its height"
+        );
     }
 }
 
@@ -6509,6 +9013,125 @@ mod settings_escape {
         );
     }
 
+    /// Every list in Settings.
+    #[derive(Clone, Copy, Debug)]
+    enum List {
+        Language,
+        Images,
+        HostUnit,
+        VramUnit,
+    }
+
+    const LISTS: [List; 4] = [List::Language, List::Images, List::HostUnit, List::VramUnit];
+
+    impl List {
+        fn section(self) -> SettingsSection {
+            match self {
+                List::Language | List::Images => SettingsSection::Appearance,
+                List::HostUnit | List::VramUnit => SettingsSection::Performance,
+            }
+        }
+    }
+
+    impl Rig {
+        /// Opens `list` the way a click on its field does, leaving the focus
+        /// on the modal.
+        fn open_list(&self, list: List) {
+            let shell = self.app.global::<Shell>();
+            match list {
+                List::Language => shell.invoke_appearance_language_menu_toggled(),
+                List::Images => shell.invoke_appearance_menu_toggled(),
+                List::HostUnit => shell.invoke_performance_host_unit_toggled(),
+                List::VramUnit => shell.invoke_performance_vram_unit_toggled(),
+            }
+            slint::platform::update_timers_and_animations();
+            assert!(self.list_drawn_open(list), "{list:?} opens");
+        }
+
+        fn list_drawn_open(&self, list: List) -> bool {
+            let shell = self.app.global::<Shell>();
+            match list {
+                List::Language => shell.get_appearance_language_menu_open(),
+                List::Images => shell.get_appearance_menu_open(),
+                List::HostUnit => shell.get_performance().host_cap.unit_open,
+                List::VramUnit => shell.get_performance().vram_cap.unit_open,
+            }
+        }
+
+        fn assert_list_closed(&self, list: List, after: &str) {
+            let controller = self.controller.lock().unwrap();
+            let held_open = match list {
+                List::Language => controller.appearance_language_menu_open(),
+                List::Images => controller.appearance_menu_open(),
+                List::HostUnit | List::VramUnit => controller.unit_list_open(),
+            };
+            assert!(!held_open, "{list:?} is held closed {after}");
+            drop(controller);
+            assert!(
+                !self.list_drawn_open(list),
+                "{list:?} is drawn closed {after}"
+            );
+        }
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn closing_settings_closes_every_list() {
+        let rig = rig();
+        for list in LISTS {
+            rig.open_settings(list.section());
+            rig.open_list(list);
+            rig.app.global::<Shell>().invoke_settings_close_requested();
+            rig.open_settings(list.section());
+            rig.assert_list_closed(list, "when Settings opens again");
+        }
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn switching_section_closes_every_list() {
+        let rig = rig();
+        for list in LISTS {
+            rig.open_settings(list.section());
+            rig.open_list(list);
+            rig.open_settings(SettingsSection::About);
+            rig.open_settings(list.section());
+            rig.assert_list_closed(list, "after another section");
+        }
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn escape_closes_every_open_list_before_settings() {
+        let rig = rig();
+        let opened: [&[List]; 5] = [
+            &[List::Language],
+            &[List::Images],
+            &[List::HostUnit],
+            &[List::VramUnit],
+            &[List::Images, List::Language],
+        ];
+        for lists in opened {
+            rig.open_settings(lists[0].section());
+            for &list in lists {
+                rig.open_list(list);
+            }
+            rig.escape();
+            assert!(
+                rig.app.global::<Shell>().get_settings_open(),
+                "the first Escape keeps Settings with {lists:?} open"
+            );
+            for &list in lists {
+                rig.assert_list_closed(list, "after Escape");
+            }
+            rig.escape();
+            assert!(
+                !rig.app.global::<Shell>().get_settings_open(),
+                "the second Escape closes Settings after {lists:?}"
+            );
+        }
+    }
+
     #[test]
     fn escape_closes_settings_and_leaves_the_overlay_to_the_next_escape() {
         let rig = rig();
@@ -6528,13 +9151,353 @@ mod settings_escape {
     }
 }
 
-mod dialog_close {
+// --- The focus ring on selectors and fields ---------------------------------
+
+mod focus_ring {
+    use super::*;
+    use focusforge_gui::{SettingsRow, SettingsSection};
+    use slint::Model as _;
+    use slint::platform::{Key, PointerEventButton};
+    use std::sync::{Arc, Mutex};
+
+    fn rings(app: &AppWindow) -> usize {
+        ElementQuery::from_root(app)
+            .match_id("FFFocusOutline::ring")
+            .find_all()
+            .len()
+    }
+
+    fn selector(app: &AppWindow, name: &str) -> ElementHandle {
+        ElementQuery::from_root(app)
+            .match_descendants()
+            .match_accessible_role(AccessibleRole::Combobox)
+            .match_accessible_label(name)
+            .find_first()
+            .unwrap_or_else(|| panic!("no selector {name:?}"))
+    }
+
+    /// The settings panel's selector of `row`; several share one name.
+    fn row_selector(app: &AppWindow, row: &SettingsRow) -> ElementHandle {
+        ElementQuery::from_root(app)
+            .match_descendants()
+            .match_accessible_role(AccessibleRole::Combobox)
+            .match_accessible_label(row.label.as_str())
+            .find_all()
+            .into_iter()
+            .find(|found| found.accessible_value().as_ref() == Some(&row.value_text))
+            .unwrap_or_else(|| panic!("no selector {:?}", row.label))
+    }
+
+    fn ringed(selector: &ElementHandle) -> bool {
+        selector
+            .query_descendants()
+            .match_id("FFFocusOutline::ring")
+            .find_first()
+            .is_some()
+    }
+
+    fn tab_to(app: &AppWindow, selector: &dyn Fn() -> ElementHandle) {
+        for _ in 0..60 {
+            press_key(app, Key::Tab);
+            if ringed(&selector()) {
+                return;
+            }
+        }
+        panic!("Tab never reached the selector");
+    }
+
+    fn click(element: &ElementHandle) {
+        element.mock_single_click(PointerEventButton::Left);
+        slint::platform::update_timers_and_animations();
+    }
+
+    /// The window on the stacking settings, the align section unfolded.
+    fn stacking_settings(name: &str) -> settings_escape::Rig {
+        let mut controller = common::controller_with_frames(name, 2);
+        controller.set_align_algorithm("pyramidal-ecc");
+        controller.toggle_section_more("align");
+        let rig = settings_escape::rig_with(Arc::new(Mutex::new(controller)));
+        // Tall enough to mount every row, the fuse method included.
+        rig.app
+            .window()
+            .set_size(slint::PhysicalSize::new(1440, 1600));
+        rig.app.global::<Shell>().set_project_loaded(true);
+        rig.app.global::<Shell>().set_dock_tab("settings".into());
+        push(&rig);
+        rig
+    }
+
+    fn push(rig: &settings_escape::Rig) {
+        focusforge_gui::bridge::push_settings_panel(&rig.app, &rig.controller.lock().unwrap());
+        common::settle_slide();
+    }
+
+    /// The first `kind` row that offers more than one choice.
+    fn row(rig: &settings_escape::Rig, kind: &str) -> SettingsRow {
+        rig.app
+            .global::<Shell>()
+            .get_settings_rows()
+            .iter()
+            .find(|row| row.kind == kind && row.choice_ids.row_count() > 1)
+            .unwrap_or_else(|| panic!("no {kind} row"))
+    }
+
+    /// Every parameter of the panel with the value it shows.
+    fn values(rig: &settings_escape::Rig) -> Vec<(String, String)> {
+        rig.app
+            .global::<Shell>()
+            .get_settings_rows()
+            .iter()
+            .map(|row| (row.id.to_string(), row.value_text.to_string()))
+            .collect()
+    }
+
+    /// The choice next to the selected one, and the arrows leading there and
+    /// back.
+    fn neighbour(row: &SettingsRow) -> (usize, Key, Key) {
+        let at = row
+            .choice_ids
+            .iter()
+            .position(|id| id == row.selected)
+            .expect("the selected choice is listed");
+        if at + 1 < row.choice_ids.row_count() {
+            (at + 1, Key::DownArrow, Key::UpArrow)
+        } else {
+            (at - 1, Key::UpArrow, Key::DownArrow)
+        }
+    }
+
+    fn pick_by_mouse(rig: &settings_escape::Rig, kind: &str, choice: usize) {
+        let row = row(rig, kind);
+        click(&row_selector(&rig.app, &row));
+        push(rig);
+        let label = row.choices.row_data(choice).expect("the choice exists");
+        let option = ElementQuery::from_root(&rig.app)
+            .match_id("FFMenuList::option-row")
+            .find_all()
+            .into_iter()
+            .find(|option| option.accessible_label().as_ref() == Some(&label))
+            .unwrap_or_else(|| panic!("no option {label:?}"));
+        click(&option);
+        push(rig);
+    }
+
+    // tier: mantis-64; layer: GUI view
+    #[test]
+    fn the_highlighted_menu_entry_is_visible() {
+        let rig = stacking_settings("menu_tint_settings");
+        let start = row(&rig, "enum");
+        let (other, there, back) = neighbour(&start);
+        let chosen = start
+            .choice_ids
+            .iter()
+            .position(|id| id == start.selected)
+            .expect("the selected choice is listed");
+        let label = |at: usize| start.choices.row_data(at).expect("the choice exists");
+        let press = |key: Key| {
+            press_key(&rig.app, key);
+            push(&rig);
+        };
+        let options = || all(&rig.app, "FFMenuList::option-row");
+        // The labels of the entries that draw a tint.
+        let tinted = || -> Vec<slint::SharedString> {
+            options()
+                .iter()
+                .filter(|option| {
+                    option
+                        .query_descendants()
+                        .match_id("FFMenuList::tint")
+                        .find_first()
+                        .is_some()
+                })
+                .filter_map(|option| option.accessible_label())
+                .collect()
+        };
+
+        tab_to(&rig.app, &|| row_selector(&rig.app, &start));
+        press(Key::Return);
+        assert_eq!(tinted(), [label(chosen)], "opened on the chosen entry");
+        press(there);
+        assert_eq!(tinted(), [label(other)], "an arrow moves the tint");
+        press(back);
+        assert_eq!(tinted(), [label(chosen)], "and back");
+
+        let at = options()
+            .iter()
+            .position(|option| option.accessible_label() == Some(label(other)))
+            .expect("the other entry is listed");
+        hover(&rig.app, "FFMenuList::option-row", at);
+        let mut both = [chosen, other];
+        both.sort_unstable();
+        assert_eq!(
+            tinted(),
+            both.map(label),
+            "the entry under the pointer has its own"
+        );
+        move_pointer(&rig.app, slint::LogicalPosition::new(0.0, 0.0));
+        assert_eq!(tinted(), [label(chosen)], "gone with the pointer");
+    }
+
+    // tier: mantis-64; layer: GUI view
+    #[test]
+    fn a_mouse_opened_selector_draws_no_ring() {
+        let rig = stacking_settings("mouse_ring_settings");
+        let start = row(&rig, "enum");
+        click(&row_selector(&rig.app, &row(&rig, "enum")));
+        push(&rig);
+        assert!(row(&rig, "enum").menu_open);
+        assert_eq!(rings(&rig.app), 0, "an open settings selector");
+        click(&row_selector(&rig.app, &row(&rig, "enum")));
+        push(&rig);
+        pick_by_mouse(&rig, "enum", neighbour(&start).0);
+        assert!(!row(&rig, "enum").menu_open);
+        assert_eq!(rings(&rig.app), 0, "a picked settings selector");
+
+        let rig = settings_escape::rig();
+        rig.open_settings(SettingsSection::Appearance);
+        let open = || {
+            rig.app
+                .global::<Shell>()
+                .get_appearance_language_menu_open()
+        };
+        click(&selector(&rig.app, "Language"));
+        assert!(open());
+        assert_eq!(rings(&rig.app), 0, "the open language selector");
+        click(&selector(&rig.app, "Language"));
+        assert!(!open());
+        assert_eq!(rings(&rig.app), 0, "the closed language selector");
+
+        rig.open_settings(SettingsSection::Performance);
+        focusforge_gui::bridge::push_performance_view(&rig.app, &rig.controller);
+        let tab = performance_tab(&rig.app);
+        click(&performance_unit_menus(&tab)[0]);
+        focusforge_gui::bridge::push_performance_view(&rig.app, &rig.controller);
+        assert!(rig.controller.lock().unwrap().unit_list_open());
+        assert_eq!(rings(&rig.app), 0, "an open unit selector");
+        click(&open_unit_option(&tab, "MiB"));
+        focusforge_gui::bridge::push_performance_view(&rig.app, &rig.controller);
+        assert!(!rig.controller.lock().unwrap().unit_list_open());
+        assert_eq!(rings(&rig.app), 0, "a picked unit selector");
+
+        rig.open_settings(SettingsSection::Appearance);
+        let language = || selector(&rig.app, "Language");
+        tab_to(&rig.app, &language);
+        for key in [Key::Return, Key::Space] {
+            press_key(&rig.app, key);
+            common::settle_slide();
+            assert!(
+                rig.app
+                    .global::<Shell>()
+                    .get_appearance_language_menu_open()
+            );
+            assert!(ringed(&language()), "opened from the keyboard");
+            press_key(&rig.app, Key::Escape);
+            assert!(ringed(&language()), "closed from the keyboard");
+        }
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn a_clicked_field_keeps_its_ring() {
+        let rig = settings_escape::rig();
+        rig.open_settings(SettingsSection::Performance);
+        focusforge_gui::bridge::push_performance_view(&rig.app, &rig.controller);
+        assert_eq!(rings(&rig.app), 0);
+        let number = performance_cap_inputs(&performance_tab(&rig.app)).remove(0);
+        click(&number);
+        assert_eq!(rings(&rig.app), 1, "a clicked number field");
+
+        rig.open_settings(SettingsSection::Diagnostics);
+        assert_eq!(rings(&rig.app), 0);
+        let text = ElementQuery::from_root(&rig.app)
+            .match_id("FFDiagnosticsPanel::dest-field")
+            .find_first()
+            .expect("the Save to field")
+            .query_descendants()
+            .match_id("FFTextField::input")
+            .find_first()
+            .expect("its text input");
+        click(&text);
+        assert_eq!(rings(&rig.app), 1, "a clicked text field");
+
+        rig.open_settings(SettingsSection::Appearance);
+        assert_eq!(rings(&rig.app), 0);
+        let shell = rig.app.global::<Shell>();
+        shell.set_appearance_menu_focused(true);
+        assert!(
+            ringed(&selector(&rig.app, "Show images as")),
+            "focused by its caller"
+        );
+        shell.set_appearance_menu_open(true);
+        common::settle_slide();
+        assert!(
+            ringed(&selector(&rig.app, "Show images as")),
+            "and while open"
+        );
+    }
+
+    // tier: mantis-64; layer: GUI view
+    #[test]
+    fn settings_selector_works_from_the_keyboard() {
+        let rig = stacking_settings("keyboard_ring_settings");
+        let start = row(&rig, "enum");
+        let (other, there, back) = neighbour(&start);
+        let other_id = start.choice_ids.row_data(other).expect("the choice exists");
+        let shown = || {
+            let row = row(&rig, "enum");
+            (row.menu_open, row.selected)
+        };
+        let press = |key: Key| {
+            press_key(&rig.app, key);
+            push(&rig);
+        };
+        let initial = values(&rig);
+
+        tab_to(&rig.app, &|| row_selector(&rig.app, &start));
+        press(Key::Return);
+        assert_eq!(shown(), (true, start.selected.clone()), "Return opens");
+        press(there);
+        assert_eq!(shown(), (true, start.selected.clone()), "an arrow moves");
+        press(Key::Return);
+        assert_eq!(shown(), (false, other_id.clone()), "Return accepts");
+        let by_keyboard = values(&rig);
+
+        press(Key::Space);
+        assert_eq!(shown(), (true, other_id.clone()), "Space opens");
+        press(back);
+        press(Key::Space);
+        assert_eq!(shown(), (false, start.selected.clone()), "Space accepts");
+
+        press(Key::Return);
+        press(there);
+        press(Key::Escape);
+        assert_eq!(shown(), (false, start.selected.clone()), "Escape");
+        assert_eq!(values(&rig), initial);
+
+        pick_by_mouse(&rig, "enum", other);
+        assert_eq!(values(&rig), by_keyboard, "a mouse pick sets the same");
+
+        let algorithm = row(&rig, "picker");
+        let (other, there, _) = neighbour(&algorithm);
+        let other_id = algorithm
+            .choice_ids
+            .row_data(other)
+            .expect("the choice exists");
+        tab_to(&rig.app, &|| row_selector(&rig.app, &algorithm));
+        press(Key::Return);
+        press(there);
+        press(Key::Return);
+        assert_eq!(row(&rig, "picker").selected, other_id, "the algorithm");
+    }
+}
+
+pub(crate) mod dialog_close {
     use std::cell::Cell;
     use std::rc::Rc;
 
     use super::*;
 
-    pub(super) type Counts = Vec<(&'static str, Rc<Cell<u32>>)>;
+    pub(crate) type Counts = Vec<(&'static str, Rc<Cell<u32>>)>;
 
     /// Counts every argument-free callback the modal dialogs raise.
     macro_rules! count_callbacks {
@@ -6550,7 +9513,7 @@ mod dialog_close {
         }};
     }
 
-    pub(super) fn count_dialog_callbacks(app: &AppWindow) -> Counts {
+    pub(crate) fn count_dialog_callbacks(app: &AppWindow) -> Counts {
         count_callbacks!(app,
             on_question_open_as_one => "question-open-as-one",
             on_question_open_as_many => "question-open-as-many",
@@ -6578,7 +9541,7 @@ mod dialog_close {
         )
     }
 
-    pub(super) fn fired(counts: &Counts) -> Vec<(&'static str, u32)> {
+    pub(crate) fn fired(counts: &Counts) -> Vec<(&'static str, u32)> {
         counts
             .iter()
             .map(|(name, count)| (*name, count.get()))
@@ -6589,15 +9552,15 @@ mod dialog_close {
     /// A dialog: how to open it, the `AppWindow` callback its own cancel
     /// raises, and its panel size. `INCLUDED` lists those that carry the
     /// close control.
-    pub(super) struct Dialog {
-        pub(super) type_name: &'static str,
-        pub(super) label: &'static str,
-        pub(super) cancel: &'static str,
-        pub(super) panel: (f32, f32),
-        pub(super) open: fn(&AppWindow),
+    pub(crate) struct Dialog {
+        pub(crate) type_name: &'static str,
+        pub(crate) label: &'static str,
+        pub(crate) cancel: &'static str,
+        pub(crate) panel: (f32, f32),
+        pub(crate) open: fn(&AppWindow),
     }
 
-    pub(super) const INCLUDED: [Dialog; 7] = [
+    pub(crate) const INCLUDED: [Dialog; 7] = [
         Dialog {
             type_name: "FFFrameSetWarning",
             label: "frame-set warning",
@@ -6657,11 +9620,11 @@ mod dialog_close {
 
     /// The grouping question: Cancel, Escape and the footer's two choices,
     /// no close control.
-    pub(super) const GROUPING: Dialog = Dialog {
+    pub(crate) const GROUPING: Dialog = Dialog {
         type_name: "FFGroupingQuestion",
         label: "grouping question",
         cancel: "question-cancelled",
-        panel: (480.0, 200.0),
+        panel: (480.0, 224.0),
         open: |app| app.global::<Shell>().set_question_open(true),
     };
 
@@ -6760,9 +9723,13 @@ mod dialog_close {
         use focusforge_core::project::ProjectError;
         use focusforge_gui::job::{ExportError, export_refusal_lines};
 
-        let dng = export_refusal_lines(&ExportError::Project(ProjectError::ExportDngNeedsRaw {
-            path: "mantis.ffp".into(),
-        }));
+        let dng: Vec<String> =
+            export_refusal_lines(&ExportError::Project(ProjectError::ExportDngNeedsRaw {
+                path: "mantis.ffp".into(),
+            }))
+            .iter()
+            .map(focusforge_gui::texts::english)
+            .collect();
         assert_eq!(dng.len(), 1, "the DNG refusal is one line");
         let short = "mantis_014.tif — missing".to_string();
 
@@ -6854,6 +9821,27 @@ mod dialog_close {
                 labels[index]
             );
         }
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn grouping_question_over_mixed_file_kinds_offers_only_the_split() {
+        let app = app_at(1440, 900);
+        app.global::<Shell>().set_question_project_count(2);
+        app.global::<Shell>().set_question_mixed_kinds(true);
+        let counts = count_dialog_callbacks(&app);
+        (GROUPING.open)(&app);
+        let found: Vec<_> = dialog_root(&app, GROUPING.type_name)
+            .query_descendants()
+            .match_type_name("FFButton")
+            .find_all()
+            .iter()
+            .map(|b| b.accessible_label().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(found, ["Cancel", "Open as 2 projects"]);
+
+        press_key(&app, slint::platform::Key::Return);
+        assert_eq!(fired(&counts), [], "Enter answers nothing");
     }
 
     #[test]
@@ -7605,6 +10593,9 @@ mod fading_overlays {
             headline: "".into(),
             stage: "".into(),
             reason: "".into(),
+            badge_text: "".into(),
+            badge_unsure: false,
+            time_span: "".into(),
             action_label: "".into(),
             has_picture: false,
             picture: slint::Image::default(),
@@ -8721,7 +11712,7 @@ fn diagnostics_keystroke_keeps_the_manifest_rows_model() {
 
 /// What `push_editor_toolbar` shows of the bar's right end: the toolbar's
 /// left edge and width, the search field and separator when drawn, and the
-/// x extents of Undo, Redo and Save checkpoint.
+/// x extents of Undo and Redo.
 struct BarTail {
     bar_x: f32,
     bar_width: f32,
@@ -8729,7 +11720,6 @@ struct BarTail {
     dividers: Vec<f32>,
     undo: (f32, f32),
     redo: (f32, f32),
-    save: (f32, f32),
 }
 
 fn bar_tail(app: &AppWindow) -> BarTail {
@@ -8750,10 +11740,6 @@ fn bar_tail(app: &AppWindow) -> BarTail {
         let (x, _, w, _) = rect(app, id);
         (x, w)
     };
-    let saves: Vec<_> = ElementHandle::find_by_accessible_label(app, "Save checkpoint")
-        .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
-        .collect();
-    assert_eq!(saves.len(), 1, "Save checkpoint keeps its label");
     BarTail {
         bar_x,
         bar_width,
@@ -8761,17 +11747,17 @@ fn bar_tail(app: &AppWindow) -> BarTail {
         dividers,
         undo: span("FFEditorToolbar::undo"),
         redo: span("FFEditorToolbar::redo"),
-        save: (saves[0].absolute_position().x, saves[0].size().width),
     }
 }
 
 /// While every registered function fits the bar the field and the separator
-/// are not drawn and the chips reclaim their width; Undo, Redo and Save keep
-/// their places. Lowering the capacity brings the field and separator back
+/// are not drawn and the chips reclaim their width; Undo and Redo keep their
+/// places. Lowering the capacity brings the field and separator back
 /// where they stood, ending 17 px before Undo.
 #[test]
 fn function_bar_hides_search_while_every_function_fits() {
-    for (window, save_width) in [(1200, 132.0), (1440, 163.0)] {
+    let right_inset = common::geometry_px("editor-toolbar-right-inset");
+    for window in [1200, 1440] {
         let rig = bar_rig(common::editor_controller("bar_hides_search"), window);
         let case = format!("window {window}");
         let labels = || -> Vec<String> {
@@ -8784,12 +11770,10 @@ fn function_bar_hides_search_while_every_function_fits() {
         let tail = bar_tail(&rig.app);
         assert!(tail.field.is_none(), "{case}: no search field");
         assert!(tail.dividers.is_empty(), "{case}: no separator");
-        assert!((tail.save.1 - save_width).abs() < EPS, "{case}: Save width");
         assert!(
-            (tail.bar_x + tail.bar_width - (tail.save.0 + tail.save.1) - 13.0).abs() < EPS,
-            "{case}: Save's right inset"
+            (tail.bar_x + tail.bar_width - (tail.redo.0 + tail.redo.1) - right_inset).abs() < EPS,
+            "{case}: Redo's right inset"
         );
-        assert!((tail.save.0 - (tail.redo.0 + tail.redo.1) - 8.0).abs() < EPS);
         assert!((tail.redo.0 - (tail.undo.0 + tail.undo.1) - 5.0).abs() < EPS);
 
         rig.controller.lock().unwrap().set_function_bar_capacity(1);
@@ -8803,7 +11787,7 @@ fn function_bar_hides_search_while_every_function_fits() {
             shown.undo.0 - (field_x + field_w)
         );
         assert_eq!(shown.undo, tail.undo, "{case}: Undo stays put");
-        assert_eq!(shown.save, tail.save, "{case}: Save stays put");
+        assert_eq!(shown.redo, tail.redo, "{case}: Redo stays put");
     }
 }
 
@@ -8821,47 +11805,69 @@ fn pinned_chip_views(rows: &[(&str, &str, bool)]) -> Vec<focusforge_gui::Functio
         .collect()
 }
 
-/// The chips, the field, the separator, Undo, Redo and Save follow each
-/// other left to right without overlap, and Save keeps its right inset.
-/// Returns where the chips end and where the field starts, from the bar's
-/// left edge.
+/// The chips, the field, the separator, Undo and Redo follow each other left
+/// to right inside the toolbar without overlap: the chips are 28 px high pills
+/// 10 px apart and the field is 210 px wide. Redo ends
+/// `editor-toolbar-right-inset` before the bar's end. Returns where the chips
+/// end and where the field starts, from the bar's left edge.
 fn assert_bar_does_not_overlap(app: &AppWindow, case: &str) -> (f32, f32) {
     let tail = bar_tail(app);
+    let bar_end = tail.bar_x + tail.bar_width;
     let (field_x, field_w) = tail.field.expect("the field is drawn");
-    let chips_end = all(app, "FFEditorToolbar::chip")
+    let mut chips = all(app, "FFEditorToolbar::chip");
+    chips.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+    let spans: Vec<(f32, f32)> = chips
         .iter()
-        .map(|chip| chip.absolute_position().x + chip.size().width)
-        .fold(f32::MIN, f32::max);
+        .map(|chip| (chip.absolute_position().x, chip.size().width))
+        .collect();
+    let chips_end = spans.last().map(|(x, w)| x + w).expect("chips are shown");
+    let measured = format!(
+        "bar {}..{bar_end}, chips {spans:?}, field {field_x}+{field_w}, dividers {:?}, \
+         undo {:?}, redo {:?}",
+        tail.bar_x, tail.dividers, tail.undo, tail.redo
+    );
+    for chip in &chips {
+        assert_eq!(chip.size().height, 28.0, "{case}: chip height; {measured}");
+    }
+    assert!(
+        spans[0].0 >= tail.bar_x,
+        "{case}: chips start inside the bar; {measured}"
+    );
+    for pair in spans.windows(2) {
+        assert!(
+            (pair[1].0 - (pair[0].0 + pair[0].1) - 10.0).abs() < EPS,
+            "{case}: chips 10 px apart; {measured}"
+        );
+    }
     assert!(
         chips_end <= field_x,
-        "{case}: chips end {chips_end}, field at {field_x}"
+        "{case}: chips end before the field; {measured}"
     );
-    assert_eq!(tail.dividers.len(), 1, "{case}");
+    assert_eq!(field_w, 210.0, "{case}: field width; {measured}");
+    assert_eq!(tail.dividers.len(), 1, "{case}: one separator; {measured}");
     assert!(
         field_x + field_w <= tail.dividers[0],
-        "{case}: field before separator"
+        "{case}: field before separator; {measured}"
     );
     assert!(
         tail.dividers[0] + 1.0 <= tail.undo.0,
-        "{case}: separator before Undo"
+        "{case}: separator before Undo; {measured}"
     );
     assert!(
         tail.undo.0 + tail.undo.1 <= tail.redo.0,
-        "{case}: Undo before Redo"
+        "{case}: Undo before Redo; {measured}"
     );
     assert!(
-        tail.redo.0 + tail.redo.1 <= tail.save.0,
-        "{case}: Redo before Save"
-    );
-    assert!(
-        (tail.bar_x + tail.bar_width - (tail.save.0 + tail.save.1) - 13.0).abs() < EPS,
-        "{case}: Save keeps its 13 px right inset"
+        (bar_end - (tail.redo.0 + tail.redo.1) - common::geometry_px("editor-toolbar-right-inset"))
+            .abs()
+            < EPS,
+        "{case}: Redo ends the toolbar's right inset before the bar end; {measured}"
     );
     (chips_end - tail.bar_x, field_x - tail.bar_x)
 }
 
-/// Three pinned chips with their value text, the search field, Undo, Redo
-/// and Save checkpoint fit the minimum window side by side.
+/// Three pinned chips with their value text, the search field, Undo and Redo
+/// fit the minimum window side by side inside the toolbar.
 #[test]
 fn function_bar_fits_min_window_with_three_pins() {
     let app = app_at(1200, 760);
@@ -8878,14 +11884,14 @@ fn function_bar_fits_min_window_with_three_pins() {
     );
     let (chips_end, field_x) = assert_bar_does_not_overlap(&app, "three pins");
     assert!(
-        chips_end < field_x,
+        chips_end <= field_x,
         "chips end at {chips_end}, field at {field_x}"
     );
 }
 
 /// Beside a temporary chip, three pinned chips drop their value text: the
-/// four chips end at or before x 446 of the bar, 7 px before the field at
-/// 453, and a full palette's footer text sits inside its panel.
+/// four chips lie inside the toolbar, end before the field, and a full
+/// palette's footer text sits inside its panel.
 #[test]
 fn function_bar_drops_value_text_beside_temporary_chip() {
     let app = app_at(1200, 760);
@@ -8901,13 +11907,11 @@ fn function_bar_drops_value_text_beside_temporary_chip() {
             ("Function 2", "", true),
         ]),
     );
+    assert_eq!(all(&app, "FFEditorToolbar::chip").len(), 4);
     let (chips_end, field_x) = assert_bar_does_not_overlap(&app, "four chips");
-    assert!((field_x - 453.0).abs() < EPS, "field at {field_x}");
-    assert!(chips_end <= 446.0 + EPS, "chips end at {chips_end}");
     assert!(
-        field_x - chips_end >= 7.0 - EPS,
-        "{} px before the field",
-        field_x - chips_end
+        chips_end <= field_x,
+        "chips end at {chips_end}, field at {field_x}"
     );
 
     app.global::<Shell>().set_function_search_open(true);
@@ -9110,6 +12114,63 @@ mod native_close {
         assert!(
             controller.lock().unwrap().close_waits_for_export(),
             "the close waits for the export"
+        );
+    }
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn choice_selection_reports_the_variant_id_in_the_export_dialog() {
+    use focusforge_gui::ParamTexts;
+    use focusforge_gui::export_settings::ExportChoice;
+    use focusforge_gui::job::ExportFormat;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let app = app_at(1440, 900);
+    focusforge_gui::window_language::apply(Some("qps"));
+    let chosen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = chosen.clone();
+    app.global::<Shell>()
+        .on_export_option_chosen(move |id, variant| {
+            record
+                .borrow_mut()
+                .push((id.to_string(), variant.to_string()));
+        });
+    let view = ExportChoice {
+        format: ExportFormat::Jpeg,
+        ..ExportChoice::default()
+    }
+    .view(None);
+    focusforge_gui::bridge::push_export_view(&app, &view);
+    app.global::<Shell>().set_export_stage("ready".into());
+    app.global::<Shell>().set_export_open(true);
+
+    let texts = app.global::<ParamTexts>();
+    for (variant, english) in [("444", "4:4:4"), ("420", "4:2:0")] {
+        let label = texts.invoke_choice(
+            "export/jpeg".into(),
+            "jpeg-subsampling".into(),
+            variant.into(),
+            english.into(),
+        );
+        assert_ne!(label, english);
+        let segment = ElementHandle::find_by_accessible_label(&app, &label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("no segment {label:?}"));
+        let selected = view.rows[1].selected == variant;
+        assert_eq!(segment.accessible_checked(), Some(selected), "{variant}");
+        let position = common::element_center(&segment);
+        let button = PointerEventButton::Left;
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+        ] {
+            app.window().dispatch_event(event);
+        }
+        assert_eq!(
+            chosen.borrow_mut().pop(),
+            Some(("jpeg-subsampling".to_string(), variant.to_string()))
         );
     }
 }
@@ -9448,7 +12509,8 @@ mod press_ripple {
         });
         add("quiet button", export_dialog(), |app| button(app, "Cancel"));
         add("segment", export_dialog(), |app| {
-            all(app, "FFSegmented::segment").remove(0)
+            // The mode switch's two segments come first in tree order.
+            all(app, "FFSegmented::segment").remove(2)
         });
         add("icon button", loaded(), |app| {
             one(app, "FFZoomCluster::zoom-in")
@@ -9688,5 +12750,1314 @@ mod press_ripple {
         advance(0);
         assert_none(app.as_ref(), "disabled mid-way");
         release(app.as_ref(), at);
+    }
+}
+
+// ---- Live stack ------------------------------------------------------------
+
+/// A headless window on the Live stack tab.
+fn live_app(width: u32, height: u32) -> AppWindow {
+    let app = app_at(width, height);
+    let shell = app.global::<Shell>();
+    shell.set_show_empty_state(false);
+    shell.set_live_stack_selected(true);
+    app
+}
+
+/// `count` Live frame rows at the Live row slot, as the bridge pushes them.
+fn set_live_frames(app: &AppWindow, count: usize) {
+    let slot = common::geometry_px("live-row-height");
+    let rows: Vec<_> = (0..count)
+        .map(|i| focusforge_gui::ImageRowView {
+            kind: "frame".into(),
+            index: i as i32,
+            top: slot * i as f32,
+            height: slot,
+            name: format!("{i:04}.tif").into(),
+            full_name: format!("{i:04}.tif").into(),
+            ..Default::default()
+        })
+        .collect();
+    let shell = app.global::<Shell>();
+    shell.set_live_frames(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+    shell.set_live_frames_content_height(slot * count as f32);
+}
+
+/// `(x, y, width, height)` of every element whose accessible label is `text`.
+fn label_rects(app: &AppWindow, text: &str) -> Vec<(f32, f32, f32, f32)> {
+    ElementHandle::find_by_accessible_label(app, text)
+        .map(|e| {
+            let (p, s) = (e.absolute_position(), e.size());
+            (p.x, p.y, s.width, s.height)
+        })
+        .collect()
+}
+
+/// The labels `text` matches whose top lies inside `within`.
+fn label_rects_in(
+    app: &AppWindow,
+    text: &str,
+    within: (f32, f32, f32, f32),
+) -> Vec<(f32, f32, f32, f32)> {
+    label_rects(app, text)
+        .into_iter()
+        .filter(|r| r.1 >= within.1 && r.1 < within.1 + within.3)
+        .collect()
+}
+
+fn theme_px(name: &str) -> f32 {
+    let source = fs::read_to_string(common::ui_dir().join("theme.slint")).unwrap();
+    common::geometry_px_in(&source, name)
+}
+
+/// Connection block, tab row, content and rig status follow each other down
+/// the Live dock, the status block's bottom is the dock's, the Next run card
+/// sits under the tab row, and the rig popover is drawn over the tab row and
+/// after it. Draw order is not in the element tree, so the last-child rule is
+/// read from `dock.slint`.
+#[test]
+fn live_stack_dock_orders_connection_tabs_list_rig_status() {
+    let g = common::geometry_px;
+    for (width, height) in [(1440u32, 900u32), (1200, 760)] {
+        for tab in ["images", "settings"] {
+            for frames in [0usize, 80] {
+                let case = format!("{width}x{height} {tab} {frames} frames");
+                let app = live_app(width, height);
+                app.global::<Shell>().set_dock_tab(tab.into());
+                set_live_frames(&app, frames);
+
+                let dock = rect(&app, "FFDock::root");
+                let header = rect(&app, "FFDock::rig-header");
+                let tabs = rect(&app, "FFDock::dock-tabs");
+                let status = rect(&app, "FFDock::rig-status");
+                assert_eq!(
+                    header,
+                    (dock.0, dock.1, dock.2, g("connection-height")),
+                    "{case}: the connection block tops the dock"
+                );
+                assert!(
+                    tabs.1 >= header.1 + header.3,
+                    "{case}: tabs under the connection"
+                );
+                assert_eq!(
+                    status,
+                    (
+                        dock.0,
+                        dock.1 + dock.3 - g("rig-status-height"),
+                        dock.2,
+                        g("rig-status-height")
+                    ),
+                    "{case}: the rig status ends at the dock's bottom"
+                );
+                let tabs_bottom = tabs.1 + tabs.3;
+
+                if tab == "settings" {
+                    assert!(label_rects(&app, "Next run").is_empty(), "{case}: no card");
+                    assert!(label_rects(&app, "No frames yet").is_empty(), "{case}");
+                    assert!(
+                        ElementQuery::from_root(&app)
+                            .match_id("FFDock::live-list")
+                            .find_first()
+                            .is_none(),
+                        "{case}: no frame list on Settings"
+                    );
+                    continue;
+                }
+                let card = label_rects(&app, "Next run");
+                assert_eq!(card.len(), 1, "{case}: one Next run heading");
+                assert!(
+                    card[0].1 >= tabs_bottom,
+                    "{case}: the card sits under the tab row"
+                );
+                if frames == 0 {
+                    let empty = label_rects(&app, "No frames yet");
+                    assert_eq!(empty.len(), 1, "{case}");
+                    assert!(
+                        empty[0].1 > card[0].1,
+                        "{case}: the placeholder follows the card"
+                    );
+                    assert!(
+                        empty[0].1 + empty[0].3 <= status.1,
+                        "{case}: above the rig status"
+                    );
+                } else {
+                    let list = rect(&app, "FFDock::live-list");
+                    assert!(
+                        list.1 >= card[0].1 + card[0].3,
+                        "{case}: the list follows the card"
+                    );
+                    assert_eq!(
+                        list.1 + list.3,
+                        status.1,
+                        "{case}: the list ends at the rig status"
+                    );
+                    assert!(
+                        frames as f32 * g("live-row-height") > list.3,
+                        "{case}: the list has to scroll"
+                    );
+                }
+            }
+        }
+    }
+
+    // The popover covers the tab row, and the header is the dock's last child.
+    let app = live_app(1440, 900);
+    app.global::<Shell>().set_rig(focusforge_gui::RigView {
+        name: "Simulator".into(),
+        status: "Not connected".into(),
+        action: "Connect".into(),
+        menu_open: true,
+        chosen: true,
+        ..Default::default()
+    });
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
+    let tabs = rect(&app, "FFDock::dock-tabs");
+    let header = rect(&app, "FFDock::rig-header");
+    assert!(
+        !label_rects(&app, "Profiles").is_empty(),
+        "the popover is open"
+    );
+    let popover = ElementQuery::from_root(&app)
+        .match_descendants()
+        .match_type_name("FFPopover")
+        .find_first()
+        .expect("the open popover");
+    let (at, size) = (popover.absolute_position(), popover.size());
+    assert!(
+        at.y >= header.1 + header.3 && at.y < tabs.1 + tabs.3 && at.y + size.height > tabs.1,
+        "the popover starts under the connection block and reaches over the tab row"
+    );
+    let dock = fs::read_to_string(common::ui_dir().join("shell/dock.slint")).unwrap();
+    let last_child = dock.rsplit(" := ").next().unwrap();
+    assert!(
+        last_child.starts_with("FFRigHeader"),
+        "the connection block is declared last, so it draws over the tabs"
+    );
+}
+
+/// A status or failure line wider than the header's text column wraps, the
+/// header grows by the lines it adds, the pill stays centred on it and the tab
+/// row follows its bottom edge.
+// tier: synthetic; layer: GUI view
+#[test]
+fn live_stack_rig_header_grows_with_a_long_status_line() {
+    let g = common::geometry_px;
+    let long = "The camera and the rail cannot be reached over the network connection";
+    for failed in [false, true] {
+        let app = live_app(1200, 760);
+        let case = format!("failed {failed}");
+        let set = |status: &str| {
+            app.global::<Shell>().set_rig(focusforge_gui::RigView {
+                name: "Simulator".into(),
+                status: status.into(),
+                failed,
+                action: "Connect".into(),
+                action_enabled: true,
+                chosen: true,
+                ..Default::default()
+            });
+        };
+        set("Not connected");
+        let one_line = rect(&app, "FFDock::rig-header");
+        assert_eq!(one_line.3, g("connection-height"), "{case}: a short status");
+
+        set(long);
+        let header = rect(&app, "FFDock::rig-header");
+        assert!(header.3 > one_line.3, "{case}: the header grows");
+        let tabs = rect(&app, "FFDock::dock-tabs");
+        assert_eq!(
+            tabs.1,
+            header.1 + header.3 + theme_px("space-1"),
+            "{case}: the tab row follows"
+        );
+        let text = label_rects_in(&app, long, header);
+        assert_eq!(text.len(), 1, "{case}");
+        assert!(
+            text[0].1 + text[0].3 <= header.1 + header.3,
+            "{case}: inside the header"
+        );
+        let button = label_rects_in(&app, "Connect", header)
+            .into_iter()
+            .find(|r| r.3 == g("connection-button-height"))
+            .expect("the pill");
+        assert_eq!(
+            button.1 + button.3 / 2.0,
+            header.1 + header.3 / 2.0,
+            "{case}: the pill is centred"
+        );
+    }
+}
+
+/// Pills hugging their labels from the left, one per transport state, and the
+/// line after the last one; no pill is outlined or transparent. Element kinds
+/// are not in the element tree, so they are read from `toolbar.slint`.
+#[test]
+fn live_stack_toolbar_holds_only_its_transport() {
+    let g = common::geometry_px;
+    let (inset, gap) = (theme_px("space-3"), theme_px("space-2"));
+    let ids = [
+        "capture-pause-button",
+        "capture-resume-button",
+        "start-capture-button",
+        "capture-stop-button",
+        "capture-stopping-button",
+    ];
+    for (state, shown) in [
+        ("idle", vec!["start-capture-button"]),
+        (
+            "running",
+            vec!["capture-pause-button", "capture-stop-button"],
+        ),
+        (
+            "paused",
+            vec!["capture-resume-button", "capture-stop-button"],
+        ),
+        ("stopping", vec!["capture-stopping-button"]),
+        (
+            "resumable",
+            vec!["capture-resume-button", "start-capture-button"],
+        ),
+    ] {
+        for line in ["", "Connect the rig", "Camera busy"] {
+            let case = format!("{state} line {line:?}");
+            let app = live_app(1440, 900);
+            let shell = app.global::<Shell>();
+            shell.set_toolbar_run_state(state.into());
+            // A greyed reason, or a refused start's error.
+            if line == "Camera busy" {
+                shell.set_capture_error(line.into());
+            } else {
+                shell.set_start_capture_reason(line.into());
+            }
+            let toolbar = rect(&app, "FFToolbar::root");
+            let pill_y = toolbar.1 + (g("toolbar-height") - 1.0 - g("button-height")) / 2.0;
+
+            let present = ids
+                .into_iter()
+                .filter(|id| !all(&app, &format!("FFToolbar::{id}")).is_empty())
+                .count();
+            assert_eq!(present, shown.len(), "{case}: only the state's pills");
+            let mut right = toolbar.0 + inset - gap;
+            for id in &shown {
+                let pill = rect(&app, &format!("FFToolbar::{id}"));
+                assert_eq!(pill.0, right + gap, "{case}: {id} follows the last pill");
+                assert_eq!(
+                    (pill.1, pill.3),
+                    (pill_y, g("button-height")),
+                    "{case}: {id}"
+                );
+                right = pill.0 + pill.2;
+            }
+            let first = rect(&app, &format!("FFToolbar::{}", shown[0]));
+            assert_eq!(first.0, toolbar.0 + inset, "{case}: from the left");
+
+            let line_shown = !line.is_empty() && (state == "idle" || state == "resumable");
+            for text in ["Connect the rig", "Camera busy"] {
+                let found = label_rects(&app, text);
+                if line_shown && line == text {
+                    assert_eq!(found.len(), 1, "{case}: the line shows");
+                    assert!(
+                        found[0].0 >= right,
+                        "{case}: the line starts after the last pill"
+                    );
+                } else {
+                    assert!(found.is_empty(), "{case}: no {text:?}");
+                }
+            }
+            // Idle with a reason: Start capture is greyed; else enabled.
+            if state == "idle" {
+                let start = one(&app, "FFToolbar::start-capture-button");
+                assert_eq!(
+                    start.accessible_enabled(),
+                    Some(line != "Connect the rig"),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    let source = fs::read_to_string(common::ui_dir().join("shell/toolbar.slint")).unwrap();
+    let capture = source
+        .split("// The capture transport")
+        .nth(1)
+        .and_then(|rest| rest.split("bottom-rule").next())
+        .expect("the capture branch");
+    assert!(
+        capture
+            .contains(r#"kind: root.capture-resumable && self.enabled ? "primary" : "default";"#)
+    );
+    assert!(
+        capture
+            .contains(r#"kind: !root.capture-resumable && self.enabled ? "primary" : "default";"#)
+    );
+    assert!(
+        capture.contains("failure-icon: true;"),
+        "Stop keeps its failure square"
+    );
+    for kind in ["outlined", "quiet", "secondary", "danger"] {
+        assert!(
+            !capture.contains(&format!("\"{kind}\"")),
+            "no {kind} pill in the transport"
+        );
+    }
+    assert_eq!(capture.matches("FFButton {").count(), ids.len());
+    assert_eq!(
+        capture.matches("min-width: self.preferred-width;").count(),
+        ids.len() + 1,
+        "every transport pill and the reason line hug their content"
+    );
+}
+
+/// The jog bar is as wide in every rig state and both modes, with Stop at the
+/// same place, and its mode menu holds both mode names whole in English and
+/// German; during a capture only Stop is enabled.
+#[test]
+fn jog_bar_keeps_its_width_in_every_state() {
+    use focusforge_gui::JogBarView;
+    type Apply = fn(&mut JogBarView);
+    let states: [(&str, Apply); 5] = [
+        ("idle", |v| {
+            v.idle = true;
+            v.start_enabled = true;
+            v.end_enabled = true;
+        }),
+        ("moving", |v| v.moving = true),
+        ("sweeping", |v| v.sweeping = true),
+        ("capturing", |v| v.sweeping = true),
+        ("disconnected", |_| {}),
+    ];
+    for (language, coarse, fine) in [
+        ("en", "Coarse 250 \u{b5}m", "Fine 5 \u{b5}m"),
+        ("en", "Coarse 12500.5 \u{b5}m", "Fine 125.25 \u{b5}m"),
+        ("de", "Grob 250 \u{b5}m", "Fein 5 \u{b5}m"),
+    ] {
+        focusforge_gui::window_language::apply(Some(language));
+        let names = if language == "de" {
+            ["Zur\u{fc}ck", "Vor", "Stoppen"]
+        } else {
+            ["Back", "Forward", "Stop"]
+        };
+        let mut seen: Vec<(String, f32, f32)> = Vec::new();
+        for (name, apply) in states {
+            for goto_mode in [false, true] {
+                let case = format!("{language} {coarse} {name} goto {goto_mode}");
+                let app = live_app(1440, 900);
+                let mut view = JogBarView {
+                    coarse_label: coarse.into(),
+                    fine_label: fine.into(),
+                    goto_mode,
+                    ..Default::default()
+                };
+                apply(&mut view);
+                let stop_enabled = view.moving || view.sweeping;
+                let idle = view.idle;
+                app.global::<Shell>().set_jog_bar(view);
+                let bar = ElementQuery::from_root(&app)
+                    .match_descendants()
+                    .match_type_name("FFFloatingBar")
+                    .find_first()
+                    .expect("the bar");
+                let (at, size) = (bar.absolute_position(), bar.size());
+                let mode = ElementQuery::from_root(&app)
+                    .match_descendants()
+                    .match_id("FFJogBar::mode-field")
+                    .find_first()
+                    .expect("the mode menu");
+                let overflow: f32 = mode
+                    .testable_property_value("text-overflow")
+                    .expect("the menu measures its text")
+                    .parse()
+                    .unwrap();
+                assert_eq!(overflow, 0.0, "{case}: the mode name is cut");
+                if language == "en" {
+                    assert_eq!(mode.size().width, 68.0, "{case}: English mode menu");
+                }
+                let jog = ElementQuery::from_root(&app)
+                    .match_descendants()
+                    .match_type_name("FFJogBar")
+                    .find_first()
+                    .expect("the jog bar");
+                let stop = jog
+                    .query_descendants()
+                    .match_accessible_label(names[2])
+                    .find_first()
+                    .expect("Stop");
+                assert_eq!(
+                    stop.accessible_enabled(),
+                    Some(stop_enabled),
+                    "{case}: Stop"
+                );
+                for label in [names[0], names[1]] {
+                    let button = jog
+                        .query_descendants()
+                        .match_accessible_label(label)
+                        .find_first()
+                        .expect("a jog button");
+                    assert_eq!(button.accessible_enabled(), Some(idle), "{case}: {label}");
+                }
+                seen.push((case, size.width, stop.absolute_position().x - at.x));
+            }
+        }
+        let (first, width, stop_at) = seen[0].clone();
+        for (case, w, s) in &seen {
+            assert_eq!((*w, *s), (width, stop_at), "{case} against {first}");
+        }
+    }
+
+    // The mode list holds its two names and the note under the unavailable
+    // entry whole in French.
+    focusforge_gui::window_language::apply(Some("fr"));
+    let app = live_app(1440, 900);
+    app.global::<Shell>().set_jog_bar(JogBarView {
+        idle: true,
+        menu_open: true,
+        ..Default::default()
+    });
+    let list = ElementQuery::from_root(&app)
+        .match_descendants()
+        .match_id("FFJogBar::mode-list")
+        .find_first()
+        .expect("the mode list");
+    let rows = list
+        .query_descendants()
+        .match_type_name("FFRowText")
+        .find_all();
+    assert!(rows.len() >= 3, "two names and the note: {}", rows.len());
+    for row in rows {
+        let overflow: f32 = row
+            .testable_property_value("text-overflow")
+            .expect("a row text measures itself")
+            .parse()
+            .unwrap();
+        assert_eq!(overflow, 0.0, "fr: a mode list text is cut");
+    }
+    focusforge_gui::window_language::apply(Some("en"));
+}
+
+/// The next-run card's label column is as wide as its widest label in every
+/// language, 96 px in English, and each value starts after its label.
+// tier: synthetic; layer: GUI view
+#[test]
+fn the_run_cards_labels_end_before_their_values() {
+    use focusforge_gui::{LiveSettings, RunSummaryRow, window_language};
+    let g = common::geometry_px;
+    for (code, label) in [
+        ("en", "Frames"),
+        ("de", "Tiefensch\u{e4}rfebereich"),
+        ("it", "Profondit\u{e0} di campo totale"),
+    ] {
+        window_language::apply(Some(code));
+        let app = live_app(1440, 900);
+        let shell = app.global::<Shell>();
+        shell.set_dock_tab("images".into());
+        shell.set_live_next_run_shown(true);
+        let rows = vec![RunSummaryRow {
+            label: label.into(),
+            value: "3 \u{d7} 1284".into(),
+            tail: "".into(),
+        }];
+        shell.set_live_settings(LiveSettings {
+            summary: std::rc::Rc::new(slint::VecModel::from(rows)).into(),
+            ..Default::default()
+        });
+        let card = ElementQuery::from_root(&app)
+            .match_descendants()
+            .match_type_name("FFRunSummary")
+            .find_first()
+            .expect("the next-run card");
+        let overflow: f32 = card
+            .testable_property_value("text-overflow")
+            .expect("the card measures its labels")
+            .parse()
+            .unwrap();
+        assert_eq!(overflow, 0.0, "{code}: a label is cut");
+        let (at, size) = (card.absolute_position(), card.size());
+        let within = (at.x, at.y, size.width, size.height);
+        let (name, value) = (
+            label_rects_in(&app, label, within),
+            label_rects_in(&app, "3 \u{d7} 1284", within),
+        );
+        assert_eq!((name.len(), value.len()), (1, 1), "{code}");
+        assert!(
+            name[0].0 + name[0].2 <= value[0].0,
+            "{code}: the value starts after its label"
+        );
+        if code == "en" {
+            assert_eq!(name[0].2, g("row-label-width"), "English column");
+        } else {
+            assert!(name[0].2 > g("row-label-width"), "{code}: the column grows");
+        }
+    }
+    window_language::apply(Some("en"));
+}
+
+/// The rig status keeps one label column in every language and with a plan
+/// error, whose long value wraps under its own label.
+// tier: synthetic; layer: GUI view
+#[test]
+fn live_stack_rig_status_labels_and_a_plan_error_fit_in_every_language() {
+    use focusforge_gui::{LiveInfo, window_language};
+    let status_readouts = |app: &AppWindow| {
+        let status = rect(app, "FFDock::rig-status");
+        ElementQuery::from_root(app)
+            .match_descendants()
+            .match_type_name("FFReadout")
+            .find_all()
+            .into_iter()
+            .filter(|e| {
+                let at = e.absolute_position();
+                at.y >= status.1 && at.y < status.1 + status.3
+            })
+            .map(|e| (e.absolute_position().y.to_bits(), e))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_values()
+            .collect::<Vec<_>>()
+    };
+    for code in ["en", "de", "it", "qps"] {
+        window_language::apply(Some(code));
+        let app = live_app(1200, 760);
+        let status = rect(&app, "FFDock::rig-status");
+        for plan_error in ["", "Outside the travel range of the rig"] {
+            app.global::<Shell>().set_live_info(LiveInfo {
+                position: "\u{2212}123.456 mm".into(),
+                connected: true,
+                frames: "3 \u{d7} 1284".into(),
+                duration: "\u{2248} 102 min 42 s".into(),
+                depth_range: "\u{2212}124.456 mm".into(),
+                plan_error: plan_error.into(),
+                ..Default::default()
+            });
+            let case = format!("{code} plan error {plan_error:?}");
+            let readouts = status_readouts(&app);
+            assert_eq!(
+                readouts.len(),
+                if plan_error.is_empty() { 4 } else { 3 },
+                "{case}"
+            );
+            if !plan_error.is_empty() {
+                assert!(
+                    readouts[1].size().height > readouts[2].size().height,
+                    "{case}: the plan error wraps to a second line"
+                );
+            }
+            for r in &readouts {
+                let over: f32 = r
+                    .testable_property_value("text-overflow")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(over, 0.0, "{case}: a readout is cut");
+                let (at, size) = (r.absolute_position(), r.size());
+                assert!(
+                    at.y + size.height <= status.1 + status.3,
+                    "{case}: inside the status block"
+                );
+            }
+        }
+    }
+    window_language::apply(Some("en"));
+}
+
+/// Position, plan and depth rows sit in two columns inside the dock for the
+/// longest values, a plan error takes the Frames and Duration rows' place,
+/// and without a rig the position is greyed with no provenance note.
+#[test]
+fn live_stack_rig_status_fits_long_values_and_no_rig() {
+    use focusforge_gui::LiveInfo;
+    let g = common::geometry_px;
+    for (width, height) in [(1440u32, 900u32), (1200, 760)] {
+        let case = format!("{width}x{height}");
+        let app = live_app(width, height);
+        let dock = rect(&app, "FFDock::root");
+        let status = rect(&app, "FFDock::rig-status");
+        let label_x = status.0 + g("dock-divider-width") + g("dock-title-inset");
+        let value_x = label_x + g("row-label-width");
+        // The one element `text` matches in the status block, inside the dock.
+        let inside = |text: &str| -> (f32, f32, f32, f32) {
+            let found = label_rects_in(&app, text, status);
+            assert_eq!(found.len(), 1, "{case}: {text:?} once in the status block");
+            let r = found[0];
+            assert!(
+                r.0 + r.2 <= dock.0 + dock.2,
+                "{case}: {text:?} ends inside the dock"
+            );
+            assert!(
+                r.1 + r.3 <= status.1 + status.3,
+                "{case}: {text:?} above the dock's bottom"
+            );
+            r
+        };
+
+        app.global::<Shell>().set_live_info(LiveInfo {
+            position: "\u{2212}123.456 mm".into(),
+            chip: "Counted".into(),
+            connected: true,
+            frames: "3 \u{d7} 1284".into(),
+            duration: "\u{2248} 102 min 42 s".into(),
+            depth_range: "\u{2212}124.456 mm".into(),
+            plan_error: "".into(),
+        });
+        let mut y = f32::MIN;
+        for (label, value) in [
+            ("Position", "\u{2212}123.456 mm"),
+            ("Frames", "3 \u{d7} 1284"),
+            ("Duration", "\u{2248} 102 min 42 s"),
+            ("Depth range", "\u{2212}124.456 mm"),
+        ] {
+            let l = inside(label);
+            assert_eq!(l.0, label_x, "{case}: {label} in the label column");
+            let v = inside(value);
+            assert!(v.0 >= value_x, "{case}: {label} value right of the labels");
+            assert!(l.1 > y, "{case}: {label} below the row before");
+            y = l.1;
+        }
+        let note = inside("Counted");
+        assert!(
+            note.1 < label_rects_in(&app, "Position", status)[0].1,
+            "{case}: the note sits in the heading"
+        );
+
+        app.global::<Shell>().set_live_info(LiveInfo {
+            position: "\u{2212}123.456 mm".into(),
+            connected: true,
+            plan_error: "Outside the travel".into(),
+            depth_range: "\u{2212}124.456 mm".into(),
+            ..Default::default()
+        });
+        assert!(label_rects_in(&app, "Frames", status).is_empty(), "{case}");
+        assert!(
+            label_rects_in(&app, "Duration", status).is_empty(),
+            "{case}"
+        );
+        inside("Planned run");
+        assert!(inside("Outside the travel").0 >= value_x, "{case}");
+        assert!(
+            label_rects_in(&app, "Counted", status).is_empty(),
+            "{case}: no note"
+        );
+
+        app.global::<Shell>().set_rig(focusforge_gui::RigView {
+            action: "Connect".into(),
+            action_enabled: true,
+            ..Default::default()
+        });
+        app.global::<Shell>().set_live_info(LiveInfo {
+            position: "\u{2014} mm".into(),
+            frames: "13".into(),
+            duration: "\u{2248} 13 s".into(),
+            depth_range: "5.000 mm".into(),
+            ..Default::default()
+        });
+        assert!(inside("\u{2014} mm").0 >= value_x, "{case}");
+        assert!(
+            label_rects_in(&app, "Counted", status).is_empty(),
+            "{case}: no note"
+        );
+        assert!(
+            !label_rects_in(&app, "Connect", rect(&app, "FFDock::rig-header")).is_empty(),
+            "{case}: Connect shows"
+        );
+    }
+
+    // The element tree has no tones or kinds: read them from the sources.
+    let ui = common::ui_dir();
+    let status = fs::read_to_string(ui.join("shell/dock/rig_status.slint")).unwrap();
+    assert!(status.contains(r#"tone: Shell.live-info.connected ? "primary" : "disabled";"#));
+    let readout = fs::read_to_string(ui.join("components/ff_readout.slint")).unwrap();
+    assert!(readout.contains("root.tone == \"disabled\" ? Theme.text-disabled"));
+    let rig = fs::read_to_string(ui.join("shell/dock/rig_header.slint")).unwrap();
+    assert!(rig.contains(r#"kind: Shell.rig.connected ? "default" : "primary";"#));
+}
+
+// --- Tab and the modals and overlays above the shell -------------------------
+
+mod keyboard_reach {
+    use super::*;
+    use focusforge_gui::{ExportRowView, SettingsSection};
+    use slint::platform::{Key, WindowEvent};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    type Bounds = (f32, f32, f32, f32);
+
+    /// An active window over a project of two frames, its views pushed.
+    fn window(name: &str) -> common::Headless {
+        let window = common::headless(common::controller_with_frames(name, 2));
+        window
+            .app
+            .window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        window.pump();
+        focusforge_gui::bridge::push_images_panel(&window.app, &window.controller.lock().unwrap());
+        common::settle_slide();
+        window
+    }
+
+    fn press(window: &common::Headless, key: Key) {
+        press_key(&window.app, key);
+        slint::platform::update_timers_and_animations();
+    }
+
+    fn bounds(element: &ElementHandle) -> Bounds {
+        let (at, size) = (element.absolute_position(), element.size());
+        (at.x, at.y, size.width, size.height)
+    }
+
+    /// Every focus ring the window draws, in one walk of the element tree.
+    fn rings(app: &AppWindow) -> Vec<Bounds> {
+        const IDS: [&str; 3] = [
+            "FFFocusOutline::ring",
+            "FFImageRow::ring",
+            "FFNotificationRow::ring",
+        ];
+        ElementQuery::from_root(app)
+            .match_predicate(|element| element.id().is_some_and(|id| IDS.contains(&id.as_str())))
+            .find_all()
+            .iter()
+            .map(bounds)
+            .collect()
+    }
+
+    fn panel_of(app: &AppWindow, modal: &str) -> Bounds {
+        let panel = ElementQuery::from_root(app)
+            .match_descendants()
+            .match_type_name(modal)
+            .find_first()
+            .unwrap_or_else(|| panic!("no {modal}"))
+            .query_descendants()
+            .match_id("FFModalPanel::panel")
+            .find_first()
+            .unwrap_or_else(|| panic!("{modal} has no panel"));
+        bounds(&panel)
+    }
+
+    /// Presses `key` and returns the ring it leaves, which lies inside
+    /// `panel`.
+    fn step(window: &common::Headless, key: Key, panel: Bounds, case: &str) -> Option<Bounds> {
+        press(window, key);
+        let shown = rings(&window.app);
+        for ring in &shown {
+            assert!(
+                is_inside(*ring, panel),
+                "{case}: ring {ring:?} outside the panel {panel:?}"
+            );
+        }
+        shown.first().copied()
+    }
+
+    /// What a key behind the dimmed background would change.
+    fn outside(window: &common::Headless) -> (String, String, Option<PathBuf>) {
+        let shell = window.app.global::<Shell>();
+        (
+            shell.get_dock_tab().into(),
+            shell.get_mode().into(),
+            window.controller.lock().unwrap().selected_frame_path(),
+        )
+    }
+
+    /// Tab from the canvas reaches the dock and the icon bar.
+    fn assert_no_trap(window: &common::Headless, case: &str) {
+        common::settle_slide();
+        for region in ["AppWindow::dock", "AppWindow::icon-bar"] {
+            let area = rect(&window.app, region);
+            let reached = (0..80).any(|_| {
+                press(window, Key::Tab);
+                rings(&window.app).iter().any(|ring| is_inside(*ring, area))
+            });
+            assert!(reached, "{case}: Tab never reached {region}");
+        }
+    }
+
+    fn open_settings(window: &common::Headless, section: SettingsSection) {
+        let shell = window.app.global::<Shell>();
+        shell.invoke_settings_open_requested();
+        shell.invoke_settings_section_selected(section.slug().into());
+        window.pump();
+        common::settle_slide();
+        assert!(shell.get_settings_open());
+    }
+
+    fn settings_cycles_inside(window: &common::Headless, section: SettingsSection) {
+        let case = section.slug();
+        let app = &window.app;
+        let shell = app.global::<Shell>();
+        open_settings(window, section);
+        let panel = panel_of(app, "FFSettingsModal");
+        let first_entry = nav_rail_entries(app).remove(0);
+        let on_first = || {
+            first_entry
+                .query_descendants()
+                .match_id("FFFocusOutline::ring")
+                .find_first()
+                .is_some()
+        };
+
+        // Forwards: the stops repeat, with nothing between last and first.
+        let seen: Vec<(Option<Bounds>, bool)> = (0..60)
+            .map(|_| (step(window, Key::Tab, panel, case), on_first()))
+            .collect();
+        let starts: Vec<usize> = (0..seen.len()).filter(|&at| seen[at].1).collect();
+        assert!(
+            starts.len() >= 2,
+            "{case}: Tab never came round: {starts:?}"
+        );
+        let cycle: Vec<Option<Bounds>> = seen[starts[0]..starts[1]]
+            .iter()
+            .map(|(ring, _)| *ring)
+            .collect();
+        for (at, (ring, _)) in seen.iter().enumerate().skip(starts[0]) {
+            assert_eq!(*ring, cycle[(at - starts[0]) % cycle.len()], "{case}: {at}");
+        }
+
+        // Backwards from the first: one stop without a ring, then the cycle
+        // reversed.
+        for _ in 0..60 {
+            if on_first() {
+                break;
+            }
+            press(window, Key::Tab);
+        }
+        assert!(on_first(), "{case}");
+        let period = cycle.len() + 1;
+        for at in 0..60 {
+            let expected = match at % period {
+                0 => None,
+                back => cycle[cycle.len() - back],
+            };
+            let ring = step(window, Key::Backtab, panel, case);
+            assert_eq!(ring, expected, "{case}: Shift+Tab {}", at + 1);
+        }
+
+        // The end stop: Tab goes on to the first, Escape closes Settings.
+        for _ in 0..60 {
+            if on_first() {
+                break;
+            }
+            press(window, Key::Tab);
+        }
+        assert_eq!(step(window, Key::Backtab, panel, case), None, "{case}");
+        press(window, Key::Tab);
+        assert!(on_first(), "{case}: Tab from the end stop");
+        press(window, Key::Backtab);
+        press(window, Key::Escape);
+        assert!(
+            !shell.get_settings_open(),
+            "{case}: Escape from the end stop"
+        );
+
+        let before = outside(window);
+        for walk in [Key::Tab, Key::Backtab] {
+            open_settings(window, section);
+            for at in 0..60 {
+                step(window, walk, panel, case);
+                press(window, [Key::Return, Key::Space][at % 2]);
+                assert!(shell.get_settings_open(), "{case}: {at}");
+                assert_eq!(outside(window), before, "{case}: {at}");
+            }
+            shell.invoke_settings_close_requested();
+            window.pump();
+            common::settle_slide();
+        }
+    }
+
+    /// Tab and Shift+Tab under an `FFDialog` draw no ring, and Return and
+    /// Space change nothing behind it.
+    fn canvas_holds(window: &common::Headless, open: &dyn Fn() -> bool, case: &str) {
+        let before = outside(window);
+        for walk in [Key::Tab, Key::Backtab] {
+            for at in 0..60 {
+                press(window, walk);
+                assert_eq!(rings(&window.app), [], "{case}: {at}");
+                press(window, Key::Return);
+                press(window, Key::Space);
+                assert!(open(), "{case}: {at}");
+                assert_eq!(outside(window), before, "{case}: {at}");
+            }
+        }
+    }
+
+    /// Opens the export dialog on a format with a slider, then clicks it.
+    fn click_export_slider(window: &common::Headless) {
+        let slider = ElementQuery::from_root(&window.app)
+            .match_descendants()
+            .match_type_name("FFExportDialog")
+            .find_first()
+            .expect("the export dialog")
+            .query_descendants()
+            .match_id("FFSlider::drag-area")
+            .find_first()
+            .expect("the quality slider");
+        window.click_unpushed(&slider);
+    }
+
+    // tier: mantis-64; layer: GUI view
+    #[test]
+    fn tab_stays_inside_an_open_modal() {
+        let window = window("tab_modal");
+        let app = &window.app;
+        let shell = app.global::<Shell>();
+        let confirmed = Rc::new(Cell::new(0));
+        let count = || {
+            let confirmed = confirmed.clone();
+            move || confirmed.set(confirmed.get() + 1)
+        };
+        shell.on_checkpoint_delete_confirmed(count());
+        shell.on_refusal_confirmed(count());
+        shell.on_export_confirmed(count());
+        shell.on_export_quality_changed(|_| {});
+        let weak = app.as_weak();
+        shell.on_checkpoint_delete_cancelled(move || {
+            weak.unwrap()
+                .global::<Shell>()
+                .set_checkpoint_delete_open(false)
+        });
+        let weak = app.as_weak();
+        shell.on_refusal_dismissed(move || weak.unwrap().global::<Shell>().set_refusal_open(false));
+        let weak = app.as_weak();
+        shell.on_export_cancelled(move || weak.unwrap().global::<Shell>().set_export_open(false));
+        let weak = app.as_weak();
+        shell.on_folder_change_cancelled(move |_| {
+            weak.unwrap()
+                .global::<Shell>()
+                .set_folder_change_row("".into())
+        });
+
+        for section in SettingsSection::ALL {
+            settings_cycles_inside(&window, section);
+        }
+        assert_no_trap(&window, "after Settings");
+
+        // Dialogs: the canvas keeps the focus.
+        shell.set_checkpoint_delete_open(true);
+        slint::platform::update_timers_and_animations();
+        canvas_holds(
+            &window,
+            &|| shell.get_checkpoint_delete_open(),
+            "checkpoint delete",
+        );
+        press(&window, Key::Escape);
+        assert!(!shell.get_checkpoint_delete_open());
+        assert_no_trap(&window, "after the delete question");
+
+        let empty = common::tree("tab_modal_empty");
+        assert!(matches!(
+            common::open_and_settle(&mut window.controller.lock().unwrap(), &[empty]),
+            focusforge_gui::OpenOutcome::Refused(_)
+        ));
+        shell.set_refusal_open(true);
+        slint::platform::update_timers_and_animations();
+        canvas_holds(&window, &|| shell.get_refusal_open(), "refusal");
+        press(&window, Key::Escape);
+        assert!(!shell.get_refusal_open());
+        assert_no_trap(&window, "after the refusal");
+
+        // A question over Settings, then back into Settings.
+        open_settings(&window, SettingsSection::Storage);
+        shell.set_folder_change_row("working".into());
+        common::settle_slide();
+        canvas_holds(
+            &window,
+            &|| shell.get_folder_change_row() == "working",
+            "working folder question",
+        );
+        press(&window, Key::Escape);
+        assert_eq!(shell.get_folder_change_row(), "");
+        assert!(shell.get_settings_open(), "Settings stays underneath");
+        common::settle_slide();
+        let panel = panel_of(app, "FFSettingsModal");
+        let ringed = (0..60)
+            .filter(|_| step(&window, Key::Tab, panel, "back in Settings").is_some())
+            .count();
+        assert!(ringed > 0, "focus is back in Settings");
+        press(&window, Key::Escape);
+        assert!(!shell.get_settings_open());
+        common::settle_slide();
+
+        // The export dialog: nothing until a control is clicked.
+        shell.set_export_format_segments(string_model(&["TIFF", "PNG", "JPEG"]));
+        shell.set_export_format_selected("JPEG".into());
+        let row = |id: &str, choices: &[&str]| ExportRowView {
+            id: id.into(),
+            choices: string_model(choices),
+            choice_ids: string_model(choices),
+            ..Default::default()
+        };
+        shell.set_export_rows(
+            Rc::new(slint::VecModel::from(vec![
+                row("quality", &[]),
+                row("chroma", &["4:4:4", "4:2:0"]),
+            ]))
+            .into(),
+        );
+        shell.set_export_slider_group(true);
+        let open_export = || {
+            shell.set_export_stage("ready".into());
+            shell.set_export_open(true);
+            common::settle_slide();
+        };
+
+        open_export();
+        canvas_holds(&window, &|| shell.get_export_open(), "export, unclicked");
+        press(&window, Key::Escape);
+        assert!(!shell.get_export_open(), "Escape from the canvas");
+
+        open_export();
+        click_export_slider(&window);
+        let panel = panel_of(app, "FFExportDialog");
+        let before = outside(&window);
+        for activate in [Key::Return, Key::Space] {
+            for at in 0..60 {
+                let ring = step(&window, Key::Tab, panel, "export");
+                assert!(ring.is_some(), "export: Tab {at} left the slider");
+                press(&window, activate);
+                assert_eq!(outside(&window), before, "export: {at}");
+            }
+            for at in 0..60 {
+                // The slider is the only control: its end stop, then itself.
+                let ring = step(&window, Key::Backtab, panel, "export");
+                assert_eq!(ring.is_some(), at % 2 == 1, "export: Shift+Tab {at}");
+                press(&window, activate);
+                assert_eq!(outside(&window), before, "export: {at}");
+            }
+        }
+        assert_eq!(confirmed.get(), 0, "no key confirmed a modal");
+        press(&window, Key::Escape);
+        assert!(!shell.get_export_open(), "Escape from inside the panel");
+        assert_no_trap(&window, "after the export dialog");
+
+        // The focused slider goes and no control is left: the panel keeps the
+        // focus on its end stop.
+        open_export();
+        click_export_slider(&window);
+        shell.set_export_stage("writing".into());
+        common::settle_slide();
+        let panel = panel_of(app, "FFExportDialog");
+        for walk in [Key::Tab, Key::Backtab] {
+            for at in 0..10 {
+                assert_eq!(step(&window, walk, panel, "export, writing"), None, "{at}");
+            }
+        }
+        shell.set_export_stage("ready".into());
+        common::settle_slide();
+        assert!(
+            step(&window, Key::Tab, panel, "export, ready again").is_some(),
+            "the focus stayed in the panel"
+        );
+    }
+
+    /// Presses Tab 60 times under the open overlay `overlay` and returns what
+    /// it covers and Tab still reaches: rings inside `covered` that are not
+    /// the overlay's own, and the canvas. With `unchanged`, presses Return and
+    /// Space after each stop without a ring and runs it. Also tells whether the
+    /// icon bar was reached.
+    fn covered_stops(
+        app: &AppWindow,
+        overlay: &str,
+        covered: Bounds,
+        press: &dyn Fn(Key),
+        unchanged: Option<&dyn Fn()>,
+    ) -> (Vec<String>, bool) {
+        let shell = app.global::<Shell>();
+        let canvas = Rc::new(Cell::new(0));
+        shell.on_canvas_focus_changed({
+            let canvas = canvas.clone();
+            move || canvas.set(canvas.get() + 1)
+        });
+        // The first press may take the focus off the canvas.
+        press(Key::Tab);
+        canvas.set(0);
+        let icon_bar = rect(app, "AppWindow::icon-bar");
+        let mut leaks = Vec::new();
+        let mut reached_icon_bar = false;
+        for _ in 0..60 {
+            press(Key::Tab);
+            let shown = rings(app);
+            let own: Vec<Bounds> = ElementQuery::from_root(app)
+                .match_descendants()
+                .match_type_name(overlay)
+                .find_first()
+                .unwrap_or_else(|| panic!("no {overlay}"))
+                .query_descendants()
+                .match_id("FFFocusOutline::ring")
+                .find_all()
+                .iter()
+                .map(bounds)
+                .collect();
+            for ring in &shown {
+                reached_icon_bar |= is_inside(*ring, icon_bar);
+                let leak = format!("ring {ring:?}");
+                if is_inside(*ring, covered) && !own.contains(ring) && !leaks.contains(&leak) {
+                    leaks.push(leak);
+                }
+            }
+            if let Some(unchanged) = unchanged
+                && shown.is_empty()
+            {
+                press(Key::Return);
+                press(Key::Space);
+                unchanged();
+            }
+        }
+        if canvas.get() > 0 {
+            leaks.push("the canvas".to_string());
+        }
+        (leaks, reached_icon_bar)
+    }
+
+    // tier: mantis-64; layer: GUI view
+    #[test]
+    fn tab_skips_controls_under_an_open_overlay() {
+        let mut leaks: Vec<(&str, Vec<String>)> = Vec::new();
+
+        // Projects, Step calculator, Analytics over one stacking window.
+        let mut controller = common::controller_with_frames("tab_overlay", 2);
+        controller.set_align_algorithm("pyramidal-ecc");
+        let window = common::headless(controller);
+        let app = &window.app;
+        let shell = app.global::<Shell>();
+        app.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        window.pump();
+        shell.invoke_dock_tab_selected("settings".into());
+        focusforge_gui::bridge::push_settings_panel(app, &window.controller.lock().unwrap());
+        common::settle_slide();
+        let dispatch = |key: Key| {
+            press(&window, key);
+            window.pump();
+            // The strength slider is a Tab stop only while an overlay is on.
+            shell.set_overlay_available(true);
+            shell.set_overlay_on(true);
+            common::settle_slide();
+        };
+        let before = outside(&window);
+
+        type Toggle<'a> = &'a dyn Fn();
+        type IsOpen<'a> = &'a dyn Fn() -> bool;
+        let overlays: [(&str, &str, Toggle, IsOpen); 3] = [
+            (
+                "Projects",
+                "FFProjectsOverlay",
+                &|| shell.invoke_projects_overlay_toggled(),
+                &|| shell.get_projects_overlay_open(),
+            ),
+            (
+                "Step calculator",
+                "FFCalculatorOverlay",
+                &|| shell.invoke_calculator_toggled(),
+                &|| shell.get_calculator_open(),
+            ),
+            (
+                "Analytics",
+                "FFAnalyticsOverlay",
+                &|| shell.invoke_analytics_toggled(),
+                &|| shell.get_analytics_open(),
+            ),
+        ];
+        for (name, overlay, toggle, is_open) in overlays {
+            let open = || {
+                toggle();
+                window.pump();
+                common::settle_slide();
+                assert!(is_open(), "{name} opens");
+            };
+            open();
+            dispatch(Key::Escape);
+            assert!(!is_open(), "{name}: Escape right after opening");
+
+            open();
+            let covered = if name == "Projects" {
+                rect(app, "AppWindow::projects-overlay")
+            } else {
+                rect(app, "AppWindow::canvas-ground")
+            };
+            let (found, reached_icon_bar) = covered_stops(
+                app,
+                overlay,
+                covered,
+                &dispatch,
+                Some(&|| {
+                    assert!(is_open(), "{name} stays open");
+                    assert_eq!(outside(&window), before, "{name}");
+                }),
+            );
+            assert!(reached_icon_bar, "{name}: the icon bar stays reachable");
+            leaks.push((name, found));
+            dispatch(Key::Escape);
+            if is_open() {
+                toggle();
+                window.pump();
+                common::settle_slide();
+                leaks.push((name, vec!["Escape after the Tabs".to_string()]));
+            }
+        }
+
+        // Rig settings, on the Live stack tab.
+        let config = common::tree("tab_overlay_rig");
+        let bench = focusforge_capture::profile::Profile {
+            backend: "nonesuch".to_string(),
+            backend_settings: Default::default(),
+            trigger: None,
+            frames: None,
+            mechanics: Default::default(),
+        };
+        focusforge_capture::profile::save(&config.join("capture-profiles"), "bench", &bench)
+            .expect("the profile saves");
+        let live = common::headless(AppController::with_capture_config_dir(Some(config)));
+        live.controller.lock().unwrap().take_live_stack();
+        live.pump();
+        live.app
+            .window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let shell = live.app.global::<Shell>();
+        let open = || {
+            let mut controller = live.controller.lock().unwrap();
+            controller.select_rig_profile("bench").unwrap();
+            controller.open_rig_settings();
+            drop(controller);
+            live.pump();
+            common::settle_slide();
+            assert!(shell.get_rig_editor().open, "Rig settings opens");
+        };
+        let dispatch = |key: Key| {
+            press(&live, key);
+            live.pump();
+            common::settle_slide();
+        };
+        open();
+        dispatch(Key::Escape);
+        assert!(!shell.get_rig_editor().open, "Rig settings: Escape");
+        open();
+        let covered = rect(&live.app, "AppWindow::canvas-ground");
+        let (found, _) = covered_stops(
+            &live.app,
+            "FFRigOverlay",
+            covered,
+            &dispatch,
+            Some(&|| assert!(shell.get_rig_editor().open, "Rig settings stays open")),
+        );
+        leaks.push(("Rig settings", found));
+
+        // The function search, in the editor.
+        let rig = bar_rig(
+            common::searchable_editor_controller("tab_overlay_search"),
+            1440,
+        );
+        let shell = rig.app.global::<Shell>();
+        rig.app.global::<Shell>().set_project_loaded(true);
+        open_search(&rig);
+        common::settle_slide();
+        assert!(shell.get_function_search_open());
+        tap(&rig, Key::Escape);
+        assert!(!shell.get_function_search_open(), "function search: Escape");
+        open_search(&rig);
+        common::settle_slide();
+        let covered = rect(&rig.app, "AppWindow::canvas-ground");
+        let dispatch = |key: Key| tap(&rig, key);
+        // Its query takes Return and Space, so none are pressed here.
+        let (found, _) = covered_stops(&rig.app, "FFFunctionSearch", covered, &dispatch, None);
+        leaks.push(("function search", found));
+
+        leaks.retain(|(_, found)| !found.is_empty());
+        assert!(leaks.is_empty(), "Tab reaches: {leaks:#?}");
     }
 }

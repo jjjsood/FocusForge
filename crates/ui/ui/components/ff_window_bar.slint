@@ -3,12 +3,14 @@
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFPressRipple } from "ff_press_ripple.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 component WindowControl inherits Rectangle {
     in property <image> icon;
     in property <string> label: "";
     in property <bool> enabled: true;
     in property <bool> hovered: false;
+    in property <string> tooltip: "";
     callback triggered();
 
     width: ShellGeometry.comparison-window-control-width;
@@ -36,6 +38,9 @@ component WindowControl inherits Rectangle {
         colorize: root.enabled ? Theme.text-secondary : Theme.text-disabled;
         width: Theme.icon-sm;
         height: Theme.icon-sm;
+    }
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }
 
@@ -75,9 +80,10 @@ export component FFWindowBar inherits Rectangle {
     minimize := WindowControl {
         x: parent.width - 3 * self.width;
         icon: @image-url("../../../../assets/icons/minus.svg");
-        label: "Minimize";
+        label: @tr("Window title bar, button" => "Minimize");
         enabled: root.controls-enabled;
         hovered: root.hovered-control == "minimize";
+        tooltip: @tr("Window title bar, minimize tooltip" => "Hide this window in the taskbar");
         triggered => { root.minimize-requested(); }
     }
     maximize := WindowControl {
@@ -85,17 +91,23 @@ export component FFWindowBar inherits Rectangle {
         icon: root.maximized
             ? @image-url("../../../../assets/icons/copy.svg")
             : @image-url("../../../../assets/icons/square.svg");
-        label: root.maximized ? "Restore" : "Maximize";
+        label: root.maximized
+            ? @tr("Window title bar, button" => "Restore")
+            : @tr("Window title bar, button" => "Maximize");
         enabled: root.controls-enabled;
         hovered: root.hovered-control == "maximize";
+        tooltip: root.maximized
+            ? @tr("Window title bar, size tooltip" => "Return the window to its earlier size")
+            : @tr("Window title bar, size tooltip" => "Fill the screen with this window");
         triggered => { root.maximize-toggled(); }
     }
     close := WindowControl {
         x: parent.width - self.width;
         icon: @image-url("../../../../assets/icons/x.svg");
-        label: "Close";
+        label: @tr("Window title bar, button" => "Close");
         enabled: root.controls-enabled;
         hovered: root.hovered-control == "close";
+        tooltip: @tr("Window title bar, close tooltip" => "Close the comparison window");
         triggered => { root.close-requested(); }
     }
 }

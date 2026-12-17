@@ -20,10 +20,12 @@ pub(crate) use focusforge_core::params::{
     EnumVariant, ParamDesc, ParamKind, ParamValue, ParamValues, ParamViolation, StackContext,
     check_for, validate,
 };
-use focusforge_core::params::{ResolvedParams, resolve_in};
+use focusforge_core::params::{ResolvedParams, parse_settings, resolve_in};
 use focusforge_core::registry;
 
 use crate::entry::GuiProject;
+use crate::param_texts;
+use crate::texts::{Text, TextKey};
 
 /// The active tab's own state [`build_rows`] needs -- a plain view over
 /// `crate::controller::ProjectTab`'s fields, so this module never has to
@@ -161,6 +163,46 @@ fn default_fuse_id() -> String {
         .unwrap_or_default()
 }
 
+/// The algorithm and `(key, text)` settings of a fuse named on the command
+/// line.
+pub struct LaunchSettings {
+    pub algorithm: String,
+    pub settings: Vec<(String, String)>,
+}
+
+/// Checks a command line's algorithm id and `KEY=VALUE` texts against that
+/// algorithm's parameters and the project ones. No id means the algorithm a
+/// new tab starts with. The error names the option at fault.
+pub fn launch_settings(algorithm: Option<&str>, set: &[String]) -> Result<LaunchSettings, String> {
+    let algorithm = match algorithm {
+        Some(id) => registry::find_stack(id),
+        None => registry::default_stack(),
+    }
+    .map_err(|err| format!("--algorithm: {err}"))?;
+    let settings = set
+        .iter()
+        .map(|text| {
+            text.split_once('=')
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .ok_or_else(|| format!("--set expects KEY=VALUE, got {text:?}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let schema: Vec<ParamDesc> = algorithm
+        .params()
+        .iter()
+        .cloned()
+        .chain(focusforge_core::project::params_for(algorithm))
+        .collect();
+    parse_settings(&schema, &settings).map_err(|violations| {
+        let lines: Vec<String> = violations.iter().map(ToString::to_string).collect();
+        format!("--set: {}", lines.join("; "))
+    })?;
+    Ok(LaunchSettings {
+        algorithm: algorithm.id().to_string(),
+        settings,
+    })
+}
+
 /// [`default_fuse_id`]'s twin for the alignment family.
 fn default_align_id() -> String {
     registry::default_align()
@@ -177,8 +219,8 @@ fn default_align_id() -> String {
 /// shared render is not a shared kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
-    /// A section's own heading row: `PREPARE` / `FUSE` / `ALIGN` / `FINISH`, carrying
-    /// [`HeadingState`] and the `DEFAULT` badge.
+    /// A section's own heading row: "Prepare" / "Align" / "Fuse" / "Finish", carrying
+    /// [`HeadingState`] and the muted "Default" note.
     SectionHeading,
     /// The Fuse/Align algorithm picker -- not a `ParamKind`, a pseudo-row
     /// ahead of the schema's own params.
@@ -206,8 +248,8 @@ pub enum RowKind {
     MoreEnd,
 }
 
-/// A section heading's provenance axis. `Default` carries the `DEFAULT`
-/// badge; `Explicit` is what makes the panel's own reset-all row enabled;
+/// A section heading's provenance axis. `Default` carries the muted "Default"
+/// note; `Explicit` is what makes the panel's own reset-all row enabled;
 /// `Pending` carries neither, since no value has been derived yet. `Host`
 /// and `HostFallback` fold into `Default` here -- both mean the app derived
 /// the value, not the user.
@@ -235,9 +277,18 @@ pub struct SettingsRow {
     /// The parameter id (`"algorithm"` for a [`RowKind::Picker`] row, the
     /// section name for a [`RowKind::SectionHeading`] row).
     pub id: String,
+    /// The schema a field row's texts are looked up in
+    /// ([`crate::param_texts`]); empty on any other row.
+    pub schema: String,
     pub label: String,
+    /// The parameter's help sentence, shown as its label's tooltip; empty on
+    /// every row that is not a parameter and on a parameter without help.
+    pub help: String,
     /// The control's rendered value: a slider's readout, a field's text.
     pub value_text: String,
+    /// The panel's own words, rendered in the window's language: the label of
+    /// a heading or picker row, the line of an error row.
+    pub words: Option<Text>,
     /// A slider's thumb position, `0.0..=1.0`. Meaningless off
     /// `LinearFloat`/`LogFloat`/`Int`.
     pub fraction: f32,
@@ -273,8 +324,11 @@ impl SettingsRow {
             kind,
             section: section.to_string(),
             id: id.to_string(),
+            schema: String::new(),
             label: String::new(),
+            help: String::new(),
             value_text: String::new(),
+            words: None,
             fraction: 0.0,
             choices: Vec::new(),
             choice_ids: Vec::new(),
@@ -288,9 +342,9 @@ impl SettingsRow {
         }
     }
 
-    pub(crate) fn heading(section: &str, label: &str, state: HeadingState) -> Self {
+    pub(crate) fn heading(section: &str, heading: TextKey, state: HeadingState) -> Self {
         SettingsRow {
-            label: label.to_string(),
+            words: Some(Text::new(heading)),
             heading_state: state,
             ..SettingsRow::new(RowKind::SectionHeading, section, section)
         }
@@ -339,6 +393,11 @@ pub const PARAM_ROW_LOG: f32 = 60.0;
 /// `ShellGeometry.param-row-field`: the algorithm picker's closed row plus
 /// its trailing gap.
 pub const PARAM_ROW_FIELD: f32 = 45.0;
+/// `ShellGeometry.field-height`: `FFMenu`'s closed row; its list opens right
+/// below.
+pub const FIELD_HEIGHT: f32 = 28.0;
+/// One choice in an open `FFMenuList`.
+pub const MENU_CHOICE_HEIGHT: f32 = 24.0;
 /// `ShellGeometry.param-row-bool`: `FFToggle`'s own row, label and control
 /// on one line; [`PARAM_ROW_BOOL_GAP`] follows it.
 pub const PARAM_ROW_BOOL: f32 = 20.0;
@@ -350,7 +409,7 @@ pub const PARAM_ROW_BOOL_GAP: f32 = 12.0;
 pub const PARAM_ROW_ENUM: f32 = 43.0;
 /// `ShellGeometry.param-error-height`.
 pub const PARAM_ERROR_HEIGHT: f32 = 16.0;
-/// `ShellGeometry.section-heading-height`: the label/badge band itself, one
+/// `ShellGeometry.section-heading-height`: the label band itself, one
 /// fixed height for every [`HeadingState`] -- only the badge's own
 /// visibility varies, never this row's size.
 pub const SECTION_HEADING_HEIGHT: f32 = 41.0;
@@ -360,7 +419,7 @@ pub const SECTION_HEADING_BOTTOM_GAP: f32 = 8.0;
 /// `ShellGeometry.panel-content-width`. Every row is this wide, whatever an
 /// `EnumVariant.label` measures -- no control's geometry is derived from a
 /// label's width.
-pub const PANEL_CONTENT_WIDTH: f32 = 228.0;
+pub const PANEL_CONTENT_WIDTH: f32 = 274.0;
 /// Read room past the last row's own bottom edge (`Theme.space-4`):
 /// without it, scrolling to the end leaves the last row's text flush
 /// against the viewport's own bottom edge.
@@ -529,31 +588,40 @@ fn float_text(value: f64, kind: &ParamKind) -> String {
     }
 }
 
-/// A [`ParamViolation`]'s message with its leading `<id>: ` dropped, so a
-/// message rendered beside a field that already carries its own label does
-/// not repeat the id. [`ParamViolation::UnknownKey`] carries no such prefix
-/// at all and is returned verbatim; [`ParamViolation::Auto`] carries two
-/// (its own, and its boxed `source`'s), so this recurses rather than
-/// splitting once. [`ParamViolation::Unparsable`] is replaced outright: the
-/// core's own message quotes the rejected text and names the target kind for
-/// a CLI reader, but a field beside its own (still visible) value only needs
-/// to say it was not one.
-pub fn violation_text(violation: &ParamViolation) -> String {
+/// The line under a refused field. It never names the parameter id, since the
+/// field beside it carries its own label.
+pub fn violation_text(violation: &ParamViolation) -> Text {
     match violation {
-        ParamViolation::UnknownKey { .. } => violation.to_string(),
-        ParamViolation::Auto { source, .. } => {
-            format!("Can't set automatically: {}", violation_text(source))
+        ParamViolation::OutOfRange {
+            value, min, max, ..
+        } => Text::new(TextKey::ViolationOutOfRange)
+            .value(value.to_string())
+            .value(min.to_string())
+            .value(max.to_string()),
+        ParamViolation::UnknownVariant { value, allowed, .. } => {
+            Text::new(TextKey::ViolationUnknownVariant)
+                .value(format!("{value:?}"))
+                .value(allowed.join(", "))
+        }
+        ParamViolation::TypeMismatch {
+            expected, found, ..
+        } => Text::new(TextKey::ViolationTypeMismatch)
+            .value(*expected)
+            .value(*found),
+        ParamViolation::UnknownKey { key, declared } => Text::new(TextKey::ViolationUnknownKey)
+            .value(format!("{key:?}"))
+            .value(declared.join(", ")),
+        ParamViolation::NotFinite { value, .. } => {
+            Text::new(TextKey::ViolationNotFinite).value(value.to_string())
         }
         // The core message quotes the unparsable text and names the target
         // kind for a CLI reader; a field beside its own value needs neither.
-        ParamViolation::Unparsable { kind, .. } if *kind == "bool" => "Not true or false".into(),
-        ParamViolation::Unparsable { .. } => "Not a number".into(),
-        other => {
-            let rendered = other.to_string();
-            match rendered.split_once(": ") {
-                Some((_, rest)) => rest.to_string(),
-                None => rendered,
-            }
+        ParamViolation::Unparsable { kind, .. } if *kind == "bool" => {
+            Text::new(TextKey::NotTrueOrFalse)
+        }
+        ParamViolation::Unparsable { .. } => Text::new(TextKey::NotANumber),
+        ParamViolation::Auto { source, .. } => {
+            Text::new(TextKey::CannotSetAutomatically).text(violation_text(source))
         }
     }
 }
@@ -567,6 +635,17 @@ pub(crate) const ALIGN_SWITCH_SECTION: &str = "align-switch";
 /// share, so `AppController` never formats it more than once.
 pub fn menu_key(section: &str, id: &str) -> String {
     format!("{section}:{id}")
+}
+
+/// The smallest scroll offset at or past `offset` that shows the whole open
+/// menu, capped where its row would leave at the top; `offset` with no menu open.
+pub fn scroll_to_open_menu(rows: &[SettingsRow], offset: f32, viewport: f32) -> f32 {
+    let Some(row) = rows.iter().find(|row| row.menu_open) else {
+        return offset;
+    };
+    let list_top = row.top + PARAM_LABEL_HEIGHT + FIELD_HEIGHT;
+    let list_bottom = list_top + row.choices.len() as f32 * MENU_CHOICE_HEIGHT;
+    offset.max((list_bottom - viewport).min(row.top))
 }
 
 /// The `&'static ParamDesc` `section`'s current algorithm (or, for
@@ -672,7 +751,8 @@ pub(crate) fn build_rows(active: Option<ActiveTabParams<'_>>) -> Vec<SettingsRow
             .collect();
     let mut rows = section_rows(
         "prepare",
-        "PREPARE",
+        TextKey::SettingsPrepare,
+        param_texts::PROJECT_PREPARE,
         &prepare,
         project_values,
         &section_ctx,
@@ -713,7 +793,8 @@ pub(crate) fn build_rows(active: Option<ActiveTabParams<'_>>) -> Vec<SettingsRow
             .collect();
         let mut align_rows = section_rows(
             "align",
-            "ALIGN",
+            TextKey::SettingsAlign,
+            &param_texts::align(align_id),
             align.params(),
             align_values,
             &section_ctx,
@@ -730,7 +811,13 @@ pub(crate) fn build_rows(active: Option<ActiveTabParams<'_>>) -> Vec<SettingsRow
         let switch_group = project_schema(&focusforge_core::project::ALIGN_PARAMS, fuse_id);
         let switch_rows = switch_group.iter().map(|desc| {
             let value = project_values.get(&desc.id).unwrap_or(&desc.default);
-            field_row(ALIGN_SWITCH_SECTION, desc, value, false)
+            field_row(
+                param_texts::PROJECT_ALIGN,
+                ALIGN_SWITCH_SECTION,
+                desc,
+                value,
+                false,
+            )
         });
         align_rows.splice(1..1, switch_rows);
         if project_values.contains_key("align") {
@@ -751,7 +838,8 @@ pub(crate) fn build_rows(active: Option<ActiveTabParams<'_>>) -> Vec<SettingsRow
             .collect();
         rows.extend(section_rows(
             "fuse",
-            "FUSE",
+            TextKey::SettingsFuse,
+            &param_texts::stack(fuse_id),
             fuse.params(),
             fuse_values,
             &section_ctx,
@@ -760,7 +848,8 @@ pub(crate) fn build_rows(active: Option<ActiveTabParams<'_>>) -> Vec<SettingsRow
     }
     rows.extend(section_rows(
         "finish",
-        "FINISH",
+        TextKey::SettingsFinish,
+        param_texts::PROJECT_FINISH,
         &project_schema(&focusforge_core::project::FINISH_PARAMS, fuse_id),
         project_values,
         &section_ctx,
@@ -788,7 +877,8 @@ pub(crate) fn build_rows(active: Option<ActiveTabParams<'_>>) -> Vec<SettingsRow
 /// A section opens when the user opened it or a hidden field is in violation.
 fn section_rows(
     section: &str,
-    heading_label: &str,
+    heading: TextKey,
+    schema_key: &str,
     schema: &[ParamDesc],
     values: &ParamValues,
     section_ctx: &SectionContext<'_>,
@@ -820,14 +910,14 @@ fn section_rows(
         HeadingState::Pending
     };
 
-    let mut rows = vec![SettingsRow::heading(section, heading_label, heading_state)];
+    let mut rows = vec![SettingsRow::heading(section, heading, heading_state)];
 
     if let Some((selected_id, selected_label, options)) = picker {
         let key = menu_key(section, "algorithm");
         let (choice_ids, choices): (Vec<String>, Vec<String>) =
             options.into_iter().map(|o| (o.id, o.label)).unzip();
         rows.push(SettingsRow {
-            label: "Method".to_string(),
+            words: Some(Text::new(TextKey::SettingsMethod)),
             value_text: selected_label.to_string(),
             choices,
             choice_ids,
@@ -852,6 +942,7 @@ fn section_rows(
             .map(|r| r.value.clone())
             .unwrap_or_else(|| desc.default.clone());
         let mut rows = vec![field_row_for(
+            schema_key,
             section,
             desc,
             &value,
@@ -860,20 +951,29 @@ fn section_rows(
         )];
         let message = errors.get(&key).map(violation_text).or_else(|| {
             stored_violation(desc, values, ctx).map(|violation| match violation {
-                ParamViolation::OutOfRange { min, max, .. } => {
-                    format!("Allowed range {min} to {max}")
-                }
+                ParamViolation::OutOfRange { min, max, .. } => Text::new(TextKey::AllowedRange)
+                    .value(min.to_string())
+                    .value(max.to_string()),
                 other => violation_text(&other),
             })
         });
-        if let Some(value_text) = message {
+        if let Some(words) = message {
             rows.push(SettingsRow {
-                value_text,
+                words: Some(words),
                 ..SettingsRow::new(RowKind::Error, section, &desc.id)
             });
         }
+        // A setting that depends on a switch greys while the switch is off;
+        // an unresolvable switch counts as off.
+        let disabled = desc.enabled_by.as_ref().is_some_and(|switch| {
+            !matches!(
+                resolved.get(switch).map(|r| &r.value),
+                Some(ParamValue::Bool(true))
+            )
+        });
         for row in &mut rows {
             row.nested = nested;
+            row.disabled = disabled;
         }
         rows
     };
@@ -931,18 +1031,20 @@ pub(crate) fn has_stored_violation(
 
 /// [`field_row_for`] without a stack, for fields no stack bounds.
 pub(crate) fn field_row(
+    schema: &str,
     section: &str,
     desc: &ParamDesc,
     value: &ParamValue,
     menu_open: bool,
 ) -> SettingsRow {
-    field_row_for(section, desc, value, menu_open, None)
+    field_row_for(schema, section, desc, value, menu_open, None)
 }
 
 /// One parameter's own row, its shape ([`control_kind`]) driving which of
 /// `value_text`/`fraction`/`choices`/`selected` carries the value. A slider's
 /// thumb is placed on the range `ctx`'s stack allows.
 pub(crate) fn field_row_for(
+    schema: &str,
     section: &str,
     desc: &ParamDesc,
     value: &ParamValue,
@@ -952,7 +1054,9 @@ pub(crate) fn field_row_for(
     let kind = control_kind(&desc.kind);
     let reach = desc.kind_for(ctx);
     let mut row = SettingsRow {
+        schema: schema.to_string(),
         label: desc.label.clone(),
+        help: desc.help.clone(),
         ..SettingsRow::new(kind, section, &desc.id)
     };
     match kind {
@@ -1104,6 +1208,7 @@ pub fn sticky_push(rows: &[SettingsRow], sticky: Option<usize>, offset: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::texts::english;
 
     fn float_desc(min: f64, max: f64, logarithmic: bool) -> ParamKind {
         ParamKind::Float {
@@ -1274,10 +1379,33 @@ mod tests {
             min: 0.0,
             max: 10.0,
         };
+        let words = |violation: &ParamViolation| english(&violation_text(violation));
         assert_eq!(
-            violation_text(&out_of_range),
+            words(&out_of_range),
             "value 20 is outside the allowed range [0, 10]"
         );
+
+        // These read like the core message without its `<id>: ` prefix.
+        for violation in [
+            ParamViolation::UnknownVariant {
+                id: "mode".to_string(),
+                value: "bo\"gus".to_string(),
+                allowed: vec!["a".to_string(), "b".to_string()],
+            },
+            ParamViolation::TypeMismatch {
+                id: "levels".to_string(),
+                expected: "int",
+                found: "bool",
+            },
+            ParamViolation::NotFinite {
+                id: "sigma".to_string(),
+                value: f64::INFINITY,
+            },
+        ] {
+            let message = violation.to_string();
+            let (_, line) = message.split_once(": ").expect("an id prefix");
+            assert_eq!(words(&violation), line);
+        }
 
         let unparsable = ParamViolation::Unparsable {
             id: "max-iterations".to_string(),
@@ -1285,7 +1413,7 @@ mod tests {
             text: "abc".to_string(),
         };
         assert_eq!(
-            violation_text(&unparsable),
+            words(&unparsable),
             "Not a number",
             "a field's own error stays plain, not the core's quoted parse message"
         );
@@ -1295,14 +1423,14 @@ mod tests {
             kind: "bool",
             text: "maybe".to_string(),
         };
-        assert_eq!(violation_text(&unparsable_bool), "Not true or false");
+        assert_eq!(words(&unparsable_bool), "Not true or false");
 
         let unknown_key = ParamViolation::UnknownKey {
             key: "bogus".to_string(),
             declared: vec!["levels".to_string()],
         };
         assert_eq!(
-            violation_text(&unknown_key),
+            words(&unknown_key),
             unknown_key.to_string(),
             "UnknownKey carries no id prefix to drop"
         );
@@ -1316,10 +1444,40 @@ mod tests {
                 max: 6.0,
             }),
         };
-        let text = violation_text(&auto);
-        assert!(!text.contains("pyramid-depth"), "got: {text}");
-        assert!(text.contains("Can't set automatically"));
-        assert!(text.contains("value 99 is outside"));
+        assert_eq!(
+            words(&auto),
+            "Can't set automatically: value 99 is outside the allowed range [0, 6]"
+        );
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn field_row_copies_the_descriptors_help() {
+        let desc = |help: &str| ParamDesc {
+            id: "levels".to_string(),
+            label: "Levels".to_string(),
+            help: help.to_string(),
+            kind: ParamKind::Bool,
+            default: ParamValue::Bool(false),
+            advanced: false,
+            auto: None,
+            host_default: None,
+            stack_max: None,
+            enabled_by: None,
+        };
+        let value = ParamValue::Bool(false);
+        let helped = field_row(
+            "stacking/probe",
+            "fuse",
+            &desc("Sets the levels."),
+            &value,
+            false,
+        );
+        assert_eq!(helped.help, "Sets the levels.");
+        let bare = field_row("stacking/probe", "fuse", &desc(""), &value, false);
+        assert_eq!(bare.help, "");
+        let heading = SettingsRow::heading("fuse", TextKey::SettingsFuse, HeadingState::Default);
+        assert_eq!(heading.help, "");
     }
 
     fn linear_row(id: &str) -> SettingsRow {
@@ -1332,7 +1490,7 @@ mod tests {
     #[test]
     fn assign_tops_is_the_cumulative_sum_content_height_agrees_with() {
         let mut rows = vec![
-            SettingsRow::heading("fuse", "FUSE", HeadingState::Default),
+            SettingsRow::heading("fuse", TextKey::SettingsFuse, HeadingState::Default),
             linear_row("levels"),
             linear_row("radius"),
         ];
@@ -1357,7 +1515,7 @@ mod tests {
         // `row_height` panics on `RowKind::SectionHeading` -- this must go
         // through the dedicated formula instead, for every `HeadingState`.
         let rows = vec![
-            SettingsRow::heading("fuse", "FUSE", HeadingState::Explicit),
+            SettingsRow::heading("fuse", TextKey::SettingsFuse, HeadingState::Explicit),
             linear_row("levels"),
         ];
         let expected = SECTION_HEADING_HEIGHT
@@ -1370,9 +1528,9 @@ mod tests {
     #[test]
     fn sticky_heading_is_the_last_one_scrolled_past() {
         let rows = vec![
-            SettingsRow::heading("fuse", "FUSE", HeadingState::Default),
+            SettingsRow::heading("fuse", TextKey::SettingsFuse, HeadingState::Default),
             linear_row("levels"),
-            SettingsRow::heading("align", "ALIGN", HeadingState::Default),
+            SettingsRow::heading("align", TextKey::SettingsAlign, HeadingState::Default),
             linear_row("epsilon-px"),
         ];
         assert_eq!(sticky_heading(&rows, 0.0), Some(0));
@@ -1385,9 +1543,9 @@ mod tests {
     #[test]
     fn sticky_push_grows_as_the_next_heading_arrives_then_resets_on_swap() {
         let mut rows = vec![
-            SettingsRow::heading("fuse", "FUSE", HeadingState::Default),
+            SettingsRow::heading("fuse", TextKey::SettingsFuse, HeadingState::Default),
             linear_row("levels"),
-            SettingsRow::heading("align", "ALIGN", HeadingState::Default),
+            SettingsRow::heading("align", TextKey::SettingsAlign, HeadingState::Default),
             linear_row("epsilon-px"),
         ];
         assign_tops(&mut rows);
@@ -1422,7 +1580,7 @@ mod tests {
     #[test]
     fn row_at_finds_the_row_a_content_offset_falls_in() {
         let mut rows = vec![
-            SettingsRow::heading("fuse", "FUSE", HeadingState::Default),
+            SettingsRow::heading("fuse", TextKey::SettingsFuse, HeadingState::Default),
             linear_row("levels"),
             linear_row("radius"),
         ];

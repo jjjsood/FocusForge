@@ -1,115 +1,177 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// A format or mode switch drawn as one track of equal-width segments; a
-// highlight slides under the selected one.
+// A format or mode switch drawn as one fully rounded track of segments, equal
+// while every label fits an equal share and otherwise each as wide as its
+// label needs; a neutral thumb slides under the selected one. A `chip` switch
+// is a sunken track whose segments hug their labels, the chosen one a ringed
+// chip.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
 import { FFPressRipple } from "ff_press_ripple.slint";
+import { FFTooltip } from "ff_tooltip.slint";
+import { FFWidestText } from "ff_widest_text.slint";
 
 export component FFSegmented inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
     in property <[string]> segments: [];
+    // One id per entry of `segments`, when `selected` and `segment-selected`
+    // name a segment by id; without, both name it by its label.
+    in property <[string]> segment-ids: [];
     in property <string> selected: "";
-    // Segment text in the section role (small, uppercase) instead of the body role.
-    in property <bool> section: false;
     // Sits on a tint as light as its own track: draws the base surface.
     in property <bool> recessed: false;
-    // Refuses input, sets every label in `text-disabled` and fades the pill.
+    // Refuses input, sets every label in `text-disabled` and fades the thumb.
     in property <bool> disabled: false;
-    // A neutral, fully rounded switch of two segments, each as wide as the
-    // wider label: a recessed track, the selection a raised pill with a
-    // strong border, its label in the primary text colour.
-    in property <bool> pill: false;
+    // A switch of two segments, each as wide as its own label, on a sunken
+    // track with a ringed chip behind the chosen one.
+    in property <bool> chip: false;
+    // One flag per entry of `segments`: a flagged segment refuses input and
+    // sets its label in `text-disabled`; an entry past the end is not flagged.
+    in property <[bool]> disabled-segments: [];
     callback segment-selected(string);
 
     // 0 enabled, 1 disabled: the colours that differ fade along it.
     property <float> disabled-mix: root.disabled ? 1.0 : 0.0;
     animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
     // Written by the segments, so a model rebuilt with the same selection
-    // leaves the pill where it is and only a new selection moves it.
+    // leaves the thumb where it is and only a new selection moves it.
     property <int> selected-index: -1;
-    property <length> inset: root.pill ? Theme.space-1 / 2 : 0px;
-    property <length> segment-width: root.segments.length > 0
+    property <length> inset: root.chip ? ShellGeometry.chip-segment-inset : ShellGeometry.segment-inset;
+    property <length> chip-first: measure-0.preferred-width + 2 * ShellGeometry.chip-segment-padding;
+    property <length> chip-second: measure-1.preferred-width + 2 * ShellGeometry.chip-segment-padding;
+    // An equal share of the track.
+    property <length> share: root.segments.length > 0
         ? (root.width - 2 * root.inset) / root.segments.length : 0px;
-    property <length> widest-label: max(
-        measure-0.preferred-width, measure-1.preferred-width);
+    // Whether the segments' places follow from the width alone: a chip hugs its
+    // labels, the others are equal while the widest label fits a share.
+    property <bool> uniform: root.chip || fit.preferred-width <= root.share;
+    // The chosen segment's left edge and width as the layout placed them,
+    // written by the segments; the thumb follows them where the segments are
+    // not uniform.
+    property <length> thumb-x;
+    property <length> thumb-width;
+    // Whether a new selection is moving the thumb. It lapses with the slide, so
+    // a segment that moves with the layout does not slide the thumb.
+    property <bool> sliding: false;
+    Timer {
+        running: root.sliding;
+        interval: Theme.motion-fast;
+        triggered => { root.sliding = false; }
+    }
 
     height: 28px;
-    preferred-width: root.pill
-        ? root.segments.length * (root.widest-label + 2 * (Theme.space-3 - root.inset)) + 2 * root.inset
-        : 0px;
-    border-radius: root.pill ? self.height / 2 : Theme.radius-sm;
-    background: root.pill || root.recessed ? Theme.surface-base : Theme.surface-overlay;
+    preferred-width: root.chip ? root.chip-first + root.chip-second + 2 * root.inset
+        : root.segments.length * fit.preferred-width + 2 * root.inset;
+    border-radius: root.chip ? Theme.radius-small : Theme.radius-pill;
+    background: root.recessed || root.chip ? Theme.surface-base : Theme.surface-overlay;
     clip: true;
 
     measure-0 := Text { visible: false; text: root.segments[0]; font-size: Theme.text-value.size; font-weight: Theme.text-value.weight; }
     measure-1 := Text { visible: false; text: root.segments[1]; font-size: Theme.text-value.size; font-weight: Theme.text-value.weight; }
 
-    Rectangle {
-        x: root.inset + max(0, root.selected-index) * root.segment-width;
-        y: root.inset;
-        width: root.segment-width;
-        height: parent.height - 2 * root.inset;
-        visible: root.selected-index >= 0 && root.segments[root.selected-index] == root.selected;
-        border-radius: root.pill ? self.height / 2 : Theme.radius-sm;
-        border-width: root.pill ? 1px : 0px;
-        border-color: Theme.border-default.mix(Theme.border-strong, root.disabled-mix);
-        background: root.pill
-            ? Theme.surface-raised.mix(Theme.surface-overlay, root.disabled-mix)
-            : Theme.accent-subtle.transparentize(0.5 * root.disabled-mix);
-        animate x { duration: Theme.motion-fast; easing: ease-out; }
+    fit := FFWidestText { texts: root.segments; }
+    @testable out property <length> text-overflow: root.chip
+        ? max(0px, root.preferred-width - root.width)
+        : max(0px, cells.min-width - cells.width);
+
+    // A uniform segment's left edge from the track's and its width.
+    pure function uniform-x(i: int) -> length {
+        return root.chip ? (i > 0 ? root.chip-first : 0px) : i * root.share;
+    }
+    pure function uniform-width(i: int) -> length {
+        return root.chip ? (i > 0 ? root.chip-second : root.chip-first) : root.share;
+    }
+    // What `selected` calls a segment.
+    pure function name-of(i: int) -> string {
+        return root.segment-ids.length > 0 ? root.segment-ids[i] : root.segments[i];
     }
 
-    for label[i] in root.segments: Rectangle {
-        property <bool> chosen: label == root.selected;
-        x: root.inset + i * root.segment-width;
+    Rectangle {
+        x: root.uniform ? root.inset + root.uniform-x(max(0, root.selected-index)) : root.thumb-x;
         y: root.inset;
-        width: root.segment-width;
+        width: root.uniform ? root.uniform-width(max(0, root.selected-index)) : root.thumb-width;
         height: parent.height - 2 * root.inset;
-        init => {
-            if self.chosen {
-                root.selected-index = i;
-            }
-        }
-        changed chosen => {
-            if self.chosen {
-                root.selected-index = i;
-            }
-        }
+        visible: root.selected-index >= 0 && root.name-of(root.selected-index) == root.selected;
+        border-radius: root.chip ? Theme.radius-chip : Theme.radius-pill;
+        background: (root.chip ? Theme.jog-chip-fill : Theme.surface-thumb).transparentize(0.5 * root.disabled-mix);
+        border-width: root.chip ? 1px : 0px;
+        border-color: Theme.jog-chip-ring.transparentize(0.5 * root.disabled-mix);
+        animate x { duration: root.sliding ? Theme.motion-fast : 0ms; easing: ease-out; }
+    }
 
-        ripple := FFPressRipple {
-            pressed: segment.pressed;
-            pressed-x: segment.pressed-x;
-            pressed-y: segment.pressed-y;
-            enabled: !root.disabled;
-            radius: root.pill ? self.height / 2 : Theme.radius-sm;
-        }
-        Text {
-            text: root.section ? label.to-uppercase() : label;
-            // The selection's own fade, apart from the disabled one over it.
-            property <color> ink: parent.chosen ? (root.pill ? Theme.text-primary : Theme.accent-default)
-                : Theme.text-muted;
-            color: Theme.text-disabled.mix(self.ink, root.disabled-mix);
-            font-size: root.section ? Theme.text-section.size : Theme.text-body.size;
-            letter-spacing: root.section ? Theme.text-section.letter-spacing : 0px;
-            font-weight: root.pill ? Theme.text-value.weight
-                : parent.chosen ? Theme.text-section.weight : Theme.text-body.weight;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            width: 100%;
-            height: 100%;
-            animate ink { duration: Theme.motion-fast; easing: ease-out; }
-        }
-        segment := TouchArea {
-            enabled: !root.disabled;
-            accessible-role: button;
-            accessible-enabled: !root.disabled;
-            accessible-label: label;
-            accessible-checkable: true;
-            accessible-checked: parent.chosen;
-            clicked => {
-                ripple.click();
-                root.segment-selected(label);
+    // Equal cells while every label fits its share; otherwise each cell is at
+    // least its label wide and the rest shares what is left. A chip's cells
+    // hug their labels.
+    cells := HorizontalLayout {
+        x: root.inset;
+        y: root.inset;
+        width: root.width - 2 * root.inset;
+        height: root.height - 2 * root.inset;
+        spacing: 0px;
+        alignment: root.chip ? LayoutAlignment.start : LayoutAlignment.stretch;
+
+        for label[i] in root.segments: Rectangle {
+            property <bool> chosen: root.name-of(i) == root.selected;
+            property <bool> refused: root.disabled || root.disabled-segments[i];
+            property <length> hug: label-text.preferred-width + 2 * ShellGeometry.chip-segment-padding;
+            min-width: root.chip ? self.hug : label-text.preferred-width;
+            preferred-width: root.chip ? self.hug : fit.preferred-width;
+            horizontal-stretch: root.chip ? 0 : 1;
+            function place(slides: bool) {
+                if self.chosen {
+                    if slides {
+                        root.sliding = true;
+                    }
+                    root.selected-index = i;
+                    root.thumb-x = cells.x + self.x;
+                    root.thumb-width = self.width;
+                }
+            }
+            // Segments made for another selection than the thumb stands on
+            // slide to it; the first segments of a switch do not.
+            init => { self.place(root.selected-index >= 0 && root.selected-index != i); }
+            changed chosen => { self.place(true); }
+            changed x => { self.place(false); }
+            changed width => { self.place(false); }
+
+            ripple := FFPressRipple {
+                pressed: segment.pressed;
+                pressed-x: segment.pressed-x;
+                pressed-y: segment.pressed-y;
+                enabled: !parent.refused;
+                radius: root.chip ? Theme.radius-chip : Theme.radius-pill;
+            }
+            label-text := Text {
+                text: label;
+                // The selection's own fade, apart from the disabled one over it.
+                property <color> ink: parent.chosen ? Theme.text-primary : Theme.text-muted;
+                color: parent.refused ? Theme.text-disabled : Theme.text-disabled.mix(self.ink, root.disabled-mix);
+                font-size: Theme.text-value.size;
+                font-weight: Theme.text-value.weight;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+                animate ink { duration: Theme.motion-fast; easing: ease-out; }
+            }
+            segment := TouchArea {
+                enabled: !parent.refused;
+                accessible-role: button;
+                accessible-enabled: !parent.refused;
+                accessible-label: label;
+                accessible-checkable: true;
+                accessible-checked: parent.chosen;
+                clicked => {
+                    ripple.click();
+                    root.segment-selected(root.name-of(i));
+                }
             }
         }
+    }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

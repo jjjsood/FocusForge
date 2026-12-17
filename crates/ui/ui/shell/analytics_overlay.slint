@@ -9,7 +9,7 @@ import { FFAppear } from "../components/ff_appear.slint";
 import { FFOverlayFrame } from "../components/ff_overlay_frame.slint";
 import { FFSectionHeading } from "../components/ff_section_heading.slint";
 import { FFStatusText } from "../components/ff_status_text.slint";
-import { FFRowText } from "../components/ff_row_text.slint";
+import { FFBadge } from "../components/ff_badge.slint";
 import { FFAnalyticsRow } from "../components/ff_analytics_row.slint";
 import { FFOverlapBar } from "../components/ff_overlap_bar.slint";
 import { FFOverlapLegend } from "../components/ff_overlap_legend.slint";
@@ -28,7 +28,7 @@ export component FFAnalyticsOverlay inherits FFAppear {
     property <bool> too-few: (Shell.analytics-state == "rows" || Shell.analytics-state == "counting") && Shell.analytics-rows.length == 1;
     property <bool> listed: Shell.analytics-state == "rows" || Shell.analytics-state == "counting" || Shell.analytics-state == "capture";
     property <bool> finished: Shell.analytics-state == "rows" || Shell.analytics-state == "capture";
-    property <length> list-top: root.bar-shown ? ShellGeometry.overlap-block-height : 0px;
+    property <length> list-top: root.bar-shown ? ShellGeometry.overlap-block-height + ShellGeometry.analytics-block-gap : 0px;
 
     // The entry motion runs once the overlay is open on finished rows, after
     // `entry-wait`, during which a finished count's loading bands fade out;
@@ -63,22 +63,21 @@ export component FFAnalyticsOverlay inherits FFAppear {
         scroll-event(e) => { accept }
     }
     FFOverlayFrame {
-        title: "Analytics";
+        title: @tr("Analytics overlay, title" => "Analytics");
         footer-height: 0px;
         close-requested => { Shell.analytics-toggled(); }
 
         if root.bar-shown: FFSectionHeading {
             x: Theme.space-4;
-            y: 18px;
-            label: "SHARPNESS OVERLAP";
+            y: ShellGeometry.analytics-heading-y + ShellGeometry.analytics-overlap-heading-drop;
+            label: @tr("Analytics overlay, section heading" => "Sharpness overlap");
             flat: true;
-            strong: true;
         }
         if root.bar-shown: FFStatusText {
             x: Theme.space-4;
-            y: 34px;
+            y: ShellGeometry.analytics-heading-y + ShellGeometry.analytics-overlap-heading-drop + ShellGeometry.analytics-subtitle-gap;
             height: 16px;
-            text: "Sharp areas shared by neighbouring images";
+            text: @tr("Analytics overlay, section subtitle" => "Sharp areas shared by neighbouring images");
         }
         if root.bar-shown: FFOverlapLegend {
             x: parent.width - self.width - Theme.space-4;
@@ -99,34 +98,35 @@ export component FFAnalyticsOverlay inherits FFAppear {
         }
         if root.listed && !root.too-few: FFSectionHeading {
             x: Theme.space-4;
-            y: 18px + root.list-top;
-            label: "SHARP AREAS PER IMAGE";
+            y: ShellGeometry.analytics-heading-y + root.list-top;
+            label: @tr("Analytics overlay, section heading" => "Sharp areas per image");
             flat: true;
-            strong: true;
         }
         if root.listed && !root.too-few: FFStatusText {
             x: Theme.space-4;
-            y: 34px + root.list-top;
+            y: ShellGeometry.analytics-heading-y + ShellGeometry.analytics-subtitle-gap + root.list-top;
             height: 16px;
-            text: "Areas sharpest in each image";
+            text: @tr("Analytics overlay, section subtitle" => "Areas sharpest in each image");
         }
-        if Shell.analytics-state == "capture" && Shell.analytics-proposal != "": FFRowText {
+        if Shell.analytics-state == "capture" && Shell.analytics-proposal != "": FFBadge {
             x: parent.width - self.width - Theme.space-4;
-            y: 34px;
-            height: 16px;
+            y: ShellGeometry.analytics-proposal-y;
             text: Shell.analytics-proposal;
-            accent: true;
-            hint: true;
+            large: true;
+            raised: true;
         }
 
         scroller := Flickable {
             visible: !root.too-few;
-            y: 63px + root.list-top;
+            y: ShellGeometry.analytics-list-y + root.list-top;
             width: parent.width;
             height: parent.height - self.y;
 
             VerticalLayout {
                 alignment: start;
+                padding-left: Theme.space-4;
+                padding-right: Theme.space-4;
+                spacing: ShellGeometry.analytics-row-gap;
                 padding-bottom: ShellGeometry.settings-content-inset-bottom;
 
                 for row[i] in Shell.analytics-rows: FFAnalyticsRow {
@@ -162,7 +162,7 @@ export component FFAnalyticsOverlay inherits FFAppear {
             width: parent.width - 2 * Theme.space-4;
             framed: false;
             show-spinner: false;
-            title: "No stack loaded";
+            title: @tr("Analytics overlay, empty-state title" => "No stack loaded");
         }
         if Shell.analytics-state == "no-sweep": FFLoadingPanel {
             x: (parent.width - self.width) / 2;
@@ -170,8 +170,8 @@ export component FFAnalyticsOverlay inherits FFAppear {
             width: parent.width - 2 * Theme.space-4;
             framed: false;
             show-spinner: false;
-            title: "No sweep yet";
-            caption: "Run Find range to analyse it.";
+            title: @tr("Analytics overlay, empty-state title" => "No sweep yet");
+            caption: @tr("Analytics overlay, empty-state caption" => "Run Find range to analyse it.");
         }
         if root.too-few: FFLoadingPanel {
             x: (parent.width - self.width) / 2;
@@ -179,8 +179,8 @@ export component FFAnalyticsOverlay inherits FFAppear {
             width: parent.width - 2 * Theme.space-4;
             framed: false;
             show-spinner: false;
-            title: "Not enough images";
-            caption: "Load at least two images.";
+            title: @tr("Analytics overlay, empty-state title" => "Not enough images");
+            caption: @tr("Analytics overlay, empty-state caption" => "Load at least two images.");
         }
         if Shell.analytics-state == "failed": FFLoadingPanel {
             x: (parent.width - self.width) / 2;
@@ -189,7 +189,7 @@ export component FFAnalyticsOverlay inherits FFAppear {
             framed: false;
             show-spinner: false;
             tone: "failed";
-            title: "Analysis failed";
+            title: @tr("Analytics overlay, failure title" => "Analysis failed");
             caption: Shell.analytics-error;
         }
     }

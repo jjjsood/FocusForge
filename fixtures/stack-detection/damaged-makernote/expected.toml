@@ -1,0 +1,5 @@
+[[group]]
+files = ["P5140001.tif", "P5140002.tif", "P5140003.tif", "P5140004.tif", "P5140005.tif", "P5140006.tif", "P5140007.tif", "P5140008.tif", "P5140009.tif", "P5140010.tif", "P5140011.tif", "P5140012.tif"]
+reason = "directory"
+confidence = "likely"
+kind = "manual"

@@ -16,7 +16,7 @@ export component ComparisonWindow inherits Window {
     preferred-width: 820px;
     preferred-height: 600px;
     no-frame: true;
-    title: "FocusForge comparison";
+    title: @tr("Comparison window, title" => "FocusForge comparison");
     background: Theme.surface-base;
     default-font-family: Theme.font-family;
     forward-focus: pane-focus;
@@ -26,7 +26,7 @@ export component ComparisonWindow inherits Window {
     in property <bool> pane-label-icon: false;
     in property <bool> pane-label-swatch: false;
     in property <color> pane-label-icon-color;
-    in property <string> bar-title: "FocusForge — Frame";
+    in property <string> bar-title: @tr("Comparison window, title bar" => "FocusForge — Frame");
     in property <[string]> message-lines: [];
     in property <bool> project-loaded: false;
     in property <length> image-x;
@@ -224,8 +224,10 @@ export component ComparisonWindow inherits Window {
     live-placeholder := FFPanePlaceholder {
         x: pane.x + (pane.width - self.width) / 2;
         y: pane.y + (pane.height - self.height) / 2;
-        title: root.live-preview-reason != "" ? LivePaneCopy.no-preview-title : LivePaneCopy.title;
+        title: root.live-preview-reason != "" ? LivePaneCopy.no-preview-title
+            : root.live-pane == "frame" ? LivePaneCopy.frame-title : LivePaneCopy.composite-title;
         body: root.live-preview-reason;
+        bare: true;
         visible: root.live-pane != "";
     }
 

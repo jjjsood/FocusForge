@@ -239,6 +239,9 @@ fn render_schema(algo: &AlgorithmReport<'_>) -> String {
         if p.has_host_default {
             lines.push("    host default: present, evaluated".to_string());
         }
+        if let Some(switch) = &p.desc.enabled_by {
+            lines.push(format!("    used only with {switch}=true"));
+        }
     }
     if let Some(defaults) = &algo.project_defaults {
         lines.push("  project settings default:".to_string());

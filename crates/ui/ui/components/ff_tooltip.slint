@@ -2,22 +2,27 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFKeyCap } from "ff_key_cap.slint";
 
 export component FFTooltip inherits Rectangle {
     in property <string> text: "";
     // A second line under `text`, shown only when it is not empty.
     in property <string> detail: "";
+    // The keys of a shortcut, one cap each, in a row under the text.
+    in property <[string]> keys: [];
     in property <length> tooltip-max-width: ShellGeometry.tooltip-width;
 
     property <length> available-content-width: max(1px, root.tooltip-max-width - 2 * Theme.space-2);
     property <length> balanced-content-width: content.preferred-width > self.available-content-width
         ? content.preferred-width / ceil(content.preferred-width / self.available-content-width)
         : content.preferred-width;
+    property <length> key-row-height: root.keys.length > 0 ? Theme.space-1 + ShellGeometry.key-cap-height : 0px;
 
-    width: min(root.tooltip-max-width, self.balanced-content-width + 2 * Theme.space-2);
-    height: content.preferred-height + 2 * Theme.space-2;
+    width: min(root.tooltip-max-width,
+        max(self.balanced-content-width, caps.preferred-width) + 2 * Theme.space-2);
+    height: content.preferred-height + root.key-row-height + 2 * Theme.space-2;
     background: Theme.surface-overlay;
-    border-radius: Theme.radius-sm;
+    border-radius: Theme.radius-small;
 
     content := Text {
         x: Theme.space-2;
@@ -28,5 +33,14 @@ export component FFTooltip inherits Rectangle {
         font-size: Theme.text-body.size;
         font-weight: Theme.text-body.weight;
         wrap: word-wrap;
+    }
+
+    caps := HorizontalLayout {
+        x: Theme.space-2;
+        y: Theme.space-2 + content.preferred-height + Theme.space-1;
+        width: self.preferred-width;
+        height: ShellGeometry.key-cap-height;
+        spacing: ShellGeometry.key-cap-gap;
+        for key in root.keys: FFKeyCap { text: key; }
     }
 }

@@ -98,6 +98,7 @@ fn row(id: &str, label: &str, help: &str, kind: ParamKind, default: ParamValue) 
         advanced: false,
         auto: None,
         host_default: None,
+        enabled_by: None,
         stack_max: None,
     }
 }

@@ -14,12 +14,15 @@
 //! `f32`, before pyramid levels) does not fit in memory, so a "just load the
 //! frame" method is not a shortcut, it is a way to run out of RAM.
 
+mod capture_info;
 mod error;
 mod frame;
 mod frame_cache;
 mod frame_set;
 mod grouping;
 mod jpeg;
+mod makernote;
+mod mem_stack;
 mod metadata;
 mod orientation;
 mod paths;
@@ -29,15 +32,19 @@ pub mod test_frames;
 pub(crate) mod tiff;
 
 pub use crate::tile::{Rect, Tile};
+pub use capture_info::{BodyId, CaptureInfo, MakerNote, capture_info};
 pub(crate) use error::cache_refusal_message;
 pub use error::{Refusal, TiffError};
 pub use frame::{DevelopStore, FrameDesc, FrameError, FrameReader, RawIdentity};
 pub use frame_set::{FrameSet, ReaderKind, classify_header, open_frame_set, open_frame_set_with};
 pub use grouping::{
-    CaptureTime, GROUP_GAP, Group, GroupSignal, Proposal, capture_time, one_group,
+    Boundary, CaptureTime, Confidence, DeviceChange, ExposureChange, GROUP_GAP, Group,
+    GroupSequence, GroupSignal, Proposal, SplitReason, capture_time, one_group,
     parse_exif_datetime, propose, propose_with_progress,
 };
 pub use jpeg::{JpegError, JpegStack};
+pub use makernote::{SequenceKind, SequenceMark};
+pub use mem_stack::MemStack;
 pub(crate) use metadata::{
     IccOrigin, MetadataPlan, XMP_APP1_HEADER, dng_entries, exif_blob, icc_tag_entry,
     iptc_tag_entry, photoshop_iptc_segment, resolve_plan, set_entry, xmp_tag_entry,

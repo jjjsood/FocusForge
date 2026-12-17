@@ -26,7 +26,7 @@ struct Params {
 // One invocation per pixel of the read rect: peaks = max(peaks, scores).
 @compute @workgroup_size(64)
 fn fold(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+    let i = linear_index(global_id);
     if (i >= params.width * params.height) {
         return;
     }
@@ -36,7 +36,7 @@ fn fold(@builtin(global_invocation_id) global_id: vec3<u32>) {
 // One invocation per pixel of the interior: counts its peak's bin.
 @compute @workgroup_size(64)
 fn bin(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+    let i = linear_index(global_id);
     if (i >= params.iw * params.ih) {
         return;
     }

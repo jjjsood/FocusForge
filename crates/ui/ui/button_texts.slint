@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// What a dialog button does, looked up by the key of its label.
+
+export global ButtonTexts {
+    public pure function tooltip(key: string) -> string {
+        if key == "SaveAndClose" { return @tr("Close guard, button tooltip" => "Write the project file, then close the tab"); }
+        if key == "CloseAnyway" { return @tr("Close guard, button tooltip" => "Close the tab and lose what is not saved"); }
+        if key == "SaveAndFuse" { return @tr("Close guard, button tooltip" => "Keep your strokes in a checkpoint, then fuse"); }
+        if key == "FuseAnyway" { return @tr("Close guard, button tooltip" => "Fuse now and lose the unsaved strokes"); }
+        if key == "SaveFirstThenRestore" { return @tr("Close guard, button tooltip" => "Keep your strokes in a checkpoint, then go back"); }
+        if key == "DiscardAndRestore" { return @tr("Close guard, button tooltip" => "Go back and lose the unsaved strokes"); }
+        if key == "SaveAllAndQuit" { return @tr("Close guard, button tooltip" => "Write every unsaved project, then leave"); }
+        if key == "QuitWithoutSaving" { return @tr("Close guard, button tooltip" => "Leave and lose what is not saved"); }
+        if key == "AddConfirm" { return @tr("Frame change dialog, button tooltip" => "Add the images and start a new fusion; checkpoints stay"); }
+        if key == "MoveConfirm" { return @tr("Frame change dialog, button tooltip" => "Apply the new order and start a new fusion; checkpoints stay"); }
+        if key == "SortConfirm" { return @tr("Frame change dialog, button tooltip" => "Reorder the images and start a new fusion; checkpoints stay"); }
+        if key == "RemoveConfirm" { return @tr("Frame change dialog, button tooltip" => "Take the image out and fuse the rest; checkpoints stay"); }
+        if key == "Replace" { return @tr("Duplicate images question, button tooltip" => "Use the new files instead of the ones with the same name"); }
+        if key == "KeepExisting" { return @tr("Duplicate images question, button tooltip" => "Add only the new images and leave the rest as they are"); }
+        if key == "ExcludeInstead" { return @tr("Frame change dialog, button tooltip" => "Leave the image in the list but skip it when fusing"); }
+        if key == "NewProjectInstead" { return @tr("Frame change dialog, button tooltip" => "Open a copy as a new project; this one stays as it is"); }
+        if key == "RefusalCancel" { return @tr("Refusal dialog, button tooltip" => "Leave this message and change nothing"); }
+        if key == "RefusalChooseFolder" { return @tr("Refusal dialog, button tooltip" => "Pick a different folder"); }
+        if key == "FindFrames" { return @tr("Refusal dialog, button tooltip" => "Pick the folder that holds the missing frames"); }
+        if key == "RefusalClose" { return @tr("Refusal dialog, button tooltip" => "Dismiss this message"); }
+        if key == "RefusalOk" { return @tr("Refusal dialog, button tooltip" => "Dismiss this message"); }
+        return "";
+    }
+}

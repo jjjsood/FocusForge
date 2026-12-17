@@ -10,6 +10,8 @@
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
 import { FFScrollbar } from "ff_scrollbar.slint";
+import { FFRowText } from "ff_row_text.slint";
+import { FFWidestText } from "ff_widest_text.slint";
 
 export component FFMenuList inherits Rectangle {
     in property <[string]> choices: [];
@@ -41,13 +43,24 @@ export component FFMenuList inherits Rectangle {
     callback scrollbar-pointer(int, length, length, length, length);
     callback scrollbar-dragged(length, length, length);
 
+    // The width a `check-leading` list needs for its widest choice or note;
+    // 0 for any other list.
+    out property <length> needed-width: root.check-leading
+        ? 2 * Theme.space-3 + root.check-width + Theme.space-1
+            + max(choice-fit.preferred-width, note-fit.preferred-width)
+        : 0px;
+
+    property <length> check-width: 16px;
     property <length> rows-height: root.check-leading ? rows.preferred-height : root.choices.length * 24px;
     property <bool> scrolls: root.rows-height > root.height-limit;
 
     height: min(root.rows-height, root.height-limit);
     background: Theme.surface-overlay;
-    border-radius: root.check-leading ? Theme.radius-md : 0px;
+    border-radius: root.check-leading ? Theme.radius-field : 0px;
     clip: root.scrolls;
+
+    choice-fit := FFWidestText { texts: root.choices; weight: Theme.text-body.weight; }
+    note-fit := FFWidestText { texts: root.choice-notes; weight: Theme.text-body.weight; }
 
     scroller := Flickable {
         content-height: root.rows-height;
@@ -62,20 +75,25 @@ export component FFMenuList inherits Rectangle {
                 height: !root.check-leading ? 24px : root.choice-notes[i] != "" ? 44px : 28px;
                 property <bool> accent-chosen: root.check-leading && root.chosen-accent && root.choice-ids[i] == root.selected;
 
-                background: self.accent-chosen ? Theme.accent-subtle
-                    : !root.disabled-choices[i] && (option-area.has-hover || i == root.focused-index) ? Theme.surface-hover : transparent;
+                background: self.accent-chosen ? Theme.accent-subtle : transparent;
                 accessible-role: button;
                 accessible-label: choice-label;
                 accessible-enabled: !root.disabled-choices[i];
                 accessible-checked: root.choice-ids[i] == root.selected;
 
+                // The entry the pointer or the keyboard is on.
+                property <bool> tinted: !root.disabled-choices[i] && !self.accent-chosen
+                    && (option-area.has-hover || i == root.focused-index);
+                if option-row.tinted: tint := Rectangle {
+                    background: Theme.row-tint-neutral;
+                }
                 if root.check-leading: HorizontalLayout {
                     padding-left: Theme.space-3;
                     padding-right: Theme.space-3;
                     spacing: Theme.space-1;
 
                     Text {
-                        width: root.chosen-accent ? 0px : 16px;
+                        width: root.chosen-accent ? 0px : root.check-width;
                         text: root.chosen-accent || root.choice-ids[i] != root.selected ? "" : "\u{2713}";
                         color: Theme.text-primary;
                         font-size: Theme.text-value.size;
@@ -84,17 +102,21 @@ export component FFMenuList inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
 
-                        Text {
+                        FFRowText {
                             text: choice-label;
                             color: root.disabled-choices[i] ? Theme.text-disabled
                                 : option-row.accent-chosen ? Theme.accent-default : Theme.text-primary;
                             font-size: Theme.text-value.size;
+                            font-weight: Theme.text-body.weight;
+                            vertical-alignment: top;
                             overflow: elide;
                         }
-                        if root.choice-notes[i] != "": Text {
+                        if root.choice-notes[i] != "": FFRowText {
+                            hint: true;
                             text: root.choice-notes[i];
                             color: Theme.text-disabled;
                             font-size: Theme.text-body.size;
+                            vertical-alignment: top;
                             overflow: elide;
                         }
                     }
@@ -104,18 +126,19 @@ export component FFMenuList inherits Rectangle {
                     padding-right: root.scrolls ? Theme.space-2 + Theme.space-1 + ShellGeometry.scrollbar-width : Theme.space-2;
                     spacing: Theme.space-2;
 
-                    Text {
+                    FFRowText {
                         text: choice-label;
                         color: root.chosen-accent && root.choice-ids[i] == root.selected ? Theme.accent-default : Theme.text-primary;
                         font-size: Theme.text-value.size;
+                        font-weight: Theme.text-body.weight;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                     if root.show-choice-ids: Text {
                         text: root.choice-ids[i];
-                        color: Theme.text-disabled;
-                        font-size: Theme.text-section.size;
+                        color: option-row.tinted ? Theme.text-secondary : Theme.text-disabled;
+                        font-size: Theme.text-pill.size;
                         vertical-alignment: center;
                     }
                     if root.choice-ids[i] == root.selected && !root.chosen-accent: Text {

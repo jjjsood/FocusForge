@@ -5,19 +5,24 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFFocusOutline } from "ff_focus_outline.slint";
 import { FFKeyCap } from "ff_key_cap.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFSearchField inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
     // Keyboard focus.
     in property <bool> focused: false;
-    in property <[string]> key-caps: ["Ctrl", "K"];
+    in property <[string]> key-caps: [@tr("keyboard key" => "Ctrl"), @tr("keyboard key" => "K")];
     callback clicked();
 
     width: ShellGeometry.search-field-width;
-    height: ShellGeometry.toolbar-button-height;
-    background: Theme.surface-base;
+    height: ShellGeometry.field-height;
+    background: Theme.field-fill;
+    border-radius: Theme.radius-field;
     border-width: 1px;
-    border-color: root.focused ? Theme.accent-default : Theme.border-strong;
+    border-color: Theme.field-border;
 
     glyph := Image {
         x: ShellGeometry.search-field-inset;
@@ -30,7 +35,7 @@ export component FFSearchField inherits Rectangle {
     hint := Text {
         x: ShellGeometry.search-field-inset + Theme.icon-md + ShellGeometry.search-field-inset;
         height: parent.height;
-        text: "Search tools";
+        text: @tr("Search field, button" => "Search tools");
         color: Theme.text-muted;
         font-size: Theme.text-body.size;
         font-weight: Theme.text-body.weight;
@@ -45,8 +50,16 @@ export component FFSearchField inherits Rectangle {
 
     TouchArea {
         accessible-role: button;
-        accessible-label: "Search tools";
+        accessible-label: @tr("Search field, button" => "Search tools");
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+    }
+
+    if root.focused: FFFocusOutline {
+        radius: Theme.radius-field;
+    }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

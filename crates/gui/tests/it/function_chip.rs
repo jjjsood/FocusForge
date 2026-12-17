@@ -7,7 +7,7 @@
 use crate::common;
 use focusforge_core::params::{ParamDesc, ParamKind, ParamValue, ParamValues};
 use focusforge_core::project::BrushMode;
-use focusforge_gui::function_bar::{chip_model, flyout_model};
+use focusforge_gui::function_bar::{ChipModel, chip_model, flyout_model};
 use focusforge_gui::function_registry::{
     Availability, EditorFunction, EditorState, FUNCTIONS, FunctionId,
 };
@@ -15,11 +15,17 @@ use focusforge_gui::input_map::{
     Action, Binding, Button, InputTable, Modifiers, Trigger, key_caps,
 };
 use focusforge_gui::settings_panel::{RowKind, control_kind, slider_fraction};
-use focusforge_gui::{AppController, ChromeKey, ShellEvent, ShellMode};
+use focusforge_gui::texts::{TextKey, english};
+use focusforge_gui::{AppController, ChromeKey, LabelMark, ShellEvent, ShellMode};
 
-use common::{fused_tab, record_events, scratch_controller, searchable_editor_controller};
+use common::{
+    fused_tab, install_english_function_names, record_events, scratch_controller,
+    searchable_editor_controller,
+};
 
-const NEEDS_STACK: &str = "Fuse the stack first";
+const NEEDS_STACK: TextKey = TextKey::FunctionNeedsStack;
+const BRUSH: TextKey = TextKey::FunctionBrush;
+const PIPETTE: TextKey = TextKey::FunctionPipette;
 
 fn entry(id: FunctionId) -> &'static EditorFunction {
     FUNCTIONS.iter().find(|f| f.id == id).expect("registered")
@@ -60,6 +66,7 @@ fn desc(id: &str, kind: ParamKind, default: ParamValue) -> ParamDesc {
         advanced: false,
         auto: None,
         host_default: None,
+        enabled_by: None,
         stack_max: None,
     }
 }
@@ -233,7 +240,7 @@ fn flyout_model_reads_values_at_the_step_with_the_unit() {
     let mode = &m.rows[3];
     assert_eq!(mode.kind, "enum");
     assert_eq!(mode.choices, ["Normal", "Lighten", "Darken", "Detail"]);
-    assert_eq!(mode.selected, "Normal", "the selected label");
+    assert_eq!(mode.selected, "normal", "the selected variant's id");
     assert!(!m.rows[4].on, "preview starts off");
 }
 
@@ -247,15 +254,12 @@ fn flyout_model_header_carries_the_label_and_the_bound_key() {
     };
 
     let p = model(pipette, &table);
-    assert_eq!(p.title, "Pipette");
+    assert_eq!(p.title, PIPETTE);
     assert_eq!(p.key_caps, ["Alt", "Click"]);
     assert!(p.rows.is_empty(), "an empty set has no rows");
-    assert_eq!(
-        p.how_to,
-        Some("Use the shortcut above on the result to pick the frame that spot came from.")
-    );
+    assert_eq!(p.how_to, Some(TextKey::FunctionPipetteHowTo));
     let b = model(brush, &table);
-    assert_eq!((b.title, b.key_caps.len(), b.how_to), ("Brush", 0, None));
+    assert_eq!((b.title, b.key_caps.len(), b.how_to), (BRUSH, 0, None));
 
     let mut rebound = InputTable::default();
     let alt_click = rebound
@@ -508,9 +512,25 @@ fn function_chips_list_the_registry_and_mark_the_open_flyout() {
     c.toggle_function_flyout(FunctionId::Pipette);
     let open: Vec<bool> = c.function_chips().iter().map(|m| m.open).collect();
     assert_eq!(open, vec![false, true]);
+    // A size dot takes the colour of the selected source frame, the colour
+    // the pane label's dot carries; a chip drawn with a glyph has none.
+    let Some(LabelMark::Swatch(source)) = c.frame_pane_label_mark() else {
+        panic!("a fused tab shows a frame label with a colour dot");
+    };
+    let brush = c.function_chip(FunctionId::Brush, false);
+    assert!(brush.dot_diameter.is_some(), "the Brush chip draws a dot");
     assert_eq!(
         c.function_chips()[0],
-        c.function_chip(FunctionId::Brush, false)
+        ChipModel {
+            dot_color: Some(source),
+            ..brush
+        }
+    );
+    assert!(
+        c.function_chips()
+            .iter()
+            .all(|m| m.dot_color.is_some() == m.dot_diameter.is_some()),
+        "only a chip with a dot carries a dot colour"
     );
     c.toggle_function_flyout(FunctionId::Pipette);
     assert!(c.function_chips().iter().all(|m| !m.open));
@@ -603,6 +623,79 @@ fn muted_chip_body_click_does_nothing() {
     assert!(c.function_flyout(FunctionId::Pipette).locked);
 }
 
+// tier: mantis-64; layer: GUI view
+#[test]
+fn choice_selection_reports_the_variant_id_in_the_flyout() {
+    use focusforge_gui::{ParamTexts, Shell};
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use slint::{ComponentHandle as _, Model as _};
+
+    let mut c = fused_tab("choice_by_id_flyout", 1);
+    assert!(c.set_mode(ShellMode::Editor));
+    c.toggle_function_flyout(FunctionId::Brush);
+    let rig = common::headless(c);
+    focusforge_gui::window_language::apply(Some("qps"));
+    let shell = rig.app.global::<Shell>();
+    shell.set_show_empty_state(false);
+    shell.set_mode("editor".into());
+    let push = || {
+        focusforge_gui::bridge::push_editor_toolbar(&rig.app, &rig.controller.lock().unwrap());
+        // The flyout unfolds over a motion, clipped until it settles; its
+        // timers take the controller, so the lock is released first.
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
+    };
+    push();
+
+    let texts = rig.app.global::<ParamTexts>();
+    let setting = |id: &str, english: &str| {
+        let worded = texts.invoke_label("function/brush".into(), id.into(), english.into());
+        assert_ne!(worded, english);
+        worded
+    };
+    let choice = |id: &str, english: &str| {
+        let worded = texts.invoke_choice(
+            "function/brush".into(),
+            "mode".into(),
+            id.into(),
+            english.into(),
+        );
+        assert_ne!(worded, english);
+        worded
+    };
+    let (normal, darken) = (choice("normal", "Normal"), choice("darken", "Darken"));
+    let row = |id: &str| {
+        let rows = shell.get_flyout_rows();
+        rows.iter().find(|r| r.id == id).expect("a brush setting")
+    };
+    let chip = || shell.get_function_chips().row_data(0).unwrap().value_text;
+    assert_eq!(row("size").label, setting("size", "Size"));
+    assert_eq!(row("mode").value_text, normal);
+    assert_eq!(chip(), normal);
+
+    let segment = |label: &str| {
+        ElementHandle::find_by_accessible_label(&rig.app, label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("no segment {label:?}"))
+    };
+    assert_eq!(segment(&normal).accessible_checked(), Some(true));
+    let position = common::element_center(&segment(&darken));
+    let button = PointerEventButton::Left;
+    for event in [
+        WindowEvent::PointerMoved { position },
+        WindowEvent::PointerPressed { position, button },
+        WindowEvent::PointerReleased { position, button },
+    ] {
+        rig.app.window().dispatch_event(event);
+    }
+
+    let mode = rig.controller.lock().unwrap().brush_toolbar_view().mode;
+    assert_eq!(mode, BrushMode::Darken);
+    push();
+    assert_eq!(segment(&darken).accessible_checked(), Some(true));
+    assert_eq!(chip(), darken);
+}
+
 #[test]
 fn brush_chip_shows_mode_and_size_dot() {
     let mut c = fused_tab("chip_mode_dot", 1);
@@ -619,8 +712,13 @@ fn brush_chip_shows_mode_and_size_dot() {
         assert_eq!(value(&c).as_deref(), Some(text), "key {key}");
     }
     c.toggle_function_flyout(FunctionId::Brush);
-    for text in ["Detail", "Darken", "Lighten", "Normal"] {
-        c.flyout_choice_selected("mode", text);
+    for (variant, text) in [
+        ("detail", "Detail"),
+        ("darken", "Darken"),
+        ("lighten", "Lighten"),
+        ("normal", "Normal"),
+    ] {
+        c.flyout_choice_selected("mode", variant);
         assert_eq!(value(&c).as_deref(), Some(text), "flyout {text}");
     }
 
@@ -654,7 +752,7 @@ fn search_ids(c: &AppController) -> Vec<FunctionId> {
         .collect()
 }
 
-fn chip_labels(c: &AppController) -> Vec<(&'static str, bool)> {
+fn chip_labels(c: &AppController) -> Vec<(TextKey, bool)> {
     c.function_chips()
         .iter()
         .map(|m| (m.label, m.temporary))
@@ -665,7 +763,7 @@ fn chip_labels(c: &AppController) -> Vec<(&'static str, bool)> {
 fn function_bar_capacity_gates_the_search() {
     let mut c = fused_tab("capacity_gate", 1);
     assert!(c.set_mode(ShellMode::Editor));
-    let all = [("Brush", false), ("Pipette", false)];
+    let all = [(BRUSH, false), (PIPETTE, false)];
     assert!(
         !c.function_search_available(),
         "two functions fit three pins"
@@ -692,7 +790,7 @@ fn function_bar_capacity_gates_the_search() {
     c.open_function_search();
     assert!(c.function_search_open());
     c.set_pinned_functions(&[FunctionId::BRUSH]);
-    assert_eq!(chip_labels(&c), [("Brush", false)]);
+    assert_eq!(chip_labels(&c), [(BRUSH, false)]);
 }
 
 #[test]
@@ -708,7 +806,7 @@ fn pins_toggle_follows_the_bar() {
     };
 
     toggle(&mut c, FunctionId::Pipette);
-    assert_eq!(chip_labels(&c), [("Brush", false)]);
+    assert_eq!(chip_labels(&c), [(BRUSH, false)]);
     let rows: Vec<_> = c
         .function_search_groups()
         .into_iter()
@@ -716,29 +814,29 @@ fn pins_toggle_follows_the_bar() {
         .map(|r| (r.pinned, r.pin_enabled))
         .collect();
     assert_eq!(rows, [(true, true), (false, true)]);
-    assert_eq!(c.function_search_footer(), "1 of 3 pinned");
+    assert_eq!(english(&c.function_search_footer()), "1 of 3 pinned");
     toggle(&mut c, FunctionId::Pipette);
-    assert_eq!(chip_labels(&c), [("Brush", false), ("Pipette", false)]);
-    assert_eq!(c.function_search_footer(), "2 of 3 pinned");
+    assert_eq!(chip_labels(&c), [(BRUSH, false), (PIPETTE, false)]);
+    assert_eq!(english(&c.function_search_footer()), "2 of 3 pinned");
 
     // Brush is the tool in use: unpinning it leaves a temporary chip.
     toggle(&mut c, FunctionId::BRUSH);
-    assert_eq!(chip_labels(&c), [("Pipette", false), ("Brush", true)]);
+    assert_eq!(chip_labels(&c), [(PIPETTE, false), (BRUSH, true)]);
     toggle(&mut c, FunctionId::BRUSH);
-    assert_eq!(chip_labels(&c), [("Brush", false), ("Pipette", false)]);
+    assert_eq!(chip_labels(&c), [(BRUSH, false), (PIPETTE, false)]);
 
     // An unpinned function that is not in use leaves at once and keeps a
     // temporary chip that is already there.
     toggle(&mut c, FunctionId::BRUSH);
     toggle(&mut c, FunctionId::Pipette);
-    assert_eq!(chip_labels(&c), [("Brush", true)]);
+    assert_eq!(chip_labels(&c), [(BRUSH, true)]);
     toggle(&mut c, FunctionId::Pipette);
-    assert_eq!(chip_labels(&c), [("Pipette", false), ("Brush", true)]);
+    assert_eq!(chip_labels(&c), [(PIPETTE, false), (BRUSH, true)]);
 
     // The pipette in use replaces another temporary chip.
     c.select_function(FunctionId::Pipette);
     toggle(&mut c, FunctionId::Pipette);
-    assert_eq!(chip_labels(&c), [("Pipette", true)]);
+    assert_eq!(chip_labels(&c), [(PIPETTE, true)]);
 }
 
 #[test]
@@ -754,30 +852,31 @@ fn pins_accept_muted_function() {
     };
     assert_eq!(pipette(&c), Some((true, true, true)));
     c.toggle_function_pin(FunctionId::Pipette);
-    assert_eq!(chip_labels(&c), [("Brush", false)]);
+    assert_eq!(chip_labels(&c), [(BRUSH, false)]);
     assert_eq!(pipette(&c), Some((true, false, true)));
     c.toggle_function_pin(FunctionId::Pipette);
-    assert_eq!(chip_labels(&c), [("Brush", false), ("Pipette", false)]);
+    assert_eq!(chip_labels(&c), [(BRUSH, false), (PIPETTE, false)]);
     assert_eq!(pipette(&c), Some((true, true, true)));
 }
 
 #[test]
 fn function_search_lists_every_registered_function_and_nothing_else() {
     let mut c = searchable_editor_controller("search_lists");
+    install_english_function_names(&mut c);
     assert!(!c.function_search_open());
     c.open_function_search();
     assert!(c.function_search_open());
 
     let groups = c.function_search_groups();
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].label, "Retouch");
+    assert_eq!(groups[0].label, TextKey::FunctionHeadingRetouch);
     let rows = &groups[0].rows;
     let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
     assert_eq!(ids, FunctionId::ALL);
-    assert_eq!(rows[0].label, "Brush");
+    assert_eq!(rows[0].label, BRUSH);
     assert!(rows[0].dot_diameter.is_some() && rows[0].icon.is_none());
     assert!(rows[0].key_caps.is_empty());
-    assert_eq!(rows[1].label, "Pipette");
+    assert_eq!(rows[1].label, PIPETTE);
     assert_eq!(rows[1].icon, Some("pipette"));
     assert_eq!(rows[1].key_caps, ["Alt", "Click"]);
     assert!(rows.iter().all(|r| !r.muted && r.reason.is_none()));
@@ -795,6 +894,7 @@ fn function_search_lists_every_registered_function_and_nothing_else() {
 #[test]
 fn function_search_opening_resets_the_query_and_stays_closed_outside_the_editor() {
     let mut c = fused_tab("search_reset", 1);
+    install_english_function_names(&mut c);
     c.set_function_bar_capacity(1);
     assert!(c.set_mode(ShellMode::Stacking));
     c.open_function_search();
@@ -839,34 +939,34 @@ fn function_search_choosing_opens_function_with_flyout() {
     let mut c = searchable_editor_controller("search_choose");
     assert_eq!(
         chip_labels(&c),
-        [("Brush", false), ("Pipette", false)],
+        [(BRUSH, false), (PIPETTE, false)],
         "every function is pinned until pins are set"
     );
 
     c.set_pinned_functions(&[FunctionId::BRUSH]);
-    assert_eq!(chip_labels(&c), [("Brush", false)]);
+    assert_eq!(chip_labels(&c), [(BRUSH, false)]);
     let before = c.brush_toolbar_view();
 
     c.open_function_search();
     c.function_search_chosen(FunctionId::Pipette);
     assert!(!c.function_search_open());
-    assert_eq!(chip_labels(&c), [("Brush", false), ("Pipette", true)]);
+    assert_eq!(chip_labels(&c), [(BRUSH, false), (PIPETTE, true)]);
     let chips = c.function_chips();
     assert!(chips[1].open && !chips[0].open);
-    assert_eq!(c.open_flyout().expect("Pipette's flyout").title, "Pipette");
+    assert_eq!(c.open_flyout().expect("Pipette's flyout").title, PIPETTE);
     assert_eq!(c.brush_toolbar_view(), before, "choosing selects nothing");
     assert!(chips[0].active && !chips[1].active);
 
     c.set_pinned_functions(&[]);
-    assert_eq!(chip_labels(&c), [("Pipette", true)]);
+    assert_eq!(chip_labels(&c), [(PIPETTE, true)]);
     c.open_function_search();
     c.function_search_chosen(FunctionId::BRUSH);
-    assert_eq!(chip_labels(&c), [("Brush", true)]);
+    assert_eq!(chip_labels(&c), [(BRUSH, true)]);
     c.open_function_search();
     c.function_search_chosen(FunctionId::Pipette);
     assert_eq!(
         chip_labels(&c),
-        [("Pipette", true)],
+        [(PIPETTE, true)],
         "one temporary chip, the latest"
     );
 
@@ -875,7 +975,7 @@ fn function_search_choosing_opens_function_with_flyout() {
     c.function_search_chosen(FunctionId::BRUSH);
     assert_eq!(
         chip_labels(&c),
-        [("Brush", false), ("Pipette", true)],
+        [(BRUSH, false), (PIPETTE, true)],
         "a pinned choice keeps the temporary chip"
     );
     assert!(c.function_chips()[0].open && !c.function_chips()[1].open);
@@ -883,7 +983,7 @@ fn function_search_choosing_opens_function_with_flyout() {
     c.set_pinned_functions(&FunctionId::ALL);
     assert_eq!(
         chip_labels(&c),
-        [("Brush", false), ("Pipette", false)],
+        [(BRUSH, false), (PIPETTE, false)],
         "pinning the temporary function makes it a pinned chip"
     );
 }
@@ -920,7 +1020,7 @@ fn function_search_temporary_chip_is_not_saved() {
 
     let mut fresh = searchable_editor_controller("search_not_saved_fresh");
     fresh.install_recent(vec![], dir.path().to_path_buf());
-    assert_eq!(chip_labels(&fresh), [("Brush", false), ("Pipette", false)]);
+    assert_eq!(chip_labels(&fresh), [(BRUSH, false), (PIPETTE, false)]);
 }
 
 #[test]
@@ -990,7 +1090,7 @@ fn highlighted(c: &AppController) -> Vec<FunctionId> {
         .collect()
 }
 
-type Choice = (Vec<(&'static str, bool)>, Option<&'static str>, bool, bool);
+type Choice = (Vec<(TextKey, bool)>, Option<TextKey>, bool, bool);
 
 /// What a chosen function leaves behind: the chips, the open flyout, whether
 /// the search is still open and whether the pipette is armed.
@@ -1025,6 +1125,7 @@ fn without_worker_wakes(events: &std::sync::Mutex<Vec<ShellEvent>>) -> Vec<Shell
 /// typed.
 fn searching(name: &str, pins: &[FunctionId], query: &str) -> AppController {
     let mut c = searchable_editor_controller(name);
+    install_english_function_names(&mut c);
     c.set_pinned_functions(pins);
     c.open_function_search();
     c.function_search_edited(query);
@@ -1124,7 +1225,7 @@ fn function_search_highlight_and_enter() {
     muted.function_search_move_highlight(1);
     muted.function_search_accept();
     let flyout = muted.open_flyout().expect("the muted flyout opens");
-    assert_eq!(flyout.title, "Pipette");
+    assert_eq!(flyout.title, PIPETTE);
     assert_eq!(flyout.notice, Some(NEEDS_STACK));
     assert_eq!(muted.brush_toolbar_view(), before, "nothing selected");
     assert!(!muted.function_search_open());
@@ -1172,4 +1273,41 @@ fn function_search_escape_closes_search_then_flyout() {
     c.toggle_projects_overlay();
     assert_eq!(c.chrome_key(esc, none), ChromeKey::Consumed);
     assert!(!c.projects_overlay_open());
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn joined_labels_keep_their_value_in_every_language() {
+    use focusforge_gui::{FunctionChipView, Shell};
+    use i_slint_backend_testing::ElementHandle;
+    use slint::ComponentHandle as _;
+
+    let rig = common::headless(scratch_controller("joined_labels"));
+    let shell = rig.app.global::<Shell>();
+    shell.set_show_empty_state(false);
+    shell.set_mode("editor".into());
+    let labels = ["Smudge", "Clone"];
+    let views: Vec<_> = labels
+        .iter()
+        .map(|label| FunctionChipView {
+            id: label.to_lowercase().into(),
+            label: (*label).into(),
+            ..Default::default()
+        })
+        .collect();
+    shell.set_function_chips(std::rc::Rc::new(slint::VecModel::from(views)).into());
+
+    let assert_chevrons = |words: &str| {
+        for label in labels {
+            let name = format!("{label} {words}");
+            let found = ElementHandle::find_by_accessible_label(&rig.app, &name).count();
+            assert_eq!(found, 1, "one chevron named {name:?}");
+        }
+    };
+    assert_chevrons("settings");
+
+    focusforge_gui::window_language::apply(Some("qps"));
+    assert_chevrons("šéţţíñĝš ~~~");
+    focusforge_gui::window_language::apply(Some("en"));
+    assert_chevrons("settings");
 }

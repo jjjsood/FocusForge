@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::params::ParamValues;
+use crate::project::export::ExportFormat;
 
 /// A stacking entry that is not on the list, for feeding [`default_in`].
 struct SyntheticStack(&'static str);
@@ -345,6 +346,78 @@ fn a_schema_with_two_non_advanced_params_fails_the_walk() {
     assert!(why.contains("auto-crop") && why.contains("second"), "{why}");
 }
 
+/// `Err` naming the entry and its target when an `enabled_by` does not name a
+/// different `Bool` entry of the same schema.
+fn enabled_by_targets(params: &[ParamDesc]) -> Result<(), String> {
+    for p in params {
+        let Some(target) = p.enabled_by.as_deref() else {
+            continue;
+        };
+        match params.iter().find(|q| q.id == target) {
+            None => return Err(format!("{} is enabled by missing {target}", p.id)),
+            Some(_) if target == p.id => return Err(format!("{} is enabled by itself", p.id)),
+            Some(q) if !matches!(q.kind, crate::params::ParamKind::Bool) => {
+                return Err(format!(
+                    "{} is enabled by {target}, which is not a bool",
+                    p.id
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_enabled_by_names_a_bool_of_the_same_schema() {
+    let mut dependencies = Vec::new();
+    for entry in algorithms() {
+        enabled_by_targets(entry.params()).unwrap_or_else(|why| panic!("{}: {why}", entry.id()));
+        for p in entry.params().iter().filter(|p| p.enabled_by.is_some()) {
+            dependencies.push((entry.id(), p.id.as_str(), p.enabled_by.as_deref()));
+        }
+    }
+    assert_eq!(
+        dependencies,
+        vec![(
+            "laplacian",
+            "range-projection-radius",
+            Some("range-projection")
+        )]
+    );
+}
+
+#[test]
+fn an_enabled_by_naming_a_missing_or_non_bool_entry_fails_the_walk() {
+    let radius = find("laplacian")
+        .expect("registered")
+        .params()
+        .iter()
+        .find(|p| p.id == "range-projection-radius")
+        .expect("declared")
+        .clone();
+    let mut missing = radius.clone();
+    missing.enabled_by = Some("no-such-switch".to_string());
+    let why = enabled_by_targets(&[missing]).expect_err("a missing target");
+    assert!(
+        why.contains("range-projection-radius") && why.contains("no-such-switch"),
+        "{why}"
+    );
+
+    let levels = find("laplacian").expect("registered").params()[0].clone();
+    let mut wrong = radius.clone();
+    wrong.enabled_by = Some(levels.id.clone());
+    let why = enabled_by_targets(&[levels, wrong]).expect_err("an Int target");
+    assert!(
+        why.contains("range-projection-radius") && why.contains("levels") && why.contains("bool"),
+        "{why}"
+    );
+
+    let mut own = radius;
+    own.enabled_by = Some(own.id.clone());
+    assert!(enabled_by_targets(&[own]).is_err());
+}
+
 #[test]
 fn every_alignment_parameter_is_advanced() {
     for entry in align_algorithms().iter().filter(|a| !a.test_only()) {
@@ -373,6 +446,32 @@ fn role_first_display_names() {
         .label
         .clone();
     assert_eq!(exponent, "Prefer sharpest frame");
+
+    let laplacian = find("laplacian").expect("registered");
+    let entry = |id: &str| {
+        laplacian
+            .params()
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("{id} is declared"))
+    };
+    let projection = entry("range-projection");
+    let radius = entry("range-projection-radius");
+    assert_eq!(projection.label, "Range projection");
+    assert_eq!(radius.label, "Range projection radius");
+    for word in ["dark ring", "slower", "memory"] {
+        assert!(
+            projection.help.contains(word),
+            "{word:?}: {}",
+            projection.help
+        );
+    }
+    assert!(radius.help.contains("noisy"), "{}", radius.help);
+    for p in [projection, radius] {
+        for word in ["opening", "feather", "violation", "counts"] {
+            assert!(!p.help.contains(word), "{word:?}: {}", p.help);
+        }
+    }
 }
 
 #[test]
@@ -387,10 +486,22 @@ fn parameter_help_is_one_plain_sentence() {
     for entry in align_algorithms().iter().filter(|a| !a.test_only()) {
         described.extend(entry.params().iter().map(|p| (entry.id().to_string(), p)));
     }
+    for format in [ExportFormat::Tiff, ExportFormat::Png, ExportFormat::Jpeg] {
+        described.extend(
+            crate::project::export::params_for(format)
+                .iter()
+                .map(|p| (format.id().to_string(), p)),
+        );
+    }
+    described.extend(
+        crate::step_plan::PLAN_PARAMS
+            .iter()
+            .map(|p| ("step-plan".to_string(), p)),
+    );
     assert_eq!(
         described.len(),
-        9 + 1 + 2 + 2 + 6,
-        "the nine project parameters plus the fusion and alignment schemas"
+        9 + 4 + 3 + 2 + 6 + (2 + 2 + 2) + 8,
+        "the project, fusion and alignment schemas, the TIFF, PNG and JPEG export schemas and the step plan"
     );
     for (owner, p) in described {
         let help = p.help.as_str();

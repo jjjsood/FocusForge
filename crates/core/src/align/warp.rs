@@ -71,7 +71,10 @@
 //! An affine map whose unclamped footprint lies inside the source window skips
 //! the divide (`w == 1.0`), centre test, clamps and window check: its `f64`
 //! rounding is monotone per axis, so none can fire and no bit changes. A
-//! warped read ([`warp_tile_samples_into`]) allocates its source buffer and,
+//! covered centre has non-negative coordinates, so the integer part is a
+//! truncating cast, equal to `floor`. Pixels are warped a row at a time, the
+//! row-constant products of the affine map formed once in the pinned order.
+//! A warped read ([`warp_tile_samples_into`]) allocates its source buffer and,
 //! only when a pixel is uncovered, the mask; it warps straight into `out`.
 
 use std::num::NonZeroU32;
@@ -173,17 +176,14 @@ pub fn warp_samples_into<S: Sample>(
     }
 
     let window = SourceWindow::new(samples, src_rect, spp, frame, dst, t);
-    for dy in 0..dst.height {
-        for dx in 0..dst.width {
-            let pixel_idx = dy as usize * dst.width as usize + dx as usize;
-            out_covered[pixel_idx] = window.warp_pixel(
-                frame,
-                t,
-                dst.x + dx,
-                dst.y + dy,
-                &mut out_samples[pixel_idx * spp..(pixel_idx + 1) * spp],
-            )?;
-        }
+    let width = dst.width as usize;
+    let rows = out_samples
+        .chunks_exact_mut((width * spp).max(1))
+        .zip(out_covered.chunks_exact_mut(width.max(1)));
+    for (dy, (row, covered)) in rows.enumerate() {
+        window.warp_row(frame, t, (dst.x, 1), dst.y + dy as u32, row, |i, hit| {
+            covered[i] = hit;
+        })?;
     }
 
     Ok(())
@@ -234,6 +234,30 @@ impl<'a, S: Sample> SourceWindow<'a, S> {
         }
     }
 
+    /// The source coordinate of destination pixel `(x, y)` through `t`, or
+    /// `None` when its centre is uncovered.
+    fn centre(&self, frame: (u32, u32), t: &Transform, x: u32, y: u32) -> Option<(f64, f64)> {
+        let (frame_w, frame_h) = frame;
+        if self.interior && self.unit_w {
+            // `map_point` with `w == 1.0`, whose divide changes no bit.
+            let m = t.m;
+            let (x, y) = (x as f64, y as f64);
+            Some((
+                m[0][0] * x + m[0][1] * y + m[0][2],
+                m[1][0] * x + m[1][1] * y + m[1][2],
+            ))
+        } else if self.interior {
+            Some(
+                t.map_point(x as f64, y as f64)
+                    .expect("a constant w admitted at the corners is admitted at every pixel"),
+            )
+        } else {
+            t.map_point(x as f64, y as f64).filter(|&(sx, sy)| {
+                sx >= 0.0 && sx <= (frame_w - 1) as f64 && sy >= 0.0 && sy <= (frame_h - 1) as f64
+            })
+        }
+    }
+
     /// Warps destination pixel `(x, y)` through `t` into `out` (one sample
     /// per channel) and returns whether its centre is covered. An uncovered
     /// pixel writes zero samples.
@@ -245,45 +269,65 @@ impl<'a, S: Sample> SourceWindow<'a, S> {
         y: u32,
         out: &mut [S],
     ) -> Result<bool, AlignError> {
+        let Some((sx, sy)) = self.centre(frame, t, x, y) else {
+            out.fill(S::default());
+            return Ok(false);
+        };
+        self.resample(frame, sx, sy, out)?;
+        Ok(true)
+    }
+
+    /// [`Self::warp_pixel`] over the destination pixels `(x0 + i * x_step, y)`,
+    /// one per `spp` samples of `out_row`; `on_hit(i, covered)` follows each.
+    /// On an interior affine window the row-constant products `m01 * y` and
+    /// `m11 * y` are formed once.
+    fn warp_row(
+        &self,
+        frame: (u32, u32),
+        t: &Transform,
+        (x0, x_step): (u32, u32),
+        y: u32,
+        out_row: &mut [S],
+        mut on_hit: impl FnMut(usize, bool),
+    ) -> Result<(), AlignError> {
+        if self.interior && self.unit_w {
+            let m = t.m;
+            let (row_x, row_y) = (m[0][1] * y as f64, m[1][1] * y as f64);
+            for (i, px) in out_row.chunks_exact_mut(self.spp).enumerate() {
+                let x = (x0 + i as u32 * x_step) as f64;
+                self.resample(
+                    frame,
+                    m[0][0] * x + row_x + m[0][2],
+                    m[1][0] * x + row_y + m[1][2],
+                    px,
+                )?;
+                on_hit(i, true);
+            }
+        } else {
+            for (i, px) in out_row.chunks_exact_mut(self.spp).enumerate() {
+                let hit = self.warp_pixel(frame, t, x0 + i as u32 * x_step, y, px)?;
+                on_hit(i, hit);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resamples the covered source coordinate `(sx, sy)` into `out`, one
+    /// sample per channel.
+    fn resample(
+        &self,
+        frame: (u32, u32),
+        sx: f64,
+        sy: f64,
+        out: &mut [S],
+    ) -> Result<(), AlignError> {
         let (frame_w, frame_h) = frame;
         let src_rect = self.rect;
         let spp = self.spp;
-        let src_stride = src_rect.width as usize * spp;
 
-        // Reads one sample of channel `c` at absolute frame coordinates
-        // `(col, row)`, which must already be edge-clamped into `0..frame_w` /
-        // `0..frame_h` and verified inside `src.rect`.
-        let sample = |col: i64, row: i64, c: usize| -> f32 {
-            let x = (col as u32 - src_rect.x) as usize;
-            let y = (row as u32 - src_rect.y) as usize;
-            self.samples[y * src_stride + x * spp + c].widen()
-        };
-
-        let (sx, sy) = if self.interior && self.unit_w {
-            // `map_point` with `w == 1.0`, whose divide changes no bit.
-            let m = t.m;
-            let (x, y) = (x as f64, y as f64);
-            (
-                m[0][0] * x + m[0][1] * y + m[0][2],
-                m[1][0] * x + m[1][1] * y + m[1][2],
-            )
-        } else if self.interior {
-            t.map_point(x as f64, y as f64)
-                .expect("a constant w admitted at the corners is admitted at every pixel")
-        } else {
-            let mapped = t.map_point(x as f64, y as f64);
-            let covered_centre = mapped.is_some_and(|(sx, sy)| {
-                sx >= 0.0 && sx <= (frame_w - 1) as f64 && sy >= 0.0 && sy <= (frame_h - 1) as f64
-            });
-            if !covered_centre {
-                out.fill(S::default());
-                return Ok(false);
-            }
-            mapped.expect("covered_centre implies mapped is Some")
-        };
-
-        let ix = sx.floor() as i64;
-        let iy = sy.floor() as i64;
+        // A covered centre has `sx, sy >= 0`, where truncation is `floor`.
+        let ix = sx as i64;
+        let iy = sy as i64;
         let tx = (sx - ix as f64) as f32;
         let ty = (sy - iy as f64) as f32;
 
@@ -315,13 +359,20 @@ impl<'a, S: Sample> SourceWindow<'a, S> {
             (cols, rows)
         };
 
+        // Offsets of the four tap rows and columns into `samples`, channel 0.
+        let stride = src_rect.width as usize * spp;
+        let mut row_offsets = [0usize; 4];
+        let mut col_offsets = [0usize; 4];
+        for k in 0..4 {
+            row_offsets[k] = (rows[k] as u32 - src_rect.y) as usize * stride;
+            col_offsets[k] = (cols[k] as u32 - src_rect.x) as usize * spp;
+        }
+
         for (c, slot) in out.iter_mut().enumerate() {
             let mut row_results = [0f32; 4];
-            for (j, &row) in rows.iter().enumerate() {
-                row_results[j] = wx[0] * sample(cols[0], row, c)
-                    + wx[1] * sample(cols[1], row, c)
-                    + wx[2] * sample(cols[2], row, c)
-                    + wx[3] * sample(cols[3], row, c);
+            for (result, &row) in row_results.iter_mut().zip(&row_offsets) {
+                let at = |k: usize| self.samples[row + col_offsets[k] + c].widen();
+                *result = wx[0] * at(0) + wx[1] * at(1) + wx[2] * at(2) + wx[3] * at(3);
             }
             let value = wy[0] * row_results[0]
                 + wy[1] * row_results[1]
@@ -329,7 +380,7 @@ impl<'a, S: Sample> SourceWindow<'a, S> {
                 + wy[3] * row_results[3];
             *slot = S::narrow(value);
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -426,8 +477,43 @@ pub fn warp_tile_samples_into<S: Sample>(
     t: &Transform,
     out: &mut [S],
 ) -> Result<Option<Vec<bool>>, AlignError> {
+    warp_cone_samples_into(
+        reader,
+        frame_index,
+        frame,
+        samples_per_pixel,
+        dst,
+        dst,
+        t,
+        out,
+    )
+}
+
+/// [`warp_tile_samples_into`] warping only `cone`, a rect inside `dst`: the
+/// source footprint and read are the cone's, every sample of `out` outside
+/// the cone is zero and its pixel counts as covered. The cone's samples and
+/// coverage equal the ones a warp of all of `dst` gives there.
+#[allow(clippy::too_many_arguments)] // one input apiece; a struct wrapper would only rename this list
+pub fn warp_cone_samples_into<S: Sample>(
+    reader: &dyn TileReader,
+    frame_index: usize,
+    frame: (u32, u32),
+    samples_per_pixel: u32,
+    dst: Rect,
+    cone: Rect,
+    t: &Transform,
+    out: &mut [S],
+) -> Result<Option<Vec<bool>>, AlignError> {
+    assert!(
+        cone.x >= dst.x
+            && cone.y >= dst.y
+            && cone.x + cone.width <= dst.x + dst.width
+            && cone.y + cone.height <= dst.y + dst.height,
+        "the cone {cone:?} lies inside the destination {dst:?}"
+    );
     let spp = samples_per_pixel as usize;
-    let pixel_count = dst.width as usize * dst.height as usize;
+    let width = dst.width as usize;
+    let pixel_count = width * dst.height as usize;
     let expected = pixel_count * spp;
     if out.len() != expected {
         return Err(AlignError::BufferSize {
@@ -435,24 +521,43 @@ pub fn warp_tile_samples_into<S: Sample>(
             got: out.len(),
         });
     }
-    let SourceFootprint::Covers { read, .. } = t.source_footprint(dst, frame)? else {
+    // The cone's columns of a `dst` row, as pixel offsets.
+    let left = (cone.x - dst.x) as usize;
+    let right = left + cone.width as usize;
+    let in_cone_rows = |y: u32| y >= cone.y && y < cone.y + cone.height;
+    let SourceFootprint::Covers { read, .. } = t.source_footprint(cone, frame)? else {
         out.fill(S::default());
-        return Ok(Some(vec![false; pixel_count]));
+        let mut covered = vec![true; pixel_count];
+        for (dy, row) in covered.chunks_exact_mut(width.max(1)).enumerate() {
+            if in_cone_rows(dst.y + dy as u32) {
+                row[left..right].fill(false);
+            }
+        }
+        return Ok(Some(covered));
     };
     let mut source = vec![S::default(); read.width as usize * read.height as usize * spp];
     read_source(reader, frame_index, read, &mut source)?;
-    let window = SourceWindow::new(&source, read, spp, frame, dst, t);
+    let window = SourceWindow::new(&source, read, spp, frame, cone, t);
     let mut covered: Option<Vec<bool>> = None;
-    for (pixel, px) in out.chunks_exact_mut(spp).enumerate() {
-        let x = dst.x + (pixel % dst.width as usize) as u32;
-        let y = dst.y + (pixel / dst.width as usize) as u32;
-        let hit = window.warp_pixel(frame, t, x, y, px)?;
-        if !hit && covered.is_none() {
-            covered = Some(vec![true; pixel_count]);
+    for (dy, row) in out.chunks_exact_mut((width * spp).max(1)).enumerate() {
+        let y = dst.y + dy as u32;
+        if !in_cone_rows(y) {
+            row.fill(S::default());
+            continue;
         }
-        if let Some(mask) = &mut covered {
-            mask[pixel] = hit;
-        }
+        let (head, rest) = row.split_at_mut(left * spp);
+        let (middle, tail) = rest.split_at_mut((right - left) * spp);
+        head.fill(S::default());
+        tail.fill(S::default());
+        let first = dy * width + left;
+        window.warp_row(frame, t, (cone.x, 1), y, middle, |i, hit| {
+            if !hit && covered.is_none() {
+                covered = Some(vec![true; pixel_count]);
+            }
+            if let Some(mask) = &mut covered {
+                mask[first + i] = hit;
+            }
+        })?;
     }
     Ok(covered)
 }
@@ -515,9 +620,7 @@ pub fn warp_lattice_samples<S: Sample>(
         let window = SourceWindow::new(&source, read, spp, frame, band, t);
         for (row, out_row) in band_out.chunks_exact_mut(out_width * spp).enumerate() {
             let y = rect.y + (first + row as u32) * step;
-            for (col, pixel) in out_row.chunks_exact_mut(spp).enumerate() {
-                window.warp_pixel(frame, t, rect.x + col as u32 * step, y, pixel)?;
-            }
+            window.warp_row(frame, t, (rect.x, step), y, out_row, |_, _| {})?;
         }
     }
     Ok(())

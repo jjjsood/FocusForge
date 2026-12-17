@@ -14,19 +14,24 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use focusforge_core::io::{
-    CaptureTime, Group, GroupSignal, JPEG_EXTENSIONS, TiffError, TiffHeader, all_frame_paths,
-    classify_header, has_extension, is_frame_path, one_group, open_frame_set,
+    CaptureTime, Confidence, Group, GroupSignal, JPEG_EXTENSIONS, TiffError, TiffHeader,
+    all_frame_paths, classify_header, has_extension, is_frame_path, one_group, open_frame_set,
     propose_with_progress,
 };
 use focusforge_core::params::StackContext;
 use focusforge_core::project::{
-    Opened as CoreOpened, PROJECT_EXTENSION, PendingProject, Project, ProjectError, SourceRef,
-    check_sources, source_hash,
+    Opened as CoreOpened, PROJECT_EXTENSION, PendingProject, Project, SourceRef, check_sources,
+    source_hash,
 };
 use focusforge_core::tile::HostBudget;
+
+use crate::texts::{Text, TextKey};
 // Re-exported so `controller.rs` can carry a `Proposal` in its own
 // pending-question state without naming `focusforge_core` itself.
 pub use focusforge_core::io::Proposal;
+// Re-exported so `main.rs` can build sample refusals without naming
+// `focusforge_core` itself.
+pub use focusforge_core::project::ProjectError;
 // Re-exported so `picker.rs` filters on the same RAW set `classify` uses.
 pub(crate) use focusforge_core::io::RAW_EXTENSIONS;
 
@@ -59,7 +64,12 @@ pub struct GroupingQuestion {
     pub root: PathBuf,
     /// Each stack's frame count, in the order the stacks open.
     pub stack_sizes: Vec<usize>,
+    /// Each stack's capture kind, in the same order.
+    pub kinds: Vec<&'static str>,
     pub project_count: usize,
+    /// The stacks hold more than one kind of frame (camera RAW, JPEG, TIFF),
+    /// so they cannot open as one project.
+    pub mixed_kinds: bool,
 }
 
 /// One tab's project state: not yet fused, or reopened from a saved `.ffp`.
@@ -79,6 +89,9 @@ pub struct Opened {
     /// The capture time of every frame a folder walk already read, `None`
     /// for an untimed one; empty for an open that walks no folder.
     pub capture_times: HashMap<PathBuf, Option<CaptureTime>>,
+    /// The folder whose proposed stacks `projects` are, unchanged; `None` for
+    /// any other open.
+    pub proposal_root: Option<PathBuf>,
 }
 
 /// A saved project blocked by a fingerprint mismatch: the [`PendingProject`]
@@ -156,12 +169,11 @@ pub enum OpenOutcome {
     Refused(EntryError),
 }
 
-/// Every way the entry path can refuse, each carrying its own
-/// already-rendered message: `perform` (`crate::bridge`) must not format
-/// user-facing text.
+/// Every way the entry path can refuse. The window words [`EntryError::text`];
+/// `Display` is the same refusal in English, for the log.
 #[derive(Debug, thiserror::Error)]
 pub enum EntryError {
-    /// Names the formats read. This `Display` is the refusal dialog's whole
+    /// Names the formats read. The sentence is the refusal dialog's whole
     /// body; the dialog's button offers the way out.
     #[error("No TIFF, JPEG or RAW images in this folder.")]
     NoReadableFrames { path: PathBuf },
@@ -188,7 +200,11 @@ pub enum EntryError {
     Unreadable { path: PathBuf },
     /// A file set holding more than one kind of frame; `kinds` names them.
     #[error("These files mix {kinds}. A stack is one kind of file.")]
-    MixedKinds { path: PathBuf, kinds: String },
+    MixedKinds {
+        path: PathBuf,
+        kinds: String,
+        key: TextKey,
+    },
     /// A file set spread over several folders.
     #[error("These files are in different folders. A stack's frames share one folder.")]
     SeveralFolders { path: PathBuf },
@@ -196,8 +212,12 @@ pub enum EntryError {
     /// folder or file set is opened. `path` is what the refusal's Projects
     /// card is made for: the opened folder, or the refused file of a file
     /// set.
-    #[error("{message}")]
-    UnreadableFrame { path: PathBuf, message: String },
+    #[error("{}", unreadable_frame_message(name, cause))]
+    UnreadableFrame {
+        path: PathBuf,
+        name: String,
+        cause: Box<TiffError>,
+    },
 }
 
 /// [`EntryError::ProjectRefused`]'s own cause text: one sentence per group
@@ -214,14 +234,10 @@ fn refusal_message(source: &ProjectError) -> String {
     }
 }
 
-/// [`EntryError::UnreadableFrame`]'s sentence for `file`: its name, what is
-/// wrong in the user's words and the way out -- no tag, field or magic
+/// [`EntryError::UnreadableFrame`]'s sentence for the frame `name`: its name,
+/// what is wrong in the user's words and the way out -- no tag, field or magic
 /// number, and not the folder's path.
-fn unreadable_frame_message(file: &Path, err: &TiffError) -> String {
-    let name = file.file_name().map_or_else(
-        || file.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
+fn unreadable_frame_message(name: &str, err: &TiffError) -> String {
     match err {
         TiffError::BigTiff { .. } => format!(
             "{name} is a BigTIFF file, which FocusForge cannot read. Save the frames as standard TIFF and open them again."
@@ -251,7 +267,8 @@ fn probe_tiff_frames<'a>(
         if let Err(err) = TiffHeader::open(file).and_then(|header| classify_header(&header)) {
             return Err(EntryError::UnreadableFrame {
                 path: card.unwrap_or(file).to_path_buf(),
-                message: unreadable_frame_message(file, &err),
+                name: crate::images::file_name(file),
+                cause: Box::new(err),
             });
         }
     }
@@ -270,7 +287,7 @@ pub enum ImportRefused {
     /// The import and the active tab's frames hold more than one kind of
     /// frame; `kinds` names them.
     #[error("Cannot mix {kinds} in one stack")]
-    MixedKinds { kinds: String },
+    MixedKinds { kinds: String, key: TextKey },
     /// The active tab is not in Stacking mode.
     #[error("Switch to Stacking to add images")]
     NotStacking,
@@ -280,6 +297,58 @@ pub enum ImportRefused {
     /// A previous import scan on this tab has not settled yet.
     #[error("Still checking the last images added")]
     StillChecking,
+}
+
+impl EntryError {
+    /// The refusal dialog's body; `Display` words the same refusal in English
+    /// for the log.
+    pub fn text(&self) -> Text {
+        match self {
+            Self::NoReadableFrames { .. } => Text::new(TextKey::NoReadableFrames),
+            Self::Read { source, .. } => Text::plain(source.to_string()),
+            Self::ProjectRefused { source, .. } => match source {
+                ProjectError::NotAProject { .. } => Text::new(TextKey::ProjectNotAProject),
+                ProjectError::Truncated { .. } => Text::new(TextKey::ProjectIncomplete),
+                ProjectError::Io { source, .. } => {
+                    Text::new(TextKey::ProjectIo).value(source.to_string())
+                }
+                _ => Text::new(TextKey::ProjectDamaged),
+            },
+            Self::Unreadable { .. } => Text::new(TextKey::NotAStackOrProject),
+            Self::MixedKinds { key, .. } => Text::new(*key),
+            Self::SeveralFolders { .. } => Text::new(TextKey::SeveralFolders),
+            Self::UnreadableFrame { name, cause, .. } => {
+                let text = |key| Text::new(key).value(name.as_str());
+                match cause.as_ref() {
+                    TiffError::BigTiff { .. } => text(TextKey::FrameBigTiff),
+                    TiffError::UnsupportedDecoded { .. } | TiffError::SegmentLayout { .. } => {
+                        text(TextKey::FrameLayout)
+                    }
+                    TiffError::NotATiff { .. } | TiffError::BadMagic { .. } => {
+                        text(TextKey::FrameNotTiff)
+                    }
+                    TiffError::Io { source, .. } => {
+                        text(TextKey::FrameIo).value(source.to_string())
+                    }
+                    _ => text(TextKey::FrameDamaged),
+                }
+            }
+        }
+    }
+}
+
+impl ImportRefused {
+    /// The toast's text; `Display` words the same refusal in English for the
+    /// log.
+    pub fn text(&self) -> Text {
+        Text::new(match self {
+            Self::NoFrames { .. } => TextKey::NoImagesToAdd,
+            Self::MixedKinds { key, .. } => *key,
+            Self::NotStacking => TextKey::SwitchToStacking,
+            Self::JobRunning => TextKey::AddingWaitsForRun,
+            Self::StillChecking => TextKey::StillCheckingImages,
+        })
+    }
 }
 
 /// The kind of a frame file, told by extension alone. Variant order is the
@@ -314,6 +383,19 @@ impl FrameKind {
         }
     }
 
+    /// The keys for a set that holds these two or three kinds: the blocked
+    /// import's toast and the refused open's dialog body.
+    fn mix_keys(kinds: &BTreeSet<Self>) -> (TextKey, TextKey) {
+        use TextKey::*;
+        let has = |kind| kinds.contains(&kind);
+        match (has(Self::Raw), has(Self::Jpeg), has(Self::Tiff)) {
+            (true, true, true) => (CannotMixRawJpegTiff, MixedRawJpegTiff),
+            (true, true, false) => (CannotMixRawJpeg, MixedRawJpeg),
+            (true, false, _) => (CannotMixRawTiff, MixedRawTiff),
+            (false, ..) => (CannotMixJpegTiff, MixedJpegTiff),
+        }
+    }
+
     /// "camera RAW and TIFF", "camera RAW, JPEG and TIFF".
     fn list(kinds: &BTreeSet<Self>) -> String {
         let names: Vec<_> = kinds.iter().map(|kind| kind.name()).collect();
@@ -324,8 +406,19 @@ impl FrameKind {
     }
 }
 
+/// `paths` against the working folder, `..` kept and symlinks not followed:
+/// the spelling a saved project records, which a tab's frames must equal. A
+/// path that cannot be made absolute (the empty one) stays as given and is
+/// refused by the caller's own checks.
+fn absolute_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone()))
+        .collect()
+}
+
 /// The one place the two entrances and `--open` agree on what a path set
-/// means.
+/// means. Every path it returns is absolute.
 ///
 /// - Exactly one directory -> [`OpenTarget::Folder`].
 /// - One file whose extension is [`PROJECT_EXTENSION`] -> [`OpenTarget::Project`].
@@ -337,7 +430,8 @@ impl FrameKind {
 ///   construction ([`Group::dir`]).
 /// - Anything else -> [`EntryError::Unreadable`].
 pub fn classify(paths: &[PathBuf]) -> Result<OpenTarget, EntryError> {
-    if let [only] = paths {
+    let paths = absolute_paths(paths);
+    if let [only] = paths.as_slice() {
         if only.is_dir() {
             return Ok(OpenTarget::Folder(only.clone()));
         }
@@ -356,18 +450,17 @@ pub fn classify(paths: &[PathBuf]) -> Result<OpenTarget, EntryError> {
             return Err(EntryError::MixedKinds {
                 path: first,
                 kinds: FrameKind::list(&kinds),
+                key: FrameKind::mix_keys(&kinds).1,
             });
         }
         let dir = first.parent();
         if paths.iter().any(|p| p.parent() != dir) {
             return Err(EntryError::SeveralFolders { path: first });
         }
-        let mut frames = paths.to_vec();
+        let dir = dir.map(Path::to_path_buf).unwrap_or_default();
+        let mut frames = paths;
         frames.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-        return Ok(OpenTarget::Frames {
-            dir: dir.map(Path::to_path_buf).unwrap_or_default(),
-            frames,
-        });
+        return Ok(OpenTarget::Frames { dir, frames });
     }
 
     Err(EntryError::Unreadable { path: first })
@@ -392,13 +485,15 @@ pub fn is_lone_project(paths: &[PathBuf]) -> bool {
 /// [`all_frame_paths`] (the scan a folder open uses), files that are TIFF,
 /// JPEG or camera RAW frames; parent directories may differ. Any other path
 /// refuses the whole import, as does a result that, together with the
-/// active tab's `existing` frames, holds more than one kind of frame.
+/// active tab's `existing` frames, holds more than one kind of frame. Every
+/// frame returned is absolute.
 pub fn expand_import(
     paths: &[PathBuf],
     existing: &[PathBuf],
 ) -> Result<Vec<PathBuf>, ImportRefused> {
+    let paths = absolute_paths(paths);
     let mut frames = Vec::new();
-    for path in paths {
+    for path in &paths {
         if path.is_dir() {
             let found = all_frame_paths(path)
                 .map_err(|_| ImportRefused::NoFrames { path: path.clone() })?;
@@ -424,6 +519,7 @@ pub fn expand_import(
     if kinds.len() > 1 {
         return Err(ImportRefused::MixedKinds {
             kinds: FrameKind::list(&kinds),
+            key: FrameKind::mix_keys(&kinds).0,
         });
     }
     Ok(frames)
@@ -487,12 +583,22 @@ pub fn open(target: OpenTarget, mut progress: impl FnMut(usize, usize)) -> OpenO
                             .collect(),
                         skipped: proposal.skipped,
                         capture_times: proposal.capture_times,
+                        proposal_root: Some(proposal.root),
                     })
                 } else {
                     let question = GroupingQuestion {
                         stack_sizes: proposal.groups.iter().map(|g| g.frames.len()).collect(),
+                        kinds: proposal.groups.iter().map(|g| g.kind_label()).collect(),
                         project_count: proposal.groups.len(),
                         root: proposal.root.clone(),
+                        mixed_kinds: proposal
+                            .groups
+                            .iter()
+                            .flat_map(|g| &g.frames)
+                            .filter_map(|p| FrameKind::of(p))
+                            .collect::<BTreeSet<_>>()
+                            .len()
+                            > 1,
                     };
                     OpenOutcome::Question(question, proposal)
                 }
@@ -514,6 +620,7 @@ pub fn open(target: OpenTarget, mut progress: impl FnMut(usize, usize)) -> OpenO
                 projects: vec![GuiProject::Unsaved(one_group(&dir, frames))],
                 skipped: Vec::new(),
                 capture_times: HashMap::new(),
+                proposal_root: None,
             })
         }
         OpenTarget::Project(path) => {
@@ -523,6 +630,7 @@ pub fn open(target: OpenTarget, mut progress: impl FnMut(usize, usize)) -> OpenO
                     projects: vec![GuiProject::Opened(Box::new(project))],
                     skipped: Vec::new(),
                     capture_times: HashMap::new(),
+                    proposal_root: None,
                 }),
                 Ok(CoreOpened::NeedsChoice(pending)) => {
                     OpenOutcome::Mismatch(Box::new(PendingOpen::new(path, pending)))
@@ -559,6 +667,7 @@ pub fn answer_question(proposal: &Proposal, answer: OpenAs) -> Opened {
         projects,
         skipped: proposal.skipped.clone(),
         capture_times: proposal.capture_times.clone(),
+        proposal_root: (answer == OpenAs::NProjects).then(|| proposal.root.clone()),
     }
 }
 
@@ -690,6 +799,8 @@ pub fn duplicate_as_unsaved(dir: PathBuf, name: String, frames: Vec<PathBuf>) ->
         signal: GroupSignal::Directory,
         first_time: None,
         last_time: None,
+        confidence: Confidence::Confident,
+        sequence: None,
     })
 }
 
@@ -716,18 +827,13 @@ impl LocateRefused {
     /// The refused-locate sentence, preferring the changed count when both
     /// are nonzero -- a same-named but different file is a stronger signal
     /// than one simply missing.
-    pub fn message(&self) -> String {
-        if self.changed > 0 {
-            format!(
-                "{} of {} images here are not this project's frames",
-                self.changed, self.total
-            )
+    pub fn text(&self) -> Text {
+        let (key, found) = if self.changed > 0 {
+            (TextKey::LocateChanged, self.changed)
         } else {
-            format!(
-                "{} of {} frames are not in this folder",
-                self.missing, self.total
-            )
-        }
+            (TextKey::LocateMissing, self.missing)
+        };
+        Text::new(key).value(self.total.to_string()).count(found)
     }
 }
 
@@ -784,4 +890,107 @@ pub fn missing_sources(project: &Project) -> (usize, usize) {
         project.unresolved_sources().count(),
         project.manifest().sources.len(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::texts::english;
+
+    #[test]
+    fn a_mixed_kind_refusal_reads_the_same_in_the_window_and_the_log() {
+        for files in [
+            &["a.cr3", "b.jpg"][..],
+            &["a.cr3", "b.tif"],
+            &["a.jpg", "b.tif"],
+            &["a.cr3", "b.jpg", "c.tif"],
+        ] {
+            let kinds: BTreeSet<_> = files
+                .iter()
+                .filter_map(|file| FrameKind::of(Path::new(file)))
+                .collect();
+            assert_eq!(kinds.len(), files.len(), "{files:?}");
+            let refused = ImportRefused::MixedKinds {
+                kinds: FrameKind::list(&kinds),
+                key: FrameKind::mix_keys(&kinds).0,
+            };
+            assert_eq!(english(&refused.text()), refused.to_string(), "{files:?}");
+        }
+    }
+
+    #[test]
+    fn every_entry_refusal_reads_the_same_in_the_window_and_the_log() {
+        let path = PathBuf::from("/shoot");
+        let io = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "{0} denied");
+        let project = |source| EntryError::ProjectRefused {
+            path: path.clone(),
+            source,
+        };
+        let frame = |cause| EntryError::UnreadableFrame {
+            path: path.clone(),
+            name: "{0} \u{dc}bersicht.tif".to_string(),
+            cause: Box::new(cause),
+        };
+        let mut refusals = vec![
+            EntryError::NoReadableFrames { path: path.clone() },
+            EntryError::Read {
+                path: path.clone(),
+                source: Box::new(TiffError::BigTiff { path: path.clone() }),
+            },
+            project(ProjectError::NotAProject { path: path.clone() }),
+            project(ProjectError::Truncated { path: path.clone() }),
+            project(ProjectError::Io {
+                path: path.clone(),
+                source: io(),
+            }),
+            project(ProjectError::MissingEntry {
+                path: path.clone(),
+                entry: "x".into(),
+            }),
+            EntryError::Unreadable { path: path.clone() },
+            EntryError::SeveralFolders { path: path.clone() },
+            frame(TiffError::BigTiff { path: path.clone() }),
+            frame(TiffError::UnsupportedDecoded {
+                path: path.clone(),
+                field: "f",
+                value: "v".into(),
+            }),
+            frame(TiffError::SegmentLayout {
+                path: path.clone(),
+                detail: "d",
+            }),
+            frame(TiffError::NotATiff {
+                path: path.clone(),
+                mark: *b"xx",
+            }),
+            frame(TiffError::BadMagic {
+                path: path.clone(),
+                magic: 1,
+            }),
+            frame(TiffError::Io {
+                path: path.clone(),
+                source: io(),
+            }),
+            frame(TiffError::FrameIndex { index: 1, count: 0 }),
+        ];
+        for files in [
+            &["a.cr3", "b.jpg"][..],
+            &["a.cr3", "b.tif"],
+            &["a.jpg", "b.tif"],
+            &["a.cr3", "b.jpg", "c.tif"],
+        ] {
+            let kinds: BTreeSet<_> = files
+                .iter()
+                .filter_map(|file| FrameKind::of(Path::new(file)))
+                .collect();
+            refusals.push(EntryError::MixedKinds {
+                path: path.clone(),
+                kinds: FrameKind::list(&kinds),
+                key: FrameKind::mix_keys(&kinds).1,
+            });
+        }
+        for refusal in refusals {
+            assert_eq!(english(&refusal.text()), refusal.to_string(), "{refusal:?}");
+        }
+    }
 }

@@ -5,9 +5,18 @@
 // the picture's place.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
+import { FFFloatingSurface } from "ff_floating_surface.slint";
+import { FFBadge } from "ff_badge.slint";
 import { FFChip } from "ff_chip.slint";
 import { FFButton } from "ff_button.slint";
 import { FFProgressBar } from "ff_progress_bar.slint";
+
+// A text of the card that reports when it is cut.
+component CardText inherits Text {
+    // How far the text exceeds its width, or its height when it wraps; 0 when it fits.
+    @testable out property <length> text-overflow: max(0px, root.wrap == TextWrap.no-wrap ? root.preferred-width - root.width : root.preferred-height - root.height);
+}
 
 export component FFProjectCard inherits Rectangle {
     // "open" | "failed" | "cancelled" | "sources-missing" | "not-a-project".
@@ -29,6 +38,12 @@ export component FFProjectCard inherits Rectangle {
     // The second meta-band line: frame and checkpoint counts, or a
     // not-opened project's own state in the same words.
     in property <string> meta-text;
+    // The capture kind beside the name; empty hides it and its mark.
+    in property <string> badge-text;
+    // Marks a stack that may not be one capture.
+    in property <bool> badge-unsure;
+    // The third meta-band line: first to last capture time.
+    in property <string> time-span;
     // A not-opened card's own content -- unused when `kind == "open"`.
     in property <image> glyph;
     in property <string> headline;
@@ -36,29 +51,41 @@ export component FFProjectCard inherits Rectangle {
     in property <string> reason;
     // Empty hides the button; a not-opened card carries at most one.
     in property <string> action-label;
+    // The card a dragged one would land on.
+    in property <bool> drop-target;
+    // The copy that follows the pointer during a drag.
+    in property <bool> floating;
+    // Press (0), release (1) and movement (2), at the card-local pointer.
+    callback drag-pointer(int, length, length);
     callback clicked();
     callback action-clicked();
     callback close-clicked();
 
-    width: 330px;
-    height: 252px;
+    width: ShellGeometry.project-card-width;
+    height: ShellGeometry.project-card-height;
     background: transparent;
+    opacity: root.floating ? 0.75 : 1.0;
 
+    property <bool> drag-pressed;
     property <color> tone-color: root.kind == "failed" ? Theme.status-failure
         : root.kind == "sources-missing" ? Theme.status-warning
         : root.kind == "open" ? transparent
         : Theme.text-muted;
 
-    // The 2 px highlight `current` carries beyond its chip: a solid fill
-    // behind the card, its own outer 2 px showing as a ring once the
-    // (opaque, same-position) card paints over it -- a border here would
-    // fillet visibly at this radius/width ratio instead of ringing cleanly.
-    if root.current: Rectangle {
+    if root.floating: FFFloatingSurface {
+        border-radius: Theme.radius-card;
+    }
+
+    // The 2 px ring of `drop-target`: a solid fill behind the card, its outer
+    // 2 px showing as a ring once the (opaque, same-position) card paints over
+    // it -- a border here would fillet visibly at this radius/width ratio
+    // instead of ringing cleanly.
+    if root.drop-target: Rectangle {
         x: -2px;
         y: -2px;
         width: parent.width + 4px;
         height: parent.height + 4px;
-        border-radius: Theme.radius-lg + 2px;
+        border-radius: Theme.radius-card + 2px;
         background: Theme.accent-default;
     }
 
@@ -69,7 +96,7 @@ export component FFProjectCard inherits Rectangle {
         width: parent.width;
         height: parent.height;
         clip: true;
-        border-radius: Theme.radius-lg;
+        border-radius: Theme.radius-card;
         background: Theme.surface-raised;
 
         // Wraps the whole card's visible content below so the close
@@ -81,27 +108,42 @@ export component FFProjectCard inherits Rectangle {
         card-area := TouchArea {
             width: 100%;
             height: 100%;
+            enabled: !root.floating;
             clicked => { root.clicked(); }
+            pointer-event(event) => {
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                    root.drag-pressed = true;
+                    root.drag-pointer(0, self.mouse-x, self.mouse-y);
+                } else if root.drag-pressed
+                    && (event.kind == PointerEventKind.cancel
+                        || (event.button == PointerEventButton.left && event.kind == PointerEventKind.up)) {
+                    root.drag-pressed = false;
+                    root.drag-pointer(1, self.mouse-x, self.mouse-y);
+                }
+            }
+            moved => {
+                if root.drag-pressed { root.drag-pointer(2, self.mouse-x, self.mouse-y); }
+            }
 
             if root.opened && card-area.has-hover: close := TouchArea {
                 accessible-role: button;
                 accessible-enabled: true;
-                accessible-label: "Close";
-                x: 296px;
-                y: 10px;
+                accessible-label: @tr("Project card, close button" => "Close");
+                x: parent.width - self.width - Theme.space-2;
+                y: Theme.space-2;
                 width: 24px;
                 height: 24px;
                 clicked => { root.close-clicked(); }
             }
         }
 
-        // The upper 186 px: a picture on an opened card, or a not-opened
-        // card's own headline, stage, reason and action.
+        // The picture on an opened card, or a not-opened card's own headline,
+        // stage, reason and action, inside the 1 px edge.
         upper := Rectangle {
             x: 0px;
-            y: 0px;
+            y: 1px;
             width: parent.width;
-            height: 186px;
+            height: ShellGeometry.project-card-picture-height;
             background: root.kind == "open" ? Theme.surface-raised : Theme.surface-overlay;
 
             if root.kind == "open" && root.has-picture: Image {
@@ -123,12 +165,12 @@ export component FFProjectCard inherits Rectangle {
             // Purely visual: the close button's own touch area is nested
             // inside `card-area` above, so its hover survives reaching it.
             if root.opened && card-area.has-hover: Rectangle {
-                x: 296px;
-                y: 10px;
+                x: parent.width - self.width - Theme.space-2;
+                y: Theme.space-2 - 1px;
                 width: 24px;
                 height: 24px;
                 background: Theme.surface-overlay;
-                border-radius: Theme.radius-sm;
+                border-radius: Theme.radius-small;
 
                 Image {
                     source: @image-url("../../../../assets/icons/x.svg");
@@ -148,7 +190,7 @@ export component FFProjectCard inherits Rectangle {
                 width: Theme.icon-lg;
                 height: Theme.icon-lg;
             }
-            if root.kind != "open": Text {
+            if root.kind != "open": CardText {
                 text: root.headline;
                 color: root.tone-color;
                 font-size: Theme.text-emphasis.size;
@@ -160,36 +202,37 @@ export component FFProjectCard inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
             }
-            if root.kind != "open": Text {
+            if root.kind != "open": CardText {
                 text: root.stage;
                 color: Theme.text-muted;
-                font-size: Theme.text-section.size;
-                font-weight: Theme.text-section.weight;
-                letter-spacing: Theme.text-section.letter-spacing;
+                font-size: Theme.text-section-title.size;
+                font-weight: Theme.text-section-title.weight;
                 x: 20px;
-                y: 58px;
+                y: 56px;
                 width: 290px;
                 height: 22px;
                 vertical-alignment: center;
             }
-            if root.kind != "open": Text {
+            if root.kind != "open": CardText {
                 text: root.reason;
                 color: Theme.text-secondary;
                 font-size: Theme.text-body.size;
                 font-weight: Theme.text-body.weight;
                 x: 20px;
-                y: 82px;
-                width: 290px;
-                height: 56px;
+                y: 78px;
+                width: 270px;
+                height: 52px;
                 wrap: word-wrap;
             }
             if root.kind != "open" && root.action-label != "": FFButton {
                 kind: "outlined";
                 text: root.action-label;
                 x: 20px;
-                y: 141px;
-                width: 130px;
+                y: 134px;
+                width: max(130px, self.preferred-width);
                 height: 30px;
+                tooltip: root.kind == "sources-missing" ? @tr("Project card, action tooltip" => "Pick the folder that holds the missing frames")
+                    : @tr("Project card, action tooltip" => "Fuse this project once more");
                 clicked => { root.action-clicked(); }
             }
         }
@@ -197,40 +240,70 @@ export component FFProjectCard inherits Rectangle {
         // The scan signal: transparent on an opened card, so every card is
         // the same height regardless of what its upper region holds.
         Rectangle {
-            x: 0px;
-            y: 0px;
-            width: parent.width;
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
             height: 3px;
             background: root.tone-color;
         }
 
-        // The meta band: title plus chips on the first line, the meta text
-        // plus `current` on the second.
+        // The meta band: title, capture kind and pills on the first line, the
+        // meta text on the second, the time span on the third.
         VerticalLayout {
             x: Theme.space-3;
-            y: 186px + Theme.space-2;
+            y: 1px + ShellGeometry.project-card-picture-height + Theme.space-2;
             width: parent.width - 2 * Theme.space-3;
             spacing: 0px;
 
-            HorizontalLayout {
+            first-line := HorizontalLayout {
                 height: 22px;
-                Text {
-                    text: root.project-name;
-                    color: root.opened ? Theme.text-primary : Theme.text-secondary;
-                    font-size: Theme.text-emphasis.size;
-                    font-weight: Theme.text-emphasis.weight;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
+                spacing: Theme.space-2;
+                // The name, unsure mark and kind keep to the left, the pills to the right.
+                HorizontalLayout {
+                    spacing: Theme.space-2;
+                    alignment: start;
+                    name-text := Text {
+                        text: root.project-name;
+                        min-width: min(self.preferred-width, ShellGeometry.project-card-name-min-width);
+                        color: root.opened ? Theme.text-primary : Theme.text-secondary;
+                        font-size: Theme.text-emphasis.size;
+                        font-weight: Theme.text-emphasis.weight;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.badge-text != "" && root.badge-unsure: Rectangle {
+                        width: Theme.icon-md;
+                        Image {
+                            source: @image-url("../../../../assets/icons/circle-alert.svg");
+                            colorize: Theme.status-warning;
+                            y: (parent.height - self.height) / 2;
+                            width: Theme.icon-md;
+                            height: Theme.icon-md;
+                        }
+                    }
+                    if root.badge-text != "": FFBadge {
+                        text: root.badge-text;
+                        // Whole unless even a one-glyph name leaves too little room.
+                        min-width: min(self.natural-width, max(0px, first-line.width - min(name-text.preferred-width, ShellGeometry.project-card-name-min-width) - pills.preferred-width
+                            - 2 * Theme.space-2 - (root.badge-unsure ? Theme.icon-md + Theme.space-2 : 0px)));
+                        max-width: self.min-width;
+                        y: (parent.height - self.height) / 2;
+                    }
                 }
-                if root.opened && root.unsaved: FFChip {
-                    text: "UNSAVED";
-                    vertical-alignment: center;
+                pills := HorizontalLayout {
+                    spacing: Theme.space-1;
+                    if root.opened && root.unsaved: FFChip {
+                        text: @tr("Project card, badge" => "Unsaved");
+                    }
+                    if root.opened && root.current: FFBadge {
+                        text: @tr("Project card, badge" => "Current");
+                        y: (parent.height - self.height) / 2;
+                    }
                 }
             }
             HorizontalLayout {
                 height: 20px;
-                Text {
+                CardText {
                     text: root.meta-text;
                     color: Theme.text-muted;
                     font-size: Theme.text-body.size;
@@ -239,11 +312,31 @@ export component FFProjectCard inherits Rectangle {
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
-                if root.opened && root.current: FFChip {
-                    text: "CURRENT";
+            }
+            HorizontalLayout {
+                height: 20px;
+                Text {
+                    text: root.time-span;
+                    color: Theme.text-muted;
+                    font-size: Theme.text-body.size;
+                    font-weight: Theme.text-body.weight;
                     vertical-alignment: center;
+                    overflow: elide;
                 }
             }
         }
+    }
+
+    // The 1 px edge, over the picture's own corners.
+    Rectangle {
+        border-radius: Theme.radius-card;
+        border-width: 1px;
+        border-color: root.current ? Theme.card-current-border : Theme.border-default;
+    }
+
+    // Over the whole card, so a drop target reads on the current card too.
+    if root.drop-target: Rectangle {
+        border-radius: Theme.radius-card;
+        background: Theme.accent-default.with-alpha(0.28);
     }
 }

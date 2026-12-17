@@ -31,11 +31,14 @@
 //! writing and feeding the unedited file back is a no-op.
 //!
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use clap::Args;
-use focusforge_core::io::{Group, GroupSignal, Proposal};
+use focusforge_core::io::{
+    Boundary, CaptureInfo, Confidence, Group, GroupSignal, Proposal, propose,
+};
 use serde::{Deserialize, Serialize};
 
 /// The three grouping/subset flags, flattened into `stack`:
@@ -60,7 +63,9 @@ pub struct GroupArgs {
     /// group is skipped -- named on stderr, not re-run -- and its project
     /// on disk is left untouched. Combine with `--set`/`--align-set` to
     /// cheaply re-run a subset after changing a fusion or alignment
-    /// parameter.
+    /// parameter. A run without `--only` or `--groups` leaves out groups of
+    /// single shots and of in-camera stacked frames; name one here to fuse
+    /// it.
     #[arg(long, value_name = "ID")]
     pub only: Vec<String>,
 }
@@ -203,25 +208,30 @@ pub fn load(path: &Path, root: &Path, walked: &Proposal) -> Result<Proposal, Str
         let dir = frames[0].1.clone();
         let mut paths: Vec<PathBuf> = frames.into_iter().map(|(p, _)| p).collect();
         paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-        // A group the file reproduces unedited keeps the walk's own signal
-        // and boundary times, so writing a proposal and feeding it straight
-        // back prints the identical grouping -- the round trip is a no-op,
-        // which is the whole point of `--write-groups`. A group the user
-        // actually edited matches no walked group and is reported as the
+        // A group the file reproduces unedited keeps the walk's own frame
+        // order, signal, confidence and times, so writing a proposal and feeding
+        // it straight back prints the identical grouping -- the round trip is
+        // a no-op, which is the whole point of `--write-groups`. A group the
+        // user actually edited matches no walked group and is reported as the
         // user's own partition instead.
-        let matched = walked.groups.iter().find(|g| {
-            g.frames
-                .iter()
-                .map(|p| normalize(p))
-                .eq(paths.iter().cloned())
+        let mut listed = paths.clone();
+        listed.sort();
+        let matched = walked.groups.iter().find_map(|g| {
+            let order: Vec<PathBuf> = g.frames.iter().map(|p| normalize(p)).collect();
+            let mut set = order.clone();
+            set.sort();
+            (set == listed).then_some((g, order))
         });
+        let (matched, paths) = matched.map_or((None, paths), |(g, order)| (Some(g), order));
         groups.push(Group {
             name: entry.name.clone(),
             dir,
             frames: paths,
-            signal: matched.map_or(GroupSignal::Directory, |g| g.signal),
+            signal: matched.map_or(GroupSignal::GroupsFile, |g| g.signal),
             first_time: matched.and_then(|g| g.first_time.clone()),
             last_time: matched.and_then(|g| g.last_time.clone()),
+            confidence: matched.map_or(Confidence::Confident, |g| g.confidence),
+            sequence: matched.and_then(|g| g.sequence),
         });
     }
 
@@ -236,40 +246,57 @@ pub fn load(path: &Path, root: &Path, walked: &Proposal) -> Result<Proposal, Str
         }
     }
 
+    // A walked cut stands where a loaded group still ends on its frame, or
+    // inside an unedited singles group.
+    let boundaries = walked
+        .boundaries
+        .iter()
+        .map(|b| Boundary {
+            after: normalize(&b.after),
+            next: normalize(&b.next),
+            reason: b.reason.clone(),
+        })
+        .filter(|b| {
+            groups.iter().any(|g| {
+                g.frames.last() == Some(&b.after)
+                    || g.signal == GroupSignal::Singles && g.frames.contains(&b.after)
+            })
+        })
+        .collect();
+
     Ok(Proposal {
         root: walked.root.clone(),
         groups,
         gap: walked.gap,
         time_signal_available: walked.time_signal_available,
         skipped: walked.skipped.clone(),
-        capture_times: walked.capture_times.clone(),
+        // Keyed like the loaded groups' frames.
+        capture_times: walked
+            .capture_times
+            .iter()
+            .map(|(p, time)| (normalize(p), time.clone()))
+            .collect(),
+        boundaries,
+        infos: walked
+            .infos
+            .iter()
+            .map(|(p, info)| (normalize(p), info.clone()))
+            .collect(),
     })
 }
 
-/// The printed proposal: one group per line, the threshold and every
-/// boundary's own gap named, so a boundary a user cannot account for does
-/// not exist. `from` is the `--groups` path when a file replaced the
-/// proposal.
+/// The printed proposal: one line per group with its kind of capture and how
+/// sure the split is, and under it the rule that cut it off, so a boundary a
+/// user cannot account for does not exist. `from` is the `--groups` path when
+/// a file replaced the proposal.
 ///
 /// A `String`, not prints: unit-testable without capturing stderr, the shape
 /// `crate::stack`'s own renderers use.
 pub fn render_proposal(proposal: &Proposal, from: Option<&Path>) -> String {
-    let reason = match from {
-        Some(path) => format!("from {}", path.display()),
-        None if proposal.time_signal_available => format!(
-            "capture-time gap > {}s, or a directory boundary",
-            proposal.gap.as_secs()
-        ),
-        None => "directory structure (no frame carries a readable capture time)".to_string(),
-    };
-    let mut lines = vec![format!(
-        "grouping {}: {} group{} ({reason})",
-        proposal.root.display(),
-        proposal.groups.len(),
-        if proposal.groups.len() == 1 { "" } else { "s" },
-    )];
+    let cuts = cuts(proposal);
+    let mut lines = vec![header(proposal, from)];
 
-    for (i, group) in proposal.groups.iter().enumerate() {
+    for group in &proposal.groups {
         let first = group
             .frames
             .first()
@@ -280,8 +307,13 @@ pub fn render_proposal(proposal: &Proposal, from: Option<&Path>) -> String {
             .last()
             .map(|p| file_name(p))
             .unwrap_or_else(|| "?".to_string());
+        let edited = group.signal == GroupSignal::GroupsFile;
+        let assessed = match from {
+            Some(file) if edited => format!("edited in {}", file.display()),
+            _ => assessment(group),
+        };
         let mut line = format!(
-            "  {}  {} frame{}  {first} .. {last}  [{}]",
+            "  {}  {} frame{}  {first} .. {last}  {assessed}  [{}]",
             group.name,
             group.frames.len(),
             if group.frames.len() == 1 { "" } else { "s" },
@@ -292,33 +324,137 @@ pub fn render_proposal(proposal: &Proposal, from: Option<&Path>) -> String {
         }
         lines.push(line);
 
-        // The gap that produced this boundary, attributed to the frame it
-        // falls after -- the fact that makes a boundary accountable.
-        if i > 0 {
-            let previous = &proposal.groups[i - 1];
-            if previous.dir == group.dir
-                && let (Some(before), Some(after)) = (&previous.last_time, &group.first_time)
-            {
-                lines.push(format!(
-                    "    boundary: {}s gap after {}",
-                    after.epoch_seconds - before.epoch_seconds,
-                    previous
-                        .frames
-                        .last()
-                        .map(|p| file_name(p))
-                        .unwrap_or_default(),
-                ));
-            }
+        if !edited && let Some(reason) = group.frames.first().and_then(|f| cuts.get(f)) {
+            lines.push(format!("    cut: {reason}"));
         }
     }
 
-    // Reported, never swallowed: a subdirectory the walk gave up on is the
-    // same fact whether the CLI or the GUI's entry path is what walked it.
-    for path in &proposal.skipped {
-        lines.push(format!("skipped {}: no readable frames", path.display()));
+    lines.extend(skipped_lines(proposal));
+    lines.join("\n")
+}
+
+/// `stack --explain`: prints the per-frame table for `dir`, computing
+/// nothing and writing only the grouping file when one is asked for.
+pub fn explain(dir: &Path, write_groups: Option<&Path>) -> ExitCode {
+    let proposal = match propose(dir) {
+        Ok(proposal) => proposal,
+        Err(err) => return crate::fail(err),
+    };
+    if let Some(path) = write_groups
+        && let Err(msg) = write(&proposal, path)
+    {
+        return crate::fail(msg);
+    }
+    println!("{}", render_explain(&proposal));
+    ExitCode::SUCCESS
+}
+
+/// One row per frame under its group's heading: what the frame's header says
+/// and what separates it from the frame before. `-` stands for a signal the
+/// frame does not carry.
+pub fn render_explain(proposal: &Proposal) -> String {
+    let row = |cells: [&str; 8]| {
+        let [time, file, sequence, aperture, shutter, iso, focus, verdict] = cells;
+        format!(
+            "  {time:<23}  {file:<4}  {sequence:<24}  {aperture:<8}  {shutter:<9}  \
+             {iso:<6}  {focus:<8}  {verdict}"
+        )
+    };
+    let cell = |value: Option<String>| value.unwrap_or_else(|| "-".to_string());
+    let cuts = cuts(proposal);
+    let mut lines = vec![
+        header(proposal, None),
+        row([
+            "time", "file", "sequence", "aperture", "shutter", "ISO", "focus", "decision",
+        ]),
+    ];
+
+    for group in &proposal.groups {
+        lines.push(format!("{}  {}", group.name, assessment(group)));
+        for (i, frame) in group.frames.iter().enumerate() {
+            let info = proposal
+                .infos
+                .get(frame)
+                .expect("every proposed frame has its capture info");
+            let time = info.time.as_ref().map(|time| match time.sub_millis {
+                Some(millis) => format!("{}.{millis:03}", time.text),
+                None => time.text.clone(),
+            });
+            let sequence = info.sequence.map(|mark| {
+                let kind = mark.kind.label();
+                match (mark.index, mark.total) {
+                    (Some(shot), Some(total)) => format!("{kind} {shot}/{total}"),
+                    (Some(shot), None) => format!("{kind} {shot}"),
+                    (None, _) => kind.to_string(),
+                }
+            });
+            let verdict = match cuts.get(frame) {
+                Some(reason) => format!("cut: {reason}"),
+                None if i == 0 => "-".to_string(),
+                None => "joins".to_string(),
+            };
+            lines.push(row([
+                &cell(time),
+                &cell(info.file_number.map(|number| format!("{number:04}"))),
+                &cell(sequence),
+                &cell(info.f_number.map(|f| format!("f/{f}"))),
+                &cell(info.exposure_s.map(CaptureInfo::shutter_text)),
+                &cell(info.iso.map(|iso| iso.to_string())),
+                &cell(info.focus_distance_m.map(CaptureInfo::focus_text)),
+                &verdict,
+            ]));
+        }
     }
 
+    lines.extend(skipped_lines(proposal));
     lines.join("\n")
+}
+
+/// How many groups there are, and what split them.
+fn header(proposal: &Proposal, from: Option<&Path>) -> String {
+    let reason = match from {
+        Some(path) => format!("from {}", path.display()),
+        None if proposal.time_signal_available => format!(
+            "split by camera sequence, camera and exposure settings, focus, file numbers, \
+             shooting rhythm, pauses over {}s and directories",
+            proposal.gap.as_secs()
+        ),
+        None => "directory structure (no frame carries a readable capture time)".to_string(),
+    };
+    format!(
+        "grouping {}: {} group{} ({reason})",
+        proposal.root.display(),
+        proposal.groups.len(),
+        if proposal.groups.len() == 1 { "" } else { "s" },
+    )
+}
+
+/// A group's kind of capture and confidence; only `unsure` asks for a look.
+fn assessment(group: &Group) -> String {
+    let warning = if group.confidence == Confidence::Unsure {
+        " -- check this group"
+    } else {
+        ""
+    };
+    format!("{}, {}{warning}", group.badge(), group.confidence.label())
+}
+
+/// The reason of the cut ahead of each frame that has one.
+fn cuts(proposal: &Proposal) -> HashMap<&PathBuf, String> {
+    proposal
+        .boundaries
+        .iter()
+        .map(|boundary| (&boundary.next, boundary.reason.to_string()))
+        .collect()
+}
+
+/// Reported, never swallowed: a subdirectory the walk gave up on is the same
+/// fact whether the CLI or the GUI's entry path is what walked it.
+fn skipped_lines(proposal: &Proposal) -> impl Iterator<Item = String> {
+    proposal
+        .skipped
+        .iter()
+        .map(|path| format!("skipped {}: no readable frames", path.display()))
 }
 
 fn file_name(path: &Path) -> String {
@@ -349,7 +485,9 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use focusforge_core::io::CaptureTime;
+    use focusforge_core::io::{
+        CaptureTime, ExposureChange, GroupSequence, SequenceKind, SequenceMark, SplitReason,
+    };
     use std::time::Duration;
 
     fn group(name: &str, dir: &str, frames: &[&str], signal: GroupSignal) -> Group {
@@ -360,6 +498,8 @@ mod tests {
             signal,
             first_time: None,
             last_time: None,
+            confidence: Confidence::Confident,
+            sequence: None,
         }
     }
 
@@ -367,10 +507,12 @@ mod tests {
         group.first_time = Some(CaptureTime {
             epoch_seconds: first_s,
             text: first.to_string(),
+            sub_millis: None,
         });
         group.last_time = Some(CaptureTime {
             epoch_seconds: last_s,
             text: last.to_string(),
+            sub_millis: None,
         });
         group
     }
@@ -408,7 +550,109 @@ mod tests {
             time_signal_available: true,
             skipped: Vec::new(),
             capture_times: Default::default(),
+            boundaries: Vec::new(),
+            infos: Default::default(),
         }
+    }
+
+    #[test]
+    fn an_unedited_group_keeps_the_walked_frame_order() {
+        let rollover = ["P5149998.tif", "P5149999.tif", "P5140001.tif"];
+        let mut walked = sample_proposal();
+        walked.groups = vec![
+            group("a", "card-dump", &rollover, GroupSignal::CaptureTime),
+            group(
+                "b",
+                "card-dump",
+                &["P5140009.tif"],
+                GroupSignal::CaptureTime,
+            ),
+        ];
+        // Neither is what a rebuilt group would default to.
+        let bracket = Some(GroupSequence {
+            kind: SequenceKind::FocusBracket,
+            first: Some(1),
+            last: Some(4),
+            total: None,
+        });
+        walked.groups[0].confidence = Confidence::Unsure;
+        walked.groups[0].sequence = bracket;
+        walked.boundaries = vec![Boundary {
+            after: PathBuf::from("card-dump/P5140001.tif"),
+            next: PathBuf::from("card-dump/P5140009.tif"),
+            reason: SplitReason::Cap {
+                gap: Duration::from_secs(61),
+            },
+        }];
+        walked.infos = walked
+            .groups
+            .iter()
+            .flat_map(|g| &g.frames)
+            .map(|p| (p.clone(), Default::default()))
+            .collect();
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("groups.toml");
+        let root = Path::new("card-dump");
+        let in_card = |names: &[&str]| -> Vec<PathBuf> {
+            names.iter().map(|n| normalize(&root.join(n))).collect()
+        };
+
+        write(&walked, &path).expect("the grouping writes");
+        let loaded = load(&path, root, &walked).expect("an unedited file loads");
+        assert_eq!(loaded.groups[0].frames, in_card(&rollover));
+        assert_eq!(loaded.groups[0].signal, GroupSignal::CaptureTime);
+        assert_eq!(loaded.groups[0].confidence, Confidence::Unsure);
+        assert_eq!(loaded.groups[0].sequence, bracket);
+        assert_eq!(loaded.boundaries.len(), 1);
+        assert_eq!(
+            Some(&loaded.boundaries[0].after),
+            loaded.groups[0].frames.last()
+        );
+        for frame in loaded.groups.iter().flat_map(|g| &g.frames) {
+            assert!(loaded.infos.contains_key(frame), "{}", frame.display());
+        }
+
+        let mut file = to_file(&walked);
+        let moved = file.group[0].frames.remove(0);
+        file.group[1].frames.push(moved);
+        crate::preset::write_toml(&path, &file, "the grouping").expect("the edit writes");
+        let loaded = load(&path, root, &walked).expect("an edited file loads");
+        assert_eq!(
+            loaded.groups[0].frames,
+            in_card(&["P5140001.tif", "P5149999.tif"])
+        );
+        assert_eq!(loaded.groups[0].signal, GroupSignal::GroupsFile);
+        assert_eq!(loaded.groups[0].confidence, Confidence::Confident);
+        assert_eq!(loaded.groups[0].sequence, None);
+        assert!(loaded.boundaries.is_empty(), "{:?}", loaded.boundaries);
+    }
+
+    #[test]
+    fn unedited_singles_keep_the_cuts_between_them() {
+        let mut walked = sample_proposal();
+        walked.groups = vec![
+            group(
+                "a",
+                "card-dump",
+                &["3.tif", "4.tif"],
+                GroupSignal::CaptureTime,
+            ),
+            group("s", "card-dump", &["1.tif", "2.tif"], GroupSignal::Singles),
+        ];
+        let cut = |after: &str, next: &str| Boundary {
+            after: Path::new("card-dump").join(after),
+            next: Path::new("card-dump").join(next),
+            reason: SplitReason::Cap {
+                gap: Duration::from_secs(61),
+            },
+        };
+        walked.boundaries = vec![cut("1.tif", "2.tif"), cut("2.tif", "3.tif")];
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("groups.toml");
+
+        write(&walked, &path).expect("the grouping writes");
+        let loaded = load(&path, Path::new("card-dump"), &walked).expect("the file loads");
+        assert_eq!(loaded.boundaries.len(), 2, "{:?}", loaded.boundaries);
     }
 
     #[test]
@@ -427,13 +671,12 @@ mod tests {
         let text = render_proposal(&sample_proposal(), None);
         for needle in [
             "grouping card-dump: 2 groups",
-            "capture-time gap > 60s",
+            "pauses over 60s",
             "IMG_9801-9862",
             "2 frames",
             "IMG_9801.tif .. IMG_9862.tif",
             "time 2026:08:29 18:42:41 .. 2026:08:29 18:44:03",
             "IMG_9910-9931",
-            "boundary: 1094s gap after IMG_9862.tif",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
         }
@@ -443,7 +686,7 @@ mod tests {
     fn render_proposal_names_the_file_when_a_grouping_file_replaced_it() {
         let text = render_proposal(&sample_proposal(), Some(Path::new("groups.toml")));
         assert!(text.contains("from groups.toml"), "{text}");
-        assert!(!text.contains("capture-time gap >"), "{text}");
+        assert!(!text.contains("pauses over"), "{text}");
     }
 
     #[test]
@@ -462,6 +705,237 @@ mod tests {
         assert!(
             text.contains("1 group ("),
             "singular, not `1 groups`: {text}"
+        );
+    }
+
+    fn cut(next: &str, reason: SplitReason) -> Boundary {
+        Boundary {
+            after: PathBuf::from("card-dump/before.tif"),
+            next: Path::new("card-dump").join(next),
+            reason,
+        }
+    }
+
+    fn pause(gap_s: u64) -> SplitReason {
+        SplitReason::Cap {
+            gap: Duration::from_secs(gap_s),
+        }
+    }
+
+    #[test]
+    fn render_proposal_names_reason_confidence_and_badge() {
+        let of = |name: &str, signal, confidence, sequence| {
+            let frames = [format!("{name}1.tif"), format!("{name}2.tif")];
+            let mut group = group(name, "card-dump", &[&frames[0], &frames[1]], signal);
+            group.confidence = confidence;
+            group.sequence = sequence;
+            group
+        };
+        let shots = |kind, range: Option<(u32, u32)>| {
+            Some(GroupSequence {
+                kind,
+                first: range.map(|r| r.0),
+                last: range.map(|r| r.1),
+                total: None,
+            })
+        };
+        use Confidence::{Confident, Likely, Unsure};
+        use GroupSignal::{CameraComposite, CaptureTime, Singles};
+        let mut proposal = sample_proposal();
+        proposal.groups = vec![
+            of(
+                "a",
+                CaptureTime,
+                Confident,
+                shots(SequenceKind::FocusBracket, Some((1, 15))),
+            ),
+            of("b", CaptureTime, Likely, shots(SequenceKind::Burst, None)),
+            of(
+                "c",
+                CaptureTime,
+                Unsure,
+                shots(SequenceKind::ProCapture, Some((3, 9))),
+            ),
+            timed(
+                of("d", CaptureTime, Likely, None),
+                "18:00:00",
+                "18:05:00",
+                100,
+                400,
+            ),
+            // Shot before the stack printed above it.
+            timed(
+                of("e", Singles, Likely, None),
+                "17:00:00",
+                "17:30:00",
+                10,
+                20,
+            ),
+            of("f", CameraComposite, Confident, None),
+        ];
+        proposal.boundaries = vec![
+            cut(
+                "b1.tif",
+                SplitReason::Rhythm {
+                    gap: Duration::from_secs(4),
+                    pace: Duration::from_millis(100),
+                },
+            ),
+            cut("c1.tif", pause(72)),
+            cut(
+                "d1.tif",
+                SplitReason::Exposure(ExposureChange::Aperture {
+                    before: 4.0,
+                    after: 8.0,
+                }),
+            ),
+            // Leads no group.
+            cut("e2.tif", pause(90)),
+        ];
+
+        let text = render_proposal(&proposal, None);
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "  a  2 frames  a1.tif .. a2.tif  focus bracket 1-15, confident  [capture-time]",
+                "  b  2 frames  b1.tif .. b2.tif  burst, likely  [capture-time]",
+                "    cut: 4.0 s pause after 0.10 s pace",
+                "  c  2 frames  c1.tif .. c2.tif  Pro Capture 3-9, unsure -- check this group  [capture-time]",
+                "    cut: over 60 s (72 s pause)",
+                "  d  2 frames  d1.tif .. d2.tif  manual, likely  [capture-time]  time 18:00:00 .. 18:05:00",
+                "    cut: aperture f/4 -> f/8",
+                "  e  2 frames  e1.tif .. e2.tif  singles, likely  [singles]  time 17:00:00 .. 17:30:00",
+                "  f  2 frames  f1.tif .. f2.tif  in-camera stacked, confident  [composite]",
+            ],
+            "{text}"
+        );
+
+        for (scenario, needles) in [
+            (
+                "om-two-brackets-same-second",
+                [
+                    "focus bracket 1-15, confident",
+                    "cut: new focus bracket (shot 1)",
+                ],
+            ),
+            (
+                "manual-aperture-change",
+                ["manual, likely", "cut: aperture f/"],
+            ),
+            (
+                "om-burst-then-bracket",
+                ["burst 1-20, confident", "cut: burst -> focus bracket"],
+            ),
+        ] {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/stack-detection")
+                .join(scenario);
+            let proposal = propose(&dir).expect("the scenario proposes");
+            let text = render_proposal(&proposal, None);
+            for needle in needles {
+                assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+            }
+            assert_eq!(text.matches("cut: ").count(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn render_proposal_marks_an_edited_group() {
+        let mut proposal = sample_proposal();
+        proposal.groups = vec![group(
+            "a",
+            "card-dump",
+            &["1.tif", "2.tif"],
+            GroupSignal::GroupsFile,
+        )];
+        proposal.boundaries = vec![cut("1.tif", pause(72))];
+        let text = render_proposal(&proposal, Some(Path::new("mine.toml")));
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            ["  a  2 frames  1.tif .. 2.tif  edited in mine.toml  [groups-file]"],
+            "{text}"
+        );
+    }
+
+    /// A table line split into its cells.
+    fn cells(line: &str) -> Vec<&str> {
+        line.split("  ")
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn render_explain_lists_every_frame_under_fixed_columns() {
+        let mut proposal = sample_proposal();
+        proposal.groups = vec![
+            group(
+                "a",
+                "card-dump",
+                &["1.tif", "2.tif"],
+                GroupSignal::CaptureTime,
+            ),
+            group("s", "card-dump", &["3.tif", "4.tif"], GroupSignal::Singles),
+        ];
+        proposal.skipped = vec![PathBuf::from("card-dump/thumbnails")];
+        proposal.boundaries = vec![cut("3.tif", pause(72)), cut("4.tif", pause(95))];
+        proposal.infos = proposal
+            .groups
+            .iter()
+            .flat_map(|g| &g.frames)
+            .map(|p| (p.clone(), CaptureInfo::default()))
+            .collect();
+        proposal.infos.insert(
+            PathBuf::from("card-dump/1.tif"),
+            CaptureInfo {
+                time: Some(CaptureTime {
+                    epoch_seconds: 0,
+                    text: "2026:08:29 18:42:41".to_string(),
+                    sub_millis: Some(7),
+                }),
+                file_number: Some(12),
+                sequence: Some(SequenceMark {
+                    kind: SequenceKind::FocusBracket,
+                    index: Some(3),
+                    total: Some(15),
+                }),
+                f_number: Some(5.6),
+                exposure_s: Some(0.004),
+                iso: Some(200),
+                focus_distance_m: Some(0.42),
+                ..CaptureInfo::default()
+            },
+        );
+
+        let text = render_explain(&proposal);
+        let lines: Vec<Vec<&str>> = text.lines().skip(1).map(cells).collect();
+        let absent = |decision| vec!["-", "-", "-", "-", "-", "-", "-", decision];
+        assert_eq!(
+            lines,
+            [
+                vec![
+                    "time", "file", "sequence", "aperture", "shutter", "ISO", "focus", "decision"
+                ],
+                vec!["a", "manual, confident"],
+                vec![
+                    "2026:08:29 18:42:41.007",
+                    "0012",
+                    "focus bracket 3/15",
+                    "f/5.6",
+                    "1/250 s",
+                    "200",
+                    "0.42 m",
+                    "-"
+                ],
+                absent("joins"),
+                vec!["s", "singles, confident"],
+                absent("cut: over 60 s (72 s pause)"),
+                absent("cut: over 60 s (95 s pause)"),
+                vec!["skipped card-dump/thumbnails: no readable frames"],
+            ],
+            "{text}"
         );
     }
 

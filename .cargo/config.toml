@@ -1,3 +1,9 @@
 # The programs link the C runtime statically so they start without the Visual C++ redistributable.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# The window components report text overflow through `@testable` properties, an
+# experimental compiler feature; every Slint compile in the workspace (build
+# scripts and `slint!` macros) reads it from this variable.
+[env]
+SLINT_ENABLE_EXPERIMENTAL_FEATURES = "testable"

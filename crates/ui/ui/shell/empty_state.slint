@@ -36,7 +36,7 @@ export component FFEmptyState inherits Rectangle {
             empty-card := Rectangle {
                 width: 520px;
                 background: Theme.surface-raised;
-                border-radius: Theme.radius-lg;
+                border-radius: Theme.radius-card;
 
                 VerticalLayout {
                     padding: Theme.space-8;
@@ -46,7 +46,7 @@ export component FFEmptyState inherits Rectangle {
                         spacing: Theme.space-3;
 
                         empty-title := Text {
-                            text: "No project open";
+                            text: @tr("Empty state, title" => "No project open");
                             height: Theme.text-title.size * Theme.text-title.line-height;
                             color: Theme.text-primary;
                             font-size: Theme.text-title.size;
@@ -55,7 +55,7 @@ export component FFEmptyState inherits Rectangle {
                         }
 
                         empty-body := Text {
-                            text: "Open the frames of a stack, or drop a folder.";
+                            text: @tr("Empty state, body" => "Open the frames of a stack, or drop a folder.");
                             color: Theme.text-muted;
                             font-size: Theme.text-body.size;
                             font-weight: Theme.text-body.weight;
@@ -71,23 +71,27 @@ export component FFEmptyState inherits Rectangle {
                             spacing: Theme.space-3;
 
                             open := FFButton {
-                                width: 168px;
+                                width: max(168px, self.preferred-width);
                                 kind: "primary";
-                                text: "Open…";
+                                text: @tr("Empty state, button" => "Open…");
+                                tooltip: @tr("Empty state, open tooltip" => "Pick the images of a stack to work on");
                                 clicked => { Shell.open-requested(); }
                             }
 
                             live-stack := FFButton {
-                                width: 168px;
+                                width: max(168px, self.preferred-width);
                                 has-icon: true;
                                 icon-source: @image-url("../../../../assets/icons/camera.svg");
-                                text: "Take live stack";
+                                text: @tr("Empty state, button" => "Take live stack");
+                                tooltip: @tr("Empty state, live stack tooltip" => "Go to the tab that shoots a stack with your camera");
                                 clicked => { Shell.live-stack-requested(); }
                             }
                         }
 
                         drop-caption := Text {
-                            text: Shell.drop-unavailable ? "Drag and drop doesn't work here. Use Open." : "Drop a folder or stack";
+                            text: Shell.drop-unavailable
+                                ? @tr("Empty state, drop caption" => "Drag and drop doesn't work here. Use Open.")
+                                : @tr("Empty state, drop caption" => "Drop a folder or stack");
                             color: Theme.text-disabled;
                             font-size: Theme.text-body.size;
                             font-weight: Theme.text-body.weight;

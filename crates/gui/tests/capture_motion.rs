@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 use common::Headless;
 use common::capture::*;
 use focusforge_capture::profile;
-use focusforge_capture::setup::StepStatus;
+use focusforge_capture::setup::{Outcome, StepStatus};
 use focusforge_core::params::ParamValue;
 use focusforge_gui::analytics::AnalyticsView;
 use focusforge_gui::bridge::{push_analytics, window_stop_key};
 use focusforge_gui::input_map::{Action, ActionEvent, Modifiers};
 use focusforge_gui::live_stack::{FindRangeView, JogBarView, RangeField};
-use focusforge_gui::rig::{Column, RigStatus};
+use focusforge_gui::rig::{Column, FailureCause, RigStatus};
+use focusforge_gui::texts::{Text, TextKey, english};
 use focusforge_gui::{AppController, ChromeKey, ShellEvent};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery, mock_elapsed_time};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -119,9 +120,9 @@ fn capture_motion_jog_buttons_move_by_the_chosen_step_and_show_the_read_back() {
     assert_eq!(position(&w), LOW_NM + 250_000);
     let shown = w.app.global::<Shell>().get_live_info();
     assert_eq!(shown.position, "\u{2212}9.750 mm");
-    assert_eq!(shown.chip, "estimated");
+    assert_eq!(shown.chip, "Counted");
 
-    w.press(&bar(&w).fine_label);
+    w.press(&words(&bar(&w).fine_label));
     w.pump();
     assert!(bar(&w).fine);
     press_bar(&w, "Forward");
@@ -129,7 +130,7 @@ fn capture_motion_jog_buttons_move_by_the_chosen_step_and_show_the_read_back() {
     press_bar(&w, "Back");
     assert_eq!(position(&w), LOW_NM + 250_000);
 
-    w.press(&bar(&w).coarse_label);
+    w.press(&words(&bar(&w).coarse_label));
     w.pump();
     press_bar(&w, "Back");
     assert_eq!(position(&w), LOW_NM);
@@ -139,7 +140,7 @@ fn capture_motion_jog_buttons_move_by_the_chosen_step_and_show_the_read_back() {
 fn capture_motion_jog_raises_a_fine_step_below_the_minimum_and_says_so() {
     let config = TempDir::new().unwrap();
     let w = stepped_window(config.path(), 0.5);
-    w.press(&bar(&w).fine_label);
+    w.press(&words(&bar(&w).fine_label));
     w.pump();
     press_bar(&w, "Forward");
     assert_eq!(position(&w), LOW_NM + 1000);
@@ -181,7 +182,7 @@ fn capture_motion_jog_stop_ends_a_long_go_to_between_start_and_target() {
     let stopped = position(&w);
     assert!(LOW_NM < stopped && stopped < 80_000_000, "{stopped}");
     assert_eq!(status(&w), RigStatus::Connected);
-    assert_eq!(bar(&w).error, "");
+    assert_eq!(bar(&w).error, None);
     assert!(!w.app.global::<Shell>().get_jog_bar().moving);
 }
 
@@ -191,9 +192,13 @@ fn capture_motion_jog_on_a_lost_device_greys_the_bar() {
     let w = jog_window(config.path(), true, "fault = \"device-not-responding\"");
 
     press_bar(&w, "Forward");
-    assert!(
-        matches!(status(&w), RigStatus::Failed { ref words, .. } if words == "device not responding")
-    );
+    assert!(matches!(
+        status(&w),
+        RigStatus::Failed {
+            cause: FailureCause::Outcome(Outcome::DeviceNotResponding),
+            ..
+        }
+    ));
     assert!(w.shows("Device not responding"), "{:?}", w.labels());
     let info = w.app.global::<Shell>().get_live_info();
     assert_eq!(info.position, "\u{2014} mm");
@@ -309,7 +314,7 @@ fn capture_motion_goto_refuses_nothing_on_a_rig_without_travel() {
     w.press("Move");
     settle(&w);
     assert_eq!(position(&w), -11_000_000);
-    assert_eq!(bar(&w).error, "");
+    assert_eq!(bar(&w).error, None);
 }
 
 #[test]
@@ -471,7 +476,7 @@ fn stop_key_stops(w: &Headless, case: &str) {
 
 /// Checks that the stop sent during a [`long_go_to`] ends the move on the way.
 fn stops_on_the_way(w: &Headless, case: &str) {
-    assert_eq!(bar(w).motion, "Stopping\u{2026}", "{case}");
+    assert_eq!(words(&bar(w).motion), "Stopping\u{2026}", "{case}");
     settle(w);
     let stopped = position(w);
     assert!(
@@ -715,10 +720,10 @@ fn change_the_optics_under_the_focused_field(w: &Headless, _: &Path) {
     // The lens magnification, which the objective has no field for.
     focus_field(w, "FFCalculatorOverlay", 1);
     let before = fields(w, "FFCalculatorOverlay").len();
-    let labels = w.controller.lock().unwrap().calculator_view().optics_labels;
+    let ids = w.controller.lock().unwrap().calculator_view().optics_ids;
     w.app
         .global::<Shell>()
-        .invoke_calculator_optics_chosen(labels[1].as_str().into());
+        .invoke_calculator_optics_chosen(ids[1].as_str().into());
     w.pump();
     common::settle_slide();
     assert!(w.controller.lock().unwrap().calculator_view().objective);
@@ -797,7 +802,7 @@ fn capture_motion_window_stop_probe_slint_path() {
         long_go_to(&w);
         leave(&w, config.path());
         press(&w);
-        let stopped = bar(&w).motion == "Stopping\u{2026}";
+        let stopped = words(&bar(&w).motion) == "Stopping\u{2026}";
         if !stopped {
             assert!(window_f8(&w, false), "{case}: the window-level check stops");
         }
@@ -990,7 +995,11 @@ fn capture_motion_keys_stop_key_stops_a_move_with_any_modifier_held() {
             c.jog(1);
             assert!(c.rig().moving(), "{mods:?}");
             assert!(c.stop_key("\u{f70b}", mods, false), "{mods:?}");
-            assert_eq!(c.jog_bar_view().motion, "Stopping\u{2026}", "{mods:?}");
+            assert_eq!(
+                words(&c.jog_bar_view().motion),
+                "Stopping\u{2026}",
+                "{mods:?}"
+            );
         }
         settle(&w);
     }
@@ -1064,6 +1073,11 @@ fn find_range(w: &Headless) -> FindRangeView {
         .find_range
 }
 
+/// The English words of a line a view may leave out.
+fn words(line: &Option<Text>) -> String {
+    line.as_ref().map_or_else(String::new, english)
+}
+
 fn open_find_range(w: &Headless) {
     w.press("Find range");
     animate(w);
@@ -1096,7 +1110,7 @@ fn start_sweep(w: &Headless) {
     assert!(sweeping(w));
     wait_for(w, "the first shot", |c| {
         c.live_settings_view()
-            .is_some_and(|v| !v.find_range.swept.starts_with("Searching 0 "))
+            .is_some_and(|v| !words(&v.find_range.swept).starts_with("Searching 0 "))
     });
     assert!(sweeping(w), "the sweep outlasts its first shot");
 }
@@ -1106,7 +1120,7 @@ fn stopped(w: &Headless, case: &str) {
     settle(w);
     assert!(!sweeping(w), "{case}");
     let card = find_range(w);
-    assert_eq!((card.state, card.swept.as_str()), ("idle", ""), "{case}");
+    assert_eq!((card.state, card.swept), ("idle", None), "{case}");
     assert_eq!(status(w), RigStatus::Connected, "{case}");
 }
 
@@ -1143,9 +1157,10 @@ fn capture_motion_search_proposes_a_range_and_use_range_writes_it_and_closes_the
     animate(&w);
     let found = find_range(&w);
     assert_eq!(found.state, "proposed", "{found:?}");
-    assert_eq!(found.swept, "Searching 8 of 8");
-    assert!(found.subject.starts_with("subject in "), "{found:?}");
-    for text in [&found.swept, &found.subject, &found.proposal] {
+    let (swept, subject) = (words(&found.swept), words(&found.subject));
+    assert_eq!(swept, "Searching 8 of 8");
+    assert!(subject.starts_with("subject in "), "{found:?}");
+    for text in [&swept, &subject, &found.proposal] {
         assert!(w.shows(text), "{text}: {:?}", w.labels());
     }
     assert!(w.shows("Proposed range"));
@@ -1199,8 +1214,9 @@ fn capture_motion_search_ends_at_stop_the_cross_and_the_stop_key_and_holds_the_r
     start_sweep(&w);
     let card = find_range(&w);
     assert_eq!(card.state, "running");
-    assert!(w.shows(&card.swept) && card.swept.ends_with(" of 8"));
-    let done: i64 = card.swept.split(' ').nth(1).unwrap().parse().unwrap();
+    let swept = words(&card.swept);
+    assert!(w.shows(&swept) && swept.ends_with(" of 8"));
+    let done: i64 = swept.split(' ').nth(1).unwrap().parse().unwrap();
     let swept_to = format!("{:.3} mm", 0.6 + 0.65 * (done - 1) as f64);
     assert_eq!(
         w.app.global::<Shell>().get_live_info().position,
@@ -1284,7 +1300,7 @@ fn capture_motion_search_waits_on_the_move_warning_without_travel_limits() {
     w.pump();
     assert!(sweeping(&w));
     settle(&w);
-    assert_eq!(find_range(&w).swept, "Searching 8 of 8");
+    assert_eq!(words(&find_range(&w).swept), "Searching 8 of 8");
 }
 
 #[test]
@@ -1301,12 +1317,12 @@ fn capture_motion_search_shows_why_a_sweep_has_no_range_and_greys_without_frames
     settle(&w);
     // The error row fades in.
     animate(&w);
-    let none = "No subject found between From and To.".to_string();
+    let none = "No subject found between From and To.";
     assert_eq!(
         (find_range(&w).state, find_range(&w).error),
-        ("refused", none.clone())
+        ("refused", Some(Text::new(TextKey::SweepNoSubject)))
     );
-    assert!(w.shows(&none), "{:?}", w.labels());
+    assert!(w.shows(none), "{:?}", w.labels());
     assert_eq!(button_enabled(&w, "Use range"), None);
 
     // A sweep refused before it moves names its reason.
@@ -1315,7 +1331,7 @@ fn capture_motion_search_shows_why_a_sweep_has_no_range_and_greys_without_frames
     settle(&w);
     let refused = find_range(&w);
     assert_eq!(refused.state, "refused");
-    assert!(refused.error.contains("travel"), "{refused:?}");
+    assert!(words(&refused.error).contains("travel"), "{refused:?}");
     assert_eq!(status(&w), RigStatus::Connected);
 
     let select = |name: &str| {
@@ -1337,18 +1353,26 @@ fn capture_motion_search_shows_why_a_sweep_has_no_range_and_greys_without_frames
     card_fields(&w, "0.6", "5.15");
     press_card(&w, "Search");
     settle(&w);
-    assert!(
-        matches!(status(&w), RigStatus::Failed { ref words, .. } if words == "device not responding")
-    );
+    assert!(matches!(
+        status(&w),
+        RigStatus::Failed {
+            cause: FailureCause::Outcome(Outcome::DeviceNotResponding),
+            ..
+        }
+    ));
     animate(&w);
     let card = find_range(&w);
     assert!(card.open && card.state == "refused", "{card:?}");
-    assert!(w.shows(&card.error), "{:?}", w.labels());
+    assert!(w.shows(&words(&card.error)), "{:?}", w.labels());
 
     // The next connection starts without it.
     select("sim");
     let card = find_range(&w);
-    assert_eq!((card.state, card.error.as_str()), ("idle", ""), "{card:?}");
+    assert_eq!(
+        (card.state, card.error.as_ref()),
+        ("idle", None),
+        "{card:?}"
+    );
 }
 
 #[test]
@@ -1381,8 +1405,8 @@ fn capture_motion_search_result_goes_with_the_rig_connection() {
         connect(&w);
         let card = find_range(&w);
         assert_eq!(
-            (card.state, card.swept.as_str(), card.proposal.as_str()),
-            ("idle", "", ""),
+            (card.state, card.swept, card.proposal.as_str()),
+            ("idle", None, ""),
             "{end}"
         );
         w.controller.lock().unwrap().use_range();
@@ -1413,7 +1437,7 @@ fn capture_motion_second_axis_section_follows_the_rig_and_multiplies_the_plan() 
     range(&w, RangeField::Start, "-10");
     range(&w, RangeField::End, "-5");
     range(&w, RangeField::Step, "422.4");
-    assert!(!w.shows("TURNTABLE"));
+    assert!(!w.shows("Turntable"));
 
     w.controller
         .lock()
@@ -1422,7 +1446,7 @@ fn capture_motion_second_axis_section_follows_the_rig_and_multiplies_the_plan() 
         .unwrap();
     connect(&w);
     w.pump();
-    for text in ["TURNTABLE", "Travel 0 to 360 degrees", "Stacks at", "13"] {
+    for text in ["Turntable", "Travel 0 to 360 degrees", "Stacks at", "13"] {
         assert!(w.shows(text), "{text}: {:?}", w.labels());
     }
 
@@ -1470,7 +1494,7 @@ fn capture_motion_second_axis_section_follows_the_rig_and_multiplies_the_plan() 
     );
     w.controller.lock().unwrap().press_rig_action();
     settle(&w);
-    assert!(!w.shows("TURNTABLE"), "{:?}", w.labels());
+    assert!(!w.shows("Turntable"), "{:?}", w.labels());
     assert_eq!(w.app.global::<Shell>().get_live_info().frames, "13");
 }
 
@@ -1517,9 +1541,10 @@ fn capture_motion_analytics_shows_the_last_sweep_and_a_project_s_own_count() {
     assert!(rows.iter().any(|row| row.tinted));
     assert!(rows.iter().all(|row| row.tinted == (row.count > 0)));
     let (from, to) = proposal_ends(&find_range(&w).proposal);
+    let proposal = english(&proposal);
     assert_eq!(
         proposal,
-        format!("Proposed range {from:.3} mm to {to:.3} mm")
+        format!("Proposed range {from:.3} \u{2013} {to:.3} mm")
     );
     assert_eq!(w.app.global::<Shell>().get_analytics_state(), "capture");
     for text in [proposal.as_str(), "0.600 mm", "5.150 mm"] {
@@ -1575,14 +1600,14 @@ fn capture_motion_info_stands_on_both_dock_tabs_and_the_bar_keeps_one_size() {
             }
         }
     };
-    on_both_tabs(&["POSITION", "\u{2014} mm", "13", "\u{2248} 13 s", "5.000 mm"]);
+    on_both_tabs(&["Position", "\u{2014} mm", "13", "\u{2248} 13 s", "5.000 mm"]);
     // Without a rig the Find range row is greyed with no line under it.
     assert_eq!(button_enabled(&w, "Find range"), Some(false));
     assert!(!w.shows("Find range needs a rig that sends frames."));
     let unconnected = bar_size(&w);
 
     connect(&w);
-    on_both_tabs(&["\u{2212}10.000 mm", "estimated", "13", "5.000 mm"]);
+    on_both_tabs(&["\u{2212}10.000 mm", "Counted", "13", "5.000 mm"]);
     assert_eq!(bar_size(&w), unconnected, "connected");
     let shown_in_bar = ElementQuery::from_root(&w.app)
         .match_descendants()
@@ -1593,7 +1618,7 @@ fn capture_motion_info_stands_on_both_dock_tabs_and_the_bar_keeps_one_size() {
         .find_all()
         .into_iter()
         .filter_map(|e| e.accessible_label())
-        .any(|label| label.ends_with(" mm") || label == "estimated");
+        .any(|label| label.ends_with(" mm") || label == "Counted");
     assert!(!shown_in_bar, "the bar holds no position");
     let step = w
         .app
@@ -1605,7 +1630,7 @@ fn capture_motion_info_stands_on_both_dock_tabs_and_the_bar_keeps_one_size() {
     assert_eq!(
         format!("{}{}", step.value, step.tail),
         "422.4 \u{00B5}m",
-        "NEXT RUN names no frame count"
+        "Next run names no frame count"
     );
 
     w.controller.lock().unwrap().jog(1);
@@ -1623,10 +1648,10 @@ fn capture_motion_info_stands_on_both_dock_tabs_and_the_bar_keeps_one_size() {
     settle(&w);
 
     range(&w, RangeField::Start, "");
-    on_both_tabs(&["PLANNED RUN", "Start is empty"]);
+    on_both_tabs(&["Planned run", "Start is empty"]);
     range(&w, RangeField::Start, "-11");
-    on_both_tabs(&["PLANNED RUN", "Outside the travel", "6.000 mm"]);
-    assert!(!w.shows("DURATION"));
+    on_both_tabs(&["Planned run", "Outside the travel", "6.000 mm"]);
+    assert!(!w.shows("Duration"));
 }
 
 #[test]
@@ -1738,7 +1763,8 @@ fn return_step(w: &Headless) -> (bool, bool) {
 
 fn quit_title(w: &Headless) -> Option<String> {
     let c = w.controller.lock().unwrap();
-    c.pending_quit_copy().map(|copy| copy.title)
+    c.pending_quit_copy()
+        .map(|copy| focusforge_gui::texts::english(&copy.title))
 }
 
 /// Starts a go-to to `end` millimetres without waiting for the rig.
@@ -1836,7 +1862,7 @@ fn close_while_moving_answers() {
         assert!(!asking(&w) && !w.shows(RAIL_QUESTION), "{case}");
         assert_eq!(closes(&events), 0, "{case}");
         assert!(moving(&w), "{case}");
-        assert_ne!(bar(&w).motion, "Stopping\u{2026}", "{case}");
+        assert_ne!(words(&bar(&w).motion), "Stopping\u{2026}", "{case}");
     }
 
     let (_config, w, events) = ask();
@@ -2293,7 +2319,7 @@ fn rail_held(w: &Headless, motion: &str, case: &str) {
     }
     let bar = bar(w);
     assert!(!bar.idle && bar.moving, "{case}: locked");
-    assert_eq!(bar.motion, motion, "{case}");
+    assert_eq!(words(&bar.motion), motion, "{case}");
     for (label, enabled) in [
         ("Back", false),
         ("Forward", false),
@@ -2332,7 +2358,7 @@ fn nothing_moves_while_a_stopped_test_winds_down() {
     settle(&w);
     assert!(!testing(&w));
     assert_eq!(position(&w), start + 1_000_000, "only the test's move");
-    assert!(bar(&w).idle && bar(&w).motion.is_empty(), "the end unlocks");
+    assert!(bar(&w).idle && bar(&w).motion.is_none(), "the end unlocks");
     assert_eq!(bar_button(&w, "Stop"), Some(false));
     assert!(find_range(&w).search_enabled);
 
@@ -2341,7 +2367,7 @@ fn nothing_moves_while_a_stopped_test_winds_down() {
     rail_held(&w, "", "shown");
     assert!(window_f8(&w, false), "the stop key stops a connection test");
     w.pump();
-    assert_eq!(bar(&w).motion, STOPPING);
+    assert_eq!(words(&bar(&w).motion), STOPPING);
     settle(&w);
     assert_eq!(return_step(&w), (false, false), "no return move");
     act_open(&w, AppController::close_rig_test);
@@ -2358,7 +2384,7 @@ fn nothing_moves_while_a_stopped_test_winds_down() {
     assert_eq!(bar_button(&w, "Stop"), Some(true));
     w.app.global::<Shell>().invoke_jog_stop_pressed();
     w.pump();
-    assert_eq!(bar(&w).motion, STOPPING);
+    assert_eq!(words(&bar(&w).motion), STOPPING);
     settle(&w);
     assert_eq!(return_step(&w), (false, false), "no return move");
     assert_eq!(status(&w), RigStatus::NotConnected);
@@ -2763,7 +2789,7 @@ fn capture_motion_rail_messages_stand_on_the_bottom_bar() {
     let config = TempDir::new().unwrap();
     let w = stepped_window(config.path(), 0.5);
     press_bar(&w, "Back");
-    let refused = bar(&w).error;
+    let refused = words(&bar(&w).error);
     assert!(!refused.is_empty());
     assert!(on_the_bottom_bar(&w, &refused), "{:?}", w.labels());
     assert!(
@@ -2771,10 +2797,10 @@ fn capture_motion_rail_messages_stand_on_the_bottom_bar() {
         "the stage word stays beside the message"
     );
     assert_eq!(w.app.global::<Shell>().get_rail_tone(), "failure");
-    w.press(&bar(&w).fine_label);
+    w.press(&words(&bar(&w).fine_label));
     w.pump();
     press_bar(&w, "Forward");
-    let note = bar(&w).note;
+    let note = words(&bar(&w).note);
     assert!(on_the_bottom_bar(&w, &note), "{note}");
     assert_eq!(w.app.global::<Shell>().get_rail_tone(), "info");
 
@@ -2796,10 +2822,12 @@ fn capture_motion_rail_messages_stand_on_the_bottom_bar() {
     open_find_range(&w);
     card_fields(&w, "0.6", "5.15");
     start_sweep(&w);
-    let swept = find_range(&w)
-        .swept
-        .replacen("Searching", "Searching, swept", 1);
+    let swept = words(&find_range(&w).swept).replacen("Searching", "Searching, swept", 1);
     assert!(on_the_bottom_bar(&w, &swept), "{swept}: {:?}", w.labels());
+    assert_eq!(
+        bar(&w).motion.map(|line| line.key),
+        Some(TextKey::JogSearchingSwept)
+    );
     press_in(&w, "FFJogBar", "Stop");
     assert!(on_the_bottom_bar(&w, "Stopping\u{2026}"));
     stopped(&w, "jog bar Stop");

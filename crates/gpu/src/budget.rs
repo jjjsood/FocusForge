@@ -16,9 +16,12 @@
 //! **One frame's intermediates plus the tile's fixed buffers.** wgpu does not
 //! promise that a dropped `wgpu::Buffer` is reclaimed before a later poll,
 //! yet on wgpu 29.0.4 and 30.0.2 the device peak of a tile measures flat in
-//! frame count (8, 32 and 128 frames), so [`device_bytes_per_tile`] takes no frame count
-//! and sits at about 1.8 times the measured peak. The flatness test in
-//! `tests/harness/budget_gpu.rs` fails if a driver stops reclaiming.
+//! frame count (8, 32 and 128 frames), so [`device_bytes_per_tile`] takes no
+//! frame count. `tests/harness/budget_gpu.rs` fails if a driver stops
+//! reclaiming, and holds every method's model between the allocator's peak and
+//! 1.25 times it at each planned side: 1.17 (warped) and 1.23 (unwarped) for
+//! the Laplacian; from 1 MP, 1.00 to 1.01 for depth map and 1.00 to 1.10 for
+//! weighted average.
 //!
 //! **Integrated adapters.** A warped tile's counted device memory reaches
 //! 1.13 times its model and an unwarped one's 0.92 times: [`gate_bytes`]
@@ -30,15 +33,62 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use focusforge_core::gpu::FuseMethod;
+use focusforge_core::host::HostFacts;
 use focusforge_core::params::Provenance;
 use focusforge_core::tile::SampleFormat;
 
 use crate::limits::LimitShortfall;
 use crate::pack::packed_len;
+use crate::warp_coords::ROW_BYTES;
 
 /// The device-side twin of `scheduler::DEFAULT_MAX_BYTES_IN_FLIGHT`, with the
 /// same stated reasoning: wgpu exposes no real VRAM size to derive this from.
 pub const DEFAULT_MAX_DEVICE_BYTES_IN_FLIGHT: u64 = 1 << 30;
+
+/// The device budget an integrated adapter has while no stage has claimed
+/// device bytes.
+pub const UNCLAIMED_FLOOR: u64 = DEFAULT_MAX_DEVICE_BYTES_IN_FLIGHT;
+
+/// The most device budget an integrated adapter gets, however many bytes the
+/// stages claim: a claim above it is clamped. Same-binary runs with a budget
+/// above about 1 GiB were slower on a Ryzen 7000 iGPU and flat on an Intel
+/// UHD 620, so in practice the budget in force is this value.
+///
+/// A 4 GiB ceiling with one tile per host thread was 11 to 14 % faster for
+/// Laplace on the UHD 620 but 7 % slower for aligned depth map (aligned weighted
+/// average 6 %, within run spread), and up to 10 % slower on the Ryzen iGPU when
+/// the GPU is forced.
+pub const INTEGRATED_BUDGET_CAP_BYTES: u64 = 1 << 30;
+
+/// The divisor of the share of usable RAM an integrated adapter's cap may be:
+/// a quarter of the memory the process can use.
+const INTEGRATED_RAM_SHARE_DIVISOR: u64 = 4;
+
+/// The integrated cap for a host: [`INTEGRATED_BUDGET_CAP_BYTES`], or a
+/// quarter of the usable RAM when that is less, never below
+/// [`PROBE_MIN_DEVICE_BYTES`]. A host whose RAM could not be read (usable
+/// memory 0) keeps [`INTEGRATED_BUDGET_CAP_BYTES`].
+pub fn integrated_cap_for(facts: &HostFacts) -> u64 {
+    match facts.usable_memory() {
+        0 => INTEGRATED_BUDGET_CAP_BYTES,
+        usable => (usable / INTEGRATED_RAM_SHARE_DIVISOR)
+            .clamp(PROBE_MIN_DEVICE_BYTES, INTEGRATED_BUDGET_CAP_BYTES),
+    }
+}
+
+/// The integrated budget in force: the larger of `floor` and the bytes
+/// `claimed`, held to `cap`.
+fn integrated_budget_bytes(floor: u64, claimed: u64, cap: u64) -> u64 {
+    floor.max(claimed).min(cap)
+}
+
+/// The uniform and parameter buffers of a weighted-average tile, plus the
+/// rounding the allocator adds to each live buffer. The pooled uniforms are
+/// reused by every frame, so this does not grow with the frame count; 1 MiB
+/// leaves room for a driver that rounds each of the tile's two dozen buffers
+/// up to 64 KiB.
+const PARAMS_SLACK_BYTES: u64 = 1 << 20;
 
 /// `w*h*spp*4` bytes -- one resident `f32` plane at `spp` samples per pixel.
 fn plane(w: u64, h: u64, spp: u64) -> u64 {
@@ -79,7 +129,7 @@ fn level_dims(width: u32, height: u32, levels: u32) -> Vec<(u64, u64)> {
 
 /// Every byte one `warp_fuse_tile_gpu` call allocates on the device for a
 /// single frame's contribution: the warp destination / identity upload, the
-/// warped-only coord array and re-uploaded source, the `f32` base plane, and
+/// warped-only row records and re-uploaded source, the `f32` base plane, and
 /// every reduce and per-level (expand/laplacian/score) intermediate the
 /// pyramid builds while folding this one frame in. On [`SampleFormat::F32`]
 /// the upload or warp destination is the base plane itself.
@@ -100,8 +150,8 @@ fn per_frame_bytes(
     let mut total = transfer(w0, h0, spp64, format);
 
     if warped {
-        // Coord array, 12 bytes/destination pixel.
-        total += 12 * w0 * h0;
+        // Row records of the warp kernel, one per destination row.
+        total += ROW_BYTES as u64 * h0;
         // Re-uploaded source; a model, not a bound, for a large transform
         // whose `Transform::source_footprint` read rect exceeds the
         // destination rect.
@@ -181,9 +231,10 @@ fn once_per_tile_bytes(width: u32, height: u32, spp: u32, levels: u32) -> u64 {
 /// at its peak for a `width x height` rect at `spp` samples per pixel and
 /// `levels` pyramid depth, independent of frame count: one frame's
 /// intermediates plus the tile's fixed buffers. A 512x512, 3 spp, 5-level
-/// warped tile peaks at 49.4 MB over the allocator baseline; the model says
-/// 50.0 MB. `warped` is one flag for the whole tile, in the conservative
-/// direction.
+/// warped tile peaks at 40.2 MB over the allocator baseline; the model says
+/// 46.8 MB (1.17 times; unwarped 1.23 times at every planned side, on
+/// integrated and discrete adapters alike). `warped` is one flag for the whole
+/// tile, in the conservative direction.
 ///
 /// Two exclusions: the 16-32 B uniform params buffers (held per tile in
 /// `crate::fuse::TileBatch`, by content or by label and length, so a frame
@@ -201,6 +252,127 @@ pub fn device_bytes_per_tile(
     let per_frame = per_frame_bytes(width, height, spp, levels, warped, format);
     let once = once_per_tile_bytes(width, height, spp, levels);
     per_frame + once
+}
+
+/// The device bytes one weighted-average tile holds at its peak for a
+/// `width x height` rect at `spp`, independent of frame count: one frame's
+/// upload, detail plane, score and weight, plus the accumulators and readback.
+/// `warped` is one conservative flag for the tile. A frame's fresh buffers
+/// count twice: wgpu stages every upload in a copy of its own, so one upload
+/// pair is live, which the per-frame wait holds on a discrete adapter too.
+/// The model is at most 1.10 times the measured peak for tiles of 1 MP or more
+/// and 1.23 times for smaller ones; the high ends come from a pair freed early.
+pub fn weighted_average_bytes_per_tile(
+    width: u32,
+    height: u32,
+    spp: u32,
+    warped: bool,
+    format: SampleFormat,
+) -> u64 {
+    let (w, h, s) = (u64::from(width), u64::from(height), u64::from(spp));
+    let (half_w, half_h) = (w.div_ceil(2), h.div_ceil(2));
+
+    // Per frame: the upload (twice), the warped-only destination, row records
+    // and eligibility masks (the masks twice), the base plane, one reduce and
+    // one expand pair, the detail plane, the score's row sums and scores, and
+    // the weight plane.
+    let upload = transfer(w, h, s, format);
+    let mut total = 2 * upload;
+    if warped {
+        total += upload + ROW_BYTES as u64 * h + 2 * 4 * w * h;
+    }
+    if format == SampleFormat::U16 {
+        total += plane(w, h, s);
+    }
+    total += plane(half_w, h, s) + plane(half_w, half_h, s);
+    total += plane(w, half_h, s) + plane(w, h, s);
+    total += plane(w, h, s);
+    total += 2 * 4 * w * h;
+    total += 4 * w * h;
+
+    // Once per tile: the numerator and plain-sum planes, the `{best, winner}`
+    // and `{den, count}` state, the blended plane, and the readback (a packed
+    // output and its staging buffer for `u16`, a plane for `f32`, and the
+    // state's staging buffer).
+    total += 2 * plane(w, h, s) + 2 * 8 * w * h + plane(w, h, s);
+    total += match format {
+        SampleFormat::U16 => 2 * packed(w, h, s),
+        SampleFormat::F32 => plane(w, h, s),
+    };
+    total += 8 * w * h;
+    total + PARAMS_SLACK_BYTES
+}
+
+/// The device bytes one depth-map tile holds at its peak for a `width x height`
+/// rect at `spp`, independent of frame count and radii: one frame's upload,
+/// detail plane, integer score and one-channel smoothed score, plus the
+/// `{score, winner}` state, the winning samples and the readback. `warped` and
+/// the twice-counted fresh buffers follow [`weighted_average_bytes_per_tile`].
+/// A warp adds an eighth of an upload for its source's footprint. Tiles of 1 MP
+/// or more measure 1.001 to 1.007 times under the model, 0.2 to 1 MP up to 1.03
+/// times, a 48x200 sliver 1.9 times (the slack), alike on both adapter kinds.
+pub fn depth_map_bytes_per_tile(
+    width: u32,
+    height: u32,
+    spp: u32,
+    warped: bool,
+    format: SampleFormat,
+) -> u64 {
+    let (w, h, s) = (u64::from(width), u64::from(height), u64::from(spp));
+    let (half_w, half_h) = (w.div_ceil(2), h.div_ceil(2));
+
+    // Per frame: the upload (twice), the warped-only destination, row records
+    // and eligibility masks, the base plane, one reduce and one expand pair,
+    // the detail plane, and the row sums and scores of the integer and the
+    // `f32` score.
+    let upload = transfer(w, h, s, format);
+    let mut total = 2 * upload;
+    if warped {
+        total += upload + ROW_BYTES as u64 * h + 2 * 4 * w * h;
+        // A warp reads a source wider than the rect, in four upload-sized
+        // buffers (two uploads, two staging copies): 2 % wider for a 0.4
+        // degree rotation with 0.5 % scale at 1600 px. An eighth of an upload
+        // covers 3 % wider.
+        total += upload / 8;
+    }
+    if format == SampleFormat::U16 {
+        total += plane(w, h, s);
+    }
+    total += plane(half_w, h, s) + plane(half_w, half_h, s);
+    total += plane(w, half_h, s) + plane(w, h, s);
+    total += plane(w, h, s);
+    total += 2 * 4 * w * h + 2 * 4 * w * h;
+
+    // Once per tile: the `{score, winner}` state, the winning samples, the
+    // readback (a packed output and its staging buffer for `u16`, a plane for
+    // `f32`) and the state's staging buffer.
+    total += 8 * w * h + plane(w, h, s);
+    total += match format {
+        SampleFormat::U16 => 2 * packed(w, h, s),
+        SampleFormat::F32 => plane(w, h, s),
+    };
+    total += 8 * w * h;
+    total + PARAMS_SLACK_BYTES
+}
+
+/// Bytes per pixel of the range projection's buffers: the luma range (16),
+/// the violation state (8), the vote's choice (8), the picked sample (16) and
+/// three `u32` mask planes (violated, eroded, opened).
+const RANGE_PROJECTION_BYTES_PER_PIXEL: u64 = 16 + 8 + 8 + 16 + 3 * 4;
+
+/// The device bytes range projection adds to one `width x height` tile, over
+/// [`device_bytes_per_tile`]: its buffers, allocated once per tile, the row
+/// half-widths of the widest opening (17 `u32`), the bitset of the
+/// `frame_count` frames the opened pixels need (one bit a frame) and its
+/// readback staging copy, and, when `warped`, the coverage mask of the one
+/// frame in flight (one `u32` per pixel). An unwarped tile on a discrete
+/// adapter measures up to 1.27 times under the model because one 8 B/px buffer
+/// is freed before the readback peak; an integrated adapter holds 1.22 times.
+pub fn range_projection_bytes(width: u32, height: u32, warped: bool, frame_count: usize) -> u64 {
+    let pixels = u64::from(width) * u64::from(height);
+    let mask = if warped { 4 * pixels } else { 0 };
+    let needed = 4 * frame_count.div_ceil(32) as u64;
+    RANGE_PROJECTION_BYTES_PER_PIXEL * pixels + mask + 4 * 17 + 2 * needed
 }
 
 /// The device bytes of one frame tile's focus score at `width x height`:
@@ -229,16 +401,37 @@ pub fn tile_shortfall_message(width: u32, height: u32, bytes: u64, budget: u64) 
     })
 }
 
+/// Bytes per pixel of range projection's widest buffers, the luma range and
+/// the picked sample.
+const RANGE_PROJECTION_WIDEST_BYTES_PER_PIXEL: u64 = 16;
+
+/// Whether `method` runs range projection after the fuse.
+pub fn projects_range(method: FuseMethod) -> bool {
+    matches!(
+        method,
+        FuseMethod::Laplacian {
+            range_projection: Some(_),
+            ..
+        }
+    )
+}
+
 /// The single largest buffer one `warp_fuse_tile_gpu` call allocates, at any
-/// realistic geometry: the larger of the warped coord array (12 bytes/pixel)
-/// and the `f32` base plane when `warped`, otherwise the base plane. Sound to
-/// check against both hard limits with one number because `max_buffer_size`
-/// is never below `max_storage_buffer_binding_size` in `downlevel_defaults()`.
-pub fn largest_buffer_bytes(width: u32, height: u32, spp: u32, warped: bool) -> u64 {
-    let w0 = u64::from(width);
-    let h0 = u64::from(height);
-    let base = plane(w0, h0, u64::from(spp));
-    if warped { base.max(12 * w0 * h0) } else { base }
+/// realistic geometry: the larger of the `f32` base plane and the per-pixel
+/// coordinate buffer a non-affine transform uploads over the whole read rect,
+/// and with `range_projection` that projection's widest buffers. Sound to
+/// check against both hard limits with one number because `max_buffer_size` is
+/// never below `max_storage_buffer_binding_size` in `downlevel_defaults()`.
+pub fn largest_buffer_bytes(width: u32, height: u32, spp: u32, range_projection: bool) -> u64 {
+    let (w, h) = (u64::from(width), u64::from(height));
+    let projection = if range_projection {
+        RANGE_PROJECTION_WIDEST_BYTES_PER_PIXEL
+    } else {
+        0
+    };
+    plane(w, h, u64::from(spp))
+        .max(w * h * crate::warp_coords::COORD_BYTES as u64)
+        .max(w * h * projection)
 }
 
 /// The tile scheduler's `in_flight_for_budget`, by shape: floored at 1 so a
@@ -251,6 +444,32 @@ pub fn tiles_in_flight_for_budget(bytes_per_tile: u64, max_device_bytes: u64, ca
     }
     let raw = (max_device_bytes / bytes_per_tile).max(1);
     raw.min(cap as u64) as usize
+}
+
+/// The device bytes of one frame kept resident for a range-projection second
+/// pass: the frame as the transfer produced it, packed `u16` or the `f32`
+/// plane.
+pub fn resident_frame_bytes(width: u32, height: u32, spp: u32, format: SampleFormat) -> u64 {
+    transfer(u64::from(width), u64::from(height), u64::from(spp), format)
+}
+
+/// How many of a tile's `frame_count` frames of `frame_bytes` each the tile
+/// may keep resident: the frames that fit the room a tile has beside its own
+/// `tile_bytes` when `max_bytes` is shared by the tiles in flight, so keeping
+/// them never lowers [`tiles_in_flight_for_budget`].
+pub fn resident_frame_count(
+    tile_bytes: u64,
+    frame_bytes: u64,
+    frame_count: usize,
+    max_bytes: u64,
+    cap: usize,
+) -> usize {
+    if frame_bytes == 0 {
+        return 0;
+    }
+    let in_flight = tiles_in_flight_for_budget(tile_bytes, max_bytes, cap) as u64;
+    let room = (max_bytes / in_flight).saturating_sub(tile_bytes);
+    (room / frame_bytes).min(frame_count as u64) as usize
 }
 
 /// Whether a tile of `entering_bytes` may join `live_count` live tiles that
@@ -284,6 +503,17 @@ pub fn gate_bytes(device_bytes: u64, integrated: bool) -> u64 {
     } else {
         device_bytes
     }
+}
+
+/// The device budget at which an integrated adapter's gate admits exactly
+/// `tiles_in_flight` permits of one tile of `model_bytes`: the inverse of
+/// [`gate_bytes`] over those permits' bytes, rounded up. Saturates at
+/// `u64::MAX`.
+pub fn integrated_device_budget(model_bytes: u64, warped: bool, tiles_in_flight: usize) -> u64 {
+    let permits =
+        u128::from(tiles_in_flight as u64) * u128::from(permit_bytes(model_bytes, warped, true));
+    let budget = (permits * u128::from(INTEGRATED_USE_PERCENT_OF_MODEL)).div_ceil(100);
+    u64::try_from(budget).unwrap_or(u64::MAX)
 }
 
 /// The percentage of an unwarped tile's modelled bytes an integrated
@@ -333,40 +563,20 @@ pub fn buffer_limit_shortfalls(
     out
 }
 
-/// Invocations per workgroup in every 1-D kernel (`@workgroup_size(64)`).
-const INVOCATIONS_PER_WORKGROUP: u64 = 64;
-
-/// The `max_compute_workgroups_per_dimension` shortfall of a 1-D dispatch of
-/// `invocations` invocations, or `None` when it fits: `crate::pipeline::linear_groups`
-/// dispatches `ceil(invocations / 64)` workgroups on x alone.
-pub fn dispatch_limit_shortfall(
-    invocations: u64,
-    max_workgroups_per_dimension: u32,
-) -> Option<LimitShortfall> {
-    let required = invocations.div_ceil(INVOCATIONS_PER_WORKGROUP);
-    (required > u64::from(max_workgroups_per_dimension)).then_some(LimitShortfall {
-        limit: "max_compute_workgroups_per_dimension",
-        required,
-        available: u64::from(max_workgroups_per_dimension),
-    })
-}
-
-/// The largest square read-rect side that both [`dispatch_limit_shortfall`]
-/// (one invocation per sample, `side * side * samples_per_pixel`) and
-/// [`buffer_limit_shortfalls`] (over [`largest_buffer_bytes`] for a warped
-/// tile) accept under the given limits.
+/// The largest square read-rect side that [`buffer_limit_shortfalls`] (over
+/// [`largest_buffer_bytes`], with or without `range_projection`) accepts under
+/// the given limits. The 1-D dispatch
+/// is folded into rows (`crate::pipeline::linear_groups`), so no workgroup
+/// limit bounds it.
 pub fn max_tile_side(
     samples_per_pixel: u32,
-    max_workgroups_per_dimension: u32,
+    range_projection: bool,
     max_storage_buffer_binding_size: u64,
     max_buffer_size: u64,
 ) -> u32 {
-    let spp = samples_per_pixel.max(1);
-    let by_dispatch =
-        u64::from(max_workgroups_per_dimension) * INVOCATIONS_PER_WORKGROUP / u64::from(spp);
-    let bytes_per_pixel = largest_buffer_bytes(1, 1, spp, true);
+    let bytes_per_pixel = largest_buffer_bytes(1, 1, samples_per_pixel.max(1), range_projection);
     let by_buffer = max_storage_buffer_binding_size.min(max_buffer_size) / bytes_per_pixel;
-    u32::try_from(by_dispatch.min(by_buffer).isqrt()).unwrap_or(u32::MAX)
+    u32::try_from(by_buffer.isqrt()).unwrap_or(u32::MAX)
 }
 
 /// The device-side VRAM working-set budget: a byte count and where it came
@@ -515,6 +725,13 @@ struct Gate {
     live_bytes: u64,
     /// Permits from [`VramBudget::acquire_resident`].
     resident_bytes: u64,
+    /// The device bytes held by live [`BudgetClaim`]s.
+    claimed: u64,
+    /// The tile count a refusal lowered the gate to; `None` admits up to the
+    /// budget's `cap`.
+    lowered: Option<usize>,
+    /// Each lowering as `(live count at the refusal, new limit)`.
+    reductions: Vec<(usize, usize)>,
 }
 
 impl Gate {
@@ -529,6 +746,21 @@ impl Gate {
     }
 }
 
+/// Device bytes one stage has claimed from an integrated adapter's budget;
+/// dropping it returns them and wakes every waiter.
+pub struct BudgetClaim {
+    budget: Arc<VramBudget>,
+    bytes: u64,
+}
+
+impl Drop for BudgetClaim {
+    fn drop(&mut self) {
+        let mut gate = self.budget.in_flight.lock().unwrap();
+        gate.claimed = gate.claimed.saturating_sub(self.bytes);
+        self.budget.condvar.notify_all();
+    }
+}
+
 /// A counting gate bounding how many tiles' device allocations are live at
 /// once, mirroring the tile scheduler's host-memory budget one crate over.
 /// Blocking a rayon worker inside [`Self::acquire_owned`] cannot deadlock here:
@@ -540,8 +772,18 @@ impl Gate {
 /// bytes ([`Self::acquire_resident`]) and its own fit the budget
 /// ([`byte_sum_admission`]), so tiles of different sizes share it exactly; a
 /// tile above the budget runs alone, however many bytes are resident.
+///
+/// The budget in force ([`Self::device_budget`]) is `base` capped to
+/// `ceiling` on a discrete or other adapter. On an integrated adapter `base`
+/// is the floor and the budget is the larger of it and the sum of the live
+/// [`BudgetClaim`]s, held to the integrated cap
+/// ([`INTEGRATED_BUDGET_CAP_BYTES`] unless [`Self::with_integrated_cap`] lowers
+/// it) and then capped to `ceiling`.
 pub struct VramBudget {
-    max_device_bytes: u64,
+    base: DeviceBudget,
+    ceiling: Option<u64>,
+    integrated: bool,
+    integrated_cap: u64,
     cap: usize,
     in_flight: Mutex<Gate>,
     condvar: Condvar,
@@ -551,12 +793,15 @@ pub struct VramBudget {
 impl VramBudget {
     /// `cap` is `std::thread::available_parallelism()` (unwrap_or 1) at
     /// construction time, the same source the scheduler's own budget reads.
-    pub fn new(max_device_bytes: u64) -> Self {
+    pub fn new(base: DeviceBudget, ceiling: Option<u64>, integrated: bool) -> Self {
         let cap = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
         VramBudget {
-            max_device_bytes,
+            base,
+            ceiling,
+            integrated,
+            integrated_cap: INTEGRATED_BUDGET_CAP_BYTES,
             cap,
             in_flight: Mutex::new(Gate::default()),
             condvar: Condvar::new(),
@@ -564,14 +809,132 @@ impl VramBudget {
         }
     }
 
+    /// Replaces the integrated cap, which [`Self::new`] sets to
+    /// [`INTEGRATED_BUDGET_CAP_BYTES`]. Adapters other than integrated ones
+    /// ignore it.
+    pub fn with_integrated_cap(mut self, integrated_cap: u64) -> Self {
+        self.integrated_cap = integrated_cap;
+        self
+    }
+
+    fn in_force(&self, gate: &Gate) -> DeviceBudget {
+        self.in_force_with(gate.claimed)
+    }
+
+    fn in_force_with(&self, claimed: u64) -> DeviceBudget {
+        if self.integrated {
+            let bytes = integrated_budget_bytes(self.base.bytes(), claimed, self.integrated_cap);
+            DeviceBudget::probed(bytes).capped_to(self.ceiling)
+        } else {
+            self.base.capped_to(self.ceiling)
+        }
+    }
+
+    fn gate_limit(&self, gate: &Gate) -> u64 {
+        gate_bytes(self.in_force(gate).bytes(), self.integrated)
+    }
+
+    fn count_limit(&self, gate: &Gate) -> usize {
+        gate.lowered.unwrap_or(self.cap)
+    }
+
+    /// The device budget in force now, and where it came from.
+    pub fn device_budget(&self) -> DeviceBudget {
+        self.in_force(&self.in_flight.lock().unwrap())
+    }
+
+    /// The budget the backend started from: the probed bytes, or on an
+    /// integrated adapter the floor.
+    pub fn base_bytes(&self) -> u64 {
+        self.base.bytes()
+    }
+
+    /// The `--max-vram` ceiling, if any.
+    pub fn ceiling(&self) -> Option<u64> {
+        self.ceiling
+    }
+
     /// The bytes of live permits the gate admits at once.
     pub fn max_bytes(&self) -> u64 {
-        self.max_device_bytes
+        self.gate_limit(&self.in_flight.lock().unwrap())
+    }
+
+    /// The bytes of live permits the gate admits once an integrated adapter's
+    /// claims have reached its cap; [`Self::max_bytes`] on any other adapter.
+    pub fn gate_bytes_at_cap(&self) -> u64 {
+        gate_bytes(
+            self.in_force_with(self.integrated_cap).bytes(),
+            self.integrated,
+        )
     }
 
     /// The most tiles of `bytes_per_tile` device bytes the gate holds at once.
     pub fn limit_for(&self, bytes_per_tile: u64) -> usize {
-        tiles_in_flight_for_budget(bytes_per_tile, self.max_device_bytes, self.cap)
+        tiles_in_flight_for_budget(bytes_per_tile, self.max_bytes(), self.in_flight_limit())
+    }
+
+    /// The most tiles the gate admits at once: `cap` until a refusal lowers
+    /// it.
+    pub fn in_flight_limit(&self) -> usize {
+        self.count_limit(&self.in_flight.lock().unwrap())
+    }
+
+    /// Halves the limit to half the live count (never below one, never above
+    /// the limit in force) after a tile's allocation refusal, while the
+    /// refused permit is held. `true` when the limit is now below
+    /// `admitted_limit`, the one the tile was admitted under, so it can run
+    /// again; `false` when it was already alone at the floor.
+    pub fn lower_in_flight(&self, admitted_limit: usize) -> bool {
+        let mut gate = self.in_flight.lock().unwrap();
+        let current = self.count_limit(&gate);
+        let live = gate.live_count;
+        let lowered = current.min((live / 2).max(1));
+        if lowered < current {
+            gate.lowered = Some(lowered);
+            gate.reductions.push((live, lowered));
+            tracing::warn!(
+                live,
+                from = current,
+                to = lowered,
+                "device out of memory: tiles in flight lowered"
+            );
+        }
+        lowered < admitted_limit
+    }
+
+    /// The steps [`Self::lower_in_flight`] took since the last call, as `(live
+    /// count at the refusal, new limit)`; restores the limit to `cap`.
+    pub fn take_in_flight_reductions(&self) -> Vec<(usize, usize)> {
+        let mut gate = self.in_flight.lock().unwrap();
+        gate.lowered = None;
+        self.condvar.notify_all();
+        std::mem::take(&mut gate.reductions)
+    }
+
+    /// Claims `device_bytes` of device budget until the returned claim drops,
+    /// raising an integrated adapter's budget when the claims outgrow its
+    /// floor, up to its integrated cap, and waking every waiting tile. A claim
+    /// above the cap is clamped, so the budget in force is the cap whenever the
+    /// claims reach it.
+    pub fn claim(self: &Arc<Self>, device_bytes: u64) -> BudgetClaim {
+        let mut gate = self.in_flight.lock().unwrap();
+        gate.claimed = gate.claimed.saturating_add(device_bytes);
+        self.condvar.notify_all();
+        BudgetClaim {
+            budget: Arc::clone(self),
+            bytes: device_bytes,
+        }
+    }
+
+    /// [`resident_frame_count`] at this budget's bytes and cap.
+    pub fn resident_frames(&self, tile_bytes: u64, frame_bytes: u64, frame_count: usize) -> usize {
+        resident_frame_count(
+            tile_bytes,
+            frame_bytes,
+            frame_count,
+            self.max_bytes(),
+            self.cap,
+        )
     }
 
     /// Blocks until [`byte_sum_admission`] admits a tile of `bytes_per_tile`
@@ -613,15 +976,17 @@ impl VramBudget {
 
     #[cfg(test)]
     fn admits(&self, bytes: u64) -> bool {
-        self.in_flight
-            .lock()
-            .unwrap()
-            .admits(bytes, self.max_device_bytes, self.cap)
+        let gate = self.in_flight.lock().unwrap();
+        gate.admits(bytes, self.gate_limit(&gate), self.count_limit(&gate))
     }
 
     fn admit(&self, bytes_per_tile: u64) {
         let mut gate = self.in_flight.lock().unwrap();
-        while !gate.admits(bytes_per_tile, self.max_device_bytes, self.cap) {
+        while !gate.admits(
+            bytes_per_tile,
+            self.gate_limit(&gate),
+            self.count_limit(&gate),
+        ) {
             gate = self.condvar.wait(gate).unwrap();
         }
         gate.live_count += 1;
@@ -677,6 +1042,206 @@ mod tests {
     use focusforge_core::fuse::laplacian::Laplacian;
     use focusforge_core::params::{ParamValue, ParamValues, Provenance};
     use focusforge_core::tile::TilePlan;
+
+    #[test]
+    fn range_projection_bytes_sum_its_buffers() {
+        // 4 x 4: 60 B a pixel over 16 pixels, the half-widths, the needed-frame
+        // bitset with its staging copy (one word up to 32 frames), and the
+        // coverage mask a warped tile adds.
+        assert_eq!(range_projection_bytes(4, 4, false, 3), 60 * 16 + 68 + 8);
+        assert_eq!(
+            range_projection_bytes(4, 4, true, 3),
+            60 * 16 + 68 + 8 + 4 * 16
+        );
+        assert_eq!(range_projection_bytes(4, 4, false, 32), 60 * 16 + 68 + 8);
+        assert_eq!(range_projection_bytes(4, 4, false, 33), 60 * 16 + 68 + 16);
+        assert_eq!(range_projection_bytes(4, 4, false, 61), 60 * 16 + 68 + 16);
+        // Not square, and the same for either output type: the model adds to
+        // `device_bytes_per_tile` whatever its sample format.
+        assert_eq!(
+            range_projection_bytes(6, 3, true, 3),
+            60 * 18 + 68 + 8 + 4 * 18
+        );
+        for format in [SampleFormat::U16, SampleFormat::F32] {
+            let off = device_bytes_per_tile(6, 3, 3, 1, true, format);
+            let on = off + range_projection_bytes(6, 3, true, 3);
+            assert!(on > off);
+            assert!(tile_shortfall_message(6, 3, on, on - 1).is_some());
+            assert!(tile_shortfall_message(6, 3, on, on).is_none());
+        }
+    }
+
+    #[test]
+    fn resident_frame_bytes_is_the_transferred_frame() {
+        // 37 x 5 x 3 = 555 samples: packed rounds up to a whole `u32`.
+        assert_eq!(resident_frame_bytes(37, 5, 3, SampleFormat::U16), 556 * 2);
+        assert_eq!(resident_frame_bytes(37, 5, 3, SampleFormat::F32), 555 * 4);
+        assert_eq!(
+            resident_frame_bytes(768, 768, 3, SampleFormat::U16),
+            768 * 768 * 6
+        );
+    }
+
+    #[test]
+    fn resident_frame_count_keeps_only_the_free_room() {
+        let (tile, frame) = (1000u64, 100u64);
+        // One tile in flight at 1900 B: 900 B of room, 9 frames.
+        assert_eq!(resident_frame_count(tile, frame, 50, 1900, 8), 9);
+        // Never above the frame count.
+        assert_eq!(resident_frame_count(tile, frame, 5, 1900, 8), 5);
+        assert_eq!(resident_frame_count(tile, frame, 0, 1900, 8), 0);
+        // No room beside the tile, or a tile above the budget.
+        assert_eq!(resident_frame_count(tile, frame, 50, 1000, 8), 0);
+        assert_eq!(resident_frame_count(tile, frame, 50, 600, 8), 0);
+        // The cap binds the tiles in flight: 8 x 1000 B fill 9000 B, the 1000 B
+        // of room left per tile hold 10 frames.
+        assert_eq!(resident_frame_count(tile, frame, 50, 16_000, 8), 10);
+        // A budget that gives exactly the cap's tiles and no room.
+        assert_eq!(resident_frame_count(tile, frame, 50, 8000, 8), 0);
+        assert_eq!(resident_frame_count(tile, 0, 50, 8000, 8), 0);
+    }
+
+    #[test]
+    fn resident_frame_count_never_lowers_the_tiles_in_flight() {
+        for (tile, frame, max, cap) in [
+            (1000u64, 100u64, 4500u64, 8usize),
+            (1000, 100, 16_000, 8),
+            (1000, 100, 123_456, 32),
+            (777, 33, 1 << 20, 32),
+            (130_000_000, 3_538_944, 8 << 30, 32),
+            (1000, 100, 999, 8),
+        ] {
+            let k = resident_frame_count(tile, frame, 64, max, cap) as u64;
+            assert!(
+                tiles_in_flight_for_budget(tile + k * frame, max, cap)
+                    >= tiles_in_flight_for_budget(tile, max, cap),
+                "tile {tile}, frame {frame}, budget {max}, cap {cap}: k {k}"
+            );
+        }
+    }
+    #[test]
+    fn weighted_average_bytes_sum_its_buffers() {
+        // 8x6, one channel, unwarped u16. Per frame: packed upload (twice) 96,
+        // base 192, reduce 96 + 48, expand 96 + 192, detail 192, row sums +
+        // scores 2 x 192, weight 192. Once: numerator, plain sum, two 8 B/px
+        // state buffers, blended plane, packed output and its staging, 8 B/px
+        // state staging: 192 + 192 + 768 + 192 + 96 + 96 + 384.
+        let per_frame = 2 * 96 + 192 + 144 + 288 + 192 + 384 + 192;
+        let once = 192 + 192 + 768 + 192 + 96 + 96 + 384;
+        assert_eq!(
+            weighted_average_bytes_per_tile(8, 6, 1, false, SampleFormat::U16),
+            per_frame + once + PARAMS_SLACK_BYTES
+        );
+        // f32: the upload (twice) is the base plane, and the composite is read
+        // back as a plane with no packed output.
+        assert_eq!(
+            weighted_average_bytes_per_tile(8, 6, 1, false, SampleFormat::F32),
+            (per_frame - 2 * 96 - 192 + 2 * 192) + (once - 96 - 96 + 192) + PARAMS_SLACK_BYTES
+        );
+        // Warped: the warp destination, row records, a second eligibility
+        // mask beside the first.
+        assert_eq!(
+            weighted_average_bytes_per_tile(8, 6, 1, true, SampleFormat::U16)
+                - weighted_average_bytes_per_tile(8, 6, 1, false, SampleFormat::U16),
+            ROW_BYTES as u64 * 6 + 96 + 2 * 4 * 48
+        );
+    }
+
+    #[test]
+    fn weighted_average_bytes_differ_from_the_laplacian_model() {
+        for (w, h, spp) in [(1500, 1600, 3), (2048, 1152, 1)] {
+            for format in [SampleFormat::U16, SampleFormat::F32] {
+                let weighted = |warped| weighted_average_bytes_per_tile(w, h, spp, warped, format);
+                assert!(weighted(true) > weighted(false), "{w}x{h} {format:?}");
+                for warped in [false, true] {
+                    assert_ne!(
+                        weighted(warped),
+                        device_bytes_per_tile(w, h, spp, 5, warped, format),
+                        "{w}x{h} {format:?} warped {warped}"
+                    );
+                }
+            }
+            // The two formats hold the same bytes: a `u16` tile's packed
+            // upload and plane make up the `f32` tile's two planes.
+            assert_eq!(
+                weighted_average_bytes_per_tile(w, h, spp, false, SampleFormat::U16),
+                weighted_average_bytes_per_tile(w, h, spp, false, SampleFormat::F32)
+            );
+        }
+    }
+
+    #[test]
+    fn depth_map_bytes_sum_its_buffers() {
+        // 8x6, one channel, unwarped u16. Per frame: packed upload (twice) 96,
+        // base 192, reduce 96 + 48, expand 96 + 192, detail 192, the integer
+        // score's row sums + scores 2 x 192, the `f32` score's 2 x 192. Once:
+        // the 8 B/px state, `best_level`, packed output and its staging, the
+        // 8 B/px state staging: 384 + 192 + 96 + 96 + 384.
+        let per_frame = 2 * 96 + 192 + 144 + 288 + 192 + 384 + 384;
+        let once = 384 + 192 + 96 + 96 + 384;
+        assert_eq!(
+            depth_map_bytes_per_tile(8, 6, 1, false, SampleFormat::U16),
+            per_frame + once + PARAMS_SLACK_BYTES
+        );
+        // f32: the upload (twice) is the base plane; the composite is read back
+        // as one plane.
+        assert_eq!(
+            depth_map_bytes_per_tile(8, 6, 1, false, SampleFormat::F32),
+            (per_frame - 2 * 96 - 192 + 2 * 192) + (once - 96 - 96 + 192) + PARAMS_SLACK_BYTES
+        );
+        // Warped: the warp destination, row records, a second eligibility mask
+        // and an eighth of an upload for the source's footprint.
+        assert_eq!(
+            depth_map_bytes_per_tile(8, 6, 1, true, SampleFormat::U16)
+                - depth_map_bytes_per_tile(8, 6, 1, false, SampleFormat::U16),
+            ROW_BYTES as u64 * 6 + 96 + 2 * 4 * 48 + 96 / 8
+        );
+    }
+
+    #[test]
+    fn depth_map_bytes_hold_a_warped_tile_whose_source_exceeds_its_rect() {
+        // A 1600x1600, 3 spp depth-map tile warped by a gentle
+        // similarity (0.4 degree, 0.5 % scale) allocates 341,791,552 B over
+        // the baseline: its source footprint is 2 % wider than the rect, in
+        // the two upload buffers and their two staging copies.
+        const MEASURED: u64 = 341_791_552;
+        let modelled = depth_map_bytes_per_tile(1600, 1600, 3, true, SampleFormat::U16);
+        assert!(
+            modelled >= MEASURED,
+            "{modelled} B modelled under the {MEASURED} B a warped tile allocates"
+        );
+        assert!(
+            modelled * 5 <= MEASURED * 6,
+            "{modelled} B modelled more than 1.2 times the {MEASURED} B a warped tile allocates"
+        );
+    }
+
+    #[test]
+    fn depth_map_bytes_differ_from_the_other_models() {
+        for (w, h, spp) in [(1500, 1600, 3), (2048, 1152, 1)] {
+            for format in [SampleFormat::U16, SampleFormat::F32] {
+                for warped in [false, true] {
+                    let depth = depth_map_bytes_per_tile(w, h, spp, warped, format);
+                    let case = format!("{w}x{h} {format:?} warped {warped}");
+                    assert_ne!(
+                        depth,
+                        weighted_average_bytes_per_tile(w, h, spp, warped, format),
+                        "{case}"
+                    );
+                    assert_ne!(
+                        depth,
+                        device_bytes_per_tile(w, h, spp, 5, warped, format),
+                        "{case}"
+                    );
+                }
+                assert!(
+                    depth_map_bytes_per_tile(w, h, spp, true, format)
+                        > depth_map_bytes_per_tile(w, h, spp, false, format),
+                    "{w}x{h} {format:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn sharpness_tile_bytes_sum_its_buffers() {
@@ -829,31 +1394,31 @@ mod tests {
         assert_eq!(*requests.last().unwrap(), PROBE_MIN_DEVICE_BYTES);
     }
 
-    /// An integrated adapter's budget is its probe limited to 1 GiB, so
-    /// probing from 1 GiB settles on the same bytes as probing from 8 GiB and
-    /// limiting the result, without ever asking for more than 1 GiB.
+    /// A probe that starts at the floor makes one request, keeps it on
+    /// acceptance and reports exhausted on refusal.
     #[test]
-    fn an_integrated_start_settles_where_the_capped_optimistic_start_does() {
-        const GIB: u64 = DEFAULT_MAX_DEVICE_BYTES_IN_FLIGHT;
-        let settled_bytes = |outcome: ProbeOutcome, limit: u64| match outcome {
-            ProbeOutcome::Settled { bytes, .. } => Ok(bytes.min(limit)),
-            exhausted @ ProbeOutcome::Exhausted { .. } => Err(exhausted),
-        };
-        for accepts_up_to in [u64::MAX, GIB, GIB - 1, 700 << 20, 300 << 20, 0] {
-            let from_gib = FakeProbe::new(accepts_up_to);
-            let integrated = probe_budget(GIB, |bytes| from_gib.try_reserve(bytes));
-            let optimistic = probe_budget(OPTIMISTIC_START, |bytes| {
-                FakeProbe::new(accepts_up_to).try_reserve(bytes)
-            });
-            assert_eq!(
-                settled_bytes(integrated, GIB),
-                settled_bytes(optimistic, GIB),
-                "refusal above {accepts_up_to}"
-            );
-            let requests = from_gib.requests.lock().unwrap();
-            assert_eq!(requests[0], GIB);
-            assert!(requests.iter().all(|r| *r <= GIB), "{requests:?}");
+    fn a_probe_starting_at_the_floor_makes_one_request_and_is_exhausted_on_refusal() {
+        let accepted = FakeProbe::new(u64::MAX);
+        let outcome = probe_budget(PROBE_MIN_DEVICE_BYTES, |bytes| accepted.try_reserve(bytes));
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Settled {
+                bytes: PROBE_MIN_DEVICE_BYTES,
+                attempts: 1
+            }
+        );
+        assert_eq!(*accepted.requests.lock().unwrap(), [PROBE_MIN_DEVICE_BYTES]);
+
+        let refused = FakeProbe::new(PROBE_MIN_DEVICE_BYTES - 1);
+        let outcome = probe_budget(PROBE_MIN_DEVICE_BYTES, |bytes| refused.try_reserve(bytes));
+        match outcome {
+            ProbeOutcome::Exhausted { floor, detail } => {
+                assert_eq!(floor, PROBE_MIN_DEVICE_BYTES);
+                assert!(!detail.is_empty());
+            }
+            ProbeOutcome::Settled { .. } => panic!("expected Exhausted, got Settled"),
         }
+        assert_eq!(*refused.requests.lock().unwrap(), [PROBE_MIN_DEVICE_BYTES]);
     }
 
     #[test]
@@ -861,14 +1426,14 @@ mod tests {
         // 512x512, 3 spp, 5 levels, warped -- the geometry `budget_gpu.rs`'s
         // serialization and allocator tests drive.
         let bytes = device_bytes_per_tile(512, 512, 3, 5, true, SampleFormat::U16);
-        assert_eq!(bytes, 49_955_840);
+        assert_eq!(bytes, 46_822_400);
     }
 
     #[test]
     fn fixture_scale_in_flight_is_an_exact_count_at_least_two() {
         let bytes = device_bytes_per_tile(512, 512, 3, 5, true, SampleFormat::U16);
         let in_flight = tiles_in_flight_for_budget(bytes, DEFAULT_MAX_DEVICE_BYTES_IN_FLIGHT, 32);
-        assert_eq!(in_flight, 21);
+        assert_eq!(in_flight, 22);
         assert!(
             in_flight >= 2,
             "the GPU test needs a permit count to collapse"
@@ -876,8 +1441,8 @@ mod tests {
     }
 
     /// Largest allocator-report delta over baseline measured for one 512x512
-    /// 3 spp warped tile (RTX 5070 Ti, wgpu 29.0.4), at 8, 32 and 128 frames.
-    const MEASURED_TILE_PEAK_BYTES: u64 = 49_442_592;
+    /// 3 spp warped tile (RTX 5070 Ti, wgpu 30.0.2), at 8, 32 and 128 frames.
+    const MEASURED_TILE_PEAK_BYTES: u64 = 40_042_304;
 
     #[test]
     fn device_bytes_per_tile_tracks_the_measured_peak() {
@@ -893,11 +1458,11 @@ mod tests {
     fn device_bytes_per_tile_scales_with_the_rect() {
         assert_eq!(
             device_bytes_per_tile(704, 704, 3, 5, true, SampleFormat::U16),
-            94_447_760
+            88_517_264
         );
         assert_eq!(
             device_bytes_per_tile(300, 187, 3, 5, true, SampleFormat::U16),
-            10_711_044
+            10_042_332
         );
         assert_eq!(
             device_bytes_per_tile(512, 512, 3, 5, false, SampleFormat::U16),
@@ -927,7 +1492,7 @@ mod tests {
         // The `f32` tile costs no more than the `u16` one at the fixture geometry.
         assert_eq!(
             device_bytes_per_tile(512, 512, 3, 5, true, SampleFormat::F32),
-            49_955_840
+            46_822_400
         );
         assert_eq!(
             device_bytes_per_tile(512, 512, 3, 5, false, SampleFormat::F32),
@@ -1193,16 +1758,26 @@ mod tests {
     }
 
     #[test]
-    fn largest_buffer_bytes_is_the_larger_of_coords_and_plane_when_warped() {
-        // At 3 spp the coordinate array ties the plane; at 4 the plane is larger.
-        assert_eq!(largest_buffer_bytes(512, 512, 3, true), 12 * 512 * 512);
-        assert_eq!(largest_buffer_bytes(512, 512, 4, true), 512 * 512 * 4 * 4);
-        assert_eq!(largest_buffer_bytes(512, 512, 1, true), 12 * 512 * 512);
-    }
-
-    #[test]
-    fn largest_buffer_bytes_is_the_base_plane_when_not_warped() {
-        assert_eq!(largest_buffer_bytes(512, 512, 3, false), 512 * 512 * 3 * 4);
+    fn largest_buffer_bytes_is_the_larger_of_plane_and_coordinates() {
+        let pixels = 512 * 512;
+        // 12 B/px of coordinates against 4 B per sample of plane; with range
+        // projection its 16 B/px buffers bind at every sample count.
+        for (range_projection, spp, bytes_per_pixel) in [
+            (false, 1, 12),
+            (false, 3, 12),
+            (false, 4, 16),
+            (true, 1, 16),
+            (true, 3, 16),
+            (true, 4, 16),
+        ] {
+            assert_eq!(
+                largest_buffer_bytes(512, 512, spp, range_projection),
+                pixels * bytes_per_pixel,
+                "samples per pixel {spp}, range projection {range_projection}"
+            );
+        }
+        assert_eq!(largest_buffer_bytes(200, 100, 1, false), 200 * 100 * 12);
+        assert_eq!(largest_buffer_bytes(200, 100, 1, true), 200 * 100 * 16);
     }
 
     #[test]
@@ -1223,54 +1798,72 @@ mod tests {
 
     const DEFAULT_BINDING: u64 = 128 << 20;
     const DEFAULT_BUFFER: u64 = 256 << 20;
-    const DEFAULT_WORKGROUPS: u32 = 65_535;
 
     #[test]
-    fn max_tile_side_under_default_limits_is_dispatch_bound() {
-        for (spp, side) in [(1, 2047), (3, 1182), (4, 1023)] {
-            assert_eq!(
-                max_tile_side(spp, DEFAULT_WORKGROUPS, DEFAULT_BINDING, DEFAULT_BUFFER),
-                side,
-                "samples per pixel {spp}"
-            );
+    fn max_tile_side_is_buffer_bound_for_every_spp() {
+        // The coordinate buffer binds at spp 1 and 3, the plane at spp 4; the
+        // smaller of the two buffer limits binds.
+        for (spp, side) in [(1, 3344), (3, 3344), (4, 2896)] {
+            for (binding, buffer) in [
+                (DEFAULT_BINDING, DEFAULT_BUFFER),
+                (DEFAULT_BUFFER, DEFAULT_BINDING),
+            ] {
+                assert_eq!(
+                    max_tile_side(spp, false, binding, buffer),
+                    side,
+                    "samples per pixel {spp}"
+                );
+            }
+        }
+    }
+
+    /// Only a Laplacian run with range projection on plans from its 16 B/px
+    /// buffers; every other method keeps the coordinate and plane bound.
+    #[test]
+    fn max_tile_side_counts_range_projection_only_when_the_method_runs_it() {
+        let side = |spp, method| {
+            max_tile_side(spp, projects_range(method), DEFAULT_BINDING, DEFAULT_BUFFER)
+        };
+        let off = [
+            FuseMethod::Laplacian {
+                levels: 5,
+                range_projection: None,
+            },
+            FuseMethod::WeightedAverage {
+                radius: 5,
+                exponent: 4.0,
+            },
+            FuseMethod::DepthMap {
+                score_radius: 4,
+                smoothing_radius: 8,
+            },
+        ];
+        let on = FuseMethod::Laplacian {
+            levels: 5,
+            range_projection: Some(4),
+        };
+        for spp in [1, 3] {
+            for method in off {
+                assert_eq!(side(spp, method), 3344, "spp {spp}, {method:?}");
+            }
+            assert_eq!(side(spp, on), 2896, "spp {spp}, range projection on");
         }
     }
 
     #[test]
-    fn max_tile_side_is_buffer_bound_when_workgroups_are_plentiful() {
-        assert_eq!(
-            max_tile_side(3, u32::MAX, DEFAULT_BINDING, DEFAULT_BUFFER),
-            3344
-        );
-        // The smaller of the two buffer limits binds.
-        assert_eq!(
-            max_tile_side(3, u32::MAX, DEFAULT_BUFFER, DEFAULT_BINDING),
-            3344
-        );
-    }
-
-    #[test]
-    fn max_tile_side_under_a_tiny_workgroup_limit() {
-        assert_eq!(max_tile_side(1, 16, DEFAULT_BINDING, DEFAULT_BUFFER), 32);
-        assert_eq!(max_tile_side(3, 16, DEFAULT_BINDING, DEFAULT_BUFFER), 18);
-    }
-
-    #[test]
-    fn max_tile_side_is_the_largest_side_both_checks_accept() {
-        for spp in [1, 3, 4] {
-            let side = max_tile_side(spp, DEFAULT_WORKGROUPS, DEFAULT_BINDING, DEFAULT_BUFFER);
+    fn max_tile_side_is_the_largest_side_the_buffer_check_accepts() {
+        for (spp, range_projection) in [1, 3, 4]
+            .into_iter()
+            .flat_map(|spp| [(spp, false), (spp, true)])
+        {
+            let side = max_tile_side(spp, range_projection, DEFAULT_BINDING, DEFAULT_BUFFER);
             let accepts = |side: u32| {
-                dispatch_limit_shortfall(
-                    u64::from(side) * u64::from(side) * u64::from(spp),
-                    DEFAULT_WORKGROUPS,
+                buffer_limit_shortfalls(
+                    largest_buffer_bytes(side, side, spp, range_projection),
+                    DEFAULT_BINDING,
+                    DEFAULT_BUFFER,
                 )
-                .is_none()
-                    && buffer_limit_shortfalls(
-                        largest_buffer_bytes(side, side, spp, true),
-                        DEFAULT_BINDING,
-                        DEFAULT_BUFFER,
-                    )
-                    .is_empty()
+                .is_empty()
             };
             assert!(accepts(side), "spp {spp}: {side} must be accepted");
             assert!(
@@ -1281,18 +1874,297 @@ mod tests {
         }
     }
 
+    fn discrete_budget(bytes: u64) -> VramBudget {
+        VramBudget::new(DeviceBudget::probed(bytes), None, false)
+    }
+
+    /// An integrated budget whose cap sits well above the floor, so the
+    /// claims show through.
+    fn integrated_budget(ceiling: Option<u64>) -> Arc<VramBudget> {
+        let mut budget = VramBudget::new(DeviceBudget::probed(UNCLAIMED_FLOOR), ceiling, true);
+        budget.cap = 32;
+        budget.integrated_cap = 16 * UNCLAIMED_FLOOR;
+        Arc::new(budget)
+    }
+
+    /// An integrated budget with the cap it ships with.
+    fn integrated_budget_at_its_cap(ceiling: Option<u64>) -> Arc<VramBudget> {
+        let mut budget = VramBudget::new(DeviceBudget::probed(UNCLAIMED_FLOOR), ceiling, true);
+        budget.cap = 32;
+        Arc::new(budget)
+    }
+
     #[test]
-    fn dispatch_limit_shortfall_is_none_at_the_limit_and_names_it_one_past() {
+    fn the_integrated_cap_is_one_gib() {
+        assert_eq!(INTEGRATED_BUDGET_CAP_BYTES, 1 << 30);
+    }
+
+    fn host_with(total: u64, cgroup_limit: Option<u64>) -> HostFacts {
+        HostFacts::new(total, total / 2, cgroup_limit, None, 8)
+    }
+
+    #[test]
+    fn integrated_cap_follows_the_ram_share() {
+        const GIB: u64 = 1 << 30;
+        for (total, cap) in [
+            (GIB / 2, PROBE_MIN_DEVICE_BYTES),
+            (GIB, PROBE_MIN_DEVICE_BYTES),
+            (2 * GIB, 512 << 20),
+            (3 * GIB, 768 << 20),
+            (3 * GIB + 3, 768 << 20),
+            (4 * GIB - 4, GIB - 1),
+            (4 * GIB, GIB),
+            (8 * GIB, GIB),
+            (32 * GIB, GIB),
+        ] {
+            assert_eq!(
+                integrated_cap_for(&host_with(total, None)),
+                cap,
+                "usable RAM {total}"
+            );
+        }
+    }
+
+    #[test]
+    fn integrated_cap_keeps_one_gib_without_a_ram_reading() {
+        const GIB: u64 = 1 << 30;
         assert_eq!(
-            dispatch_limit_shortfall(4_194_240, DEFAULT_WORKGROUPS),
-            None
+            integrated_cap_for(&HostFacts::fallback()),
+            INTEGRATED_BUDGET_CAP_BYTES
         );
-        assert_eq!(dispatch_limit_shortfall(0, DEFAULT_WORKGROUPS), None);
-        let past = dispatch_limit_shortfall(4_194_241, DEFAULT_WORKGROUPS)
-            .expect("one invocation past the limit needs one workgroup more");
-        assert_eq!(past.limit, "max_compute_workgroups_per_dimension");
-        assert_eq!(past.required, 65_536);
-        assert_eq!(past.available, 65_535);
+        assert_eq!(
+            integrated_cap_for(&host_with(0, None)),
+            INTEGRATED_BUDGET_CAP_BYTES
+        );
+        assert_eq!(
+            integrated_cap_for(&host_with(32 * GIB, Some(2 * GIB))),
+            512 << 20,
+            "the share follows a cgroup limit below the total"
+        );
+        assert_eq!(
+            integrated_cap_for(&host_with(2 * GIB, Some(32 * GIB))),
+            512 << 20,
+            "a limit above the total is ignored"
+        );
+        assert_eq!(
+            integrated_cap_for(&host_with(32 * GIB, Some(32 * GIB))),
+            INTEGRATED_BUDGET_CAP_BYTES,
+            "a limit equal to the total is ignored"
+        );
+    }
+
+    #[test]
+    fn a_ram_bounded_cap_lowers_the_gate_like_a_ceiling() {
+        const BOUND: u64 = 512 << 20;
+        let bounded = || {
+            let mut budget = VramBudget::new(DeviceBudget::probed(UNCLAIMED_FLOOR), None, true)
+                .with_integrated_cap(BOUND);
+            budget.cap = 32;
+            Arc::new(budget)
+        };
+        let (bounded, ceiling) = (bounded(), integrated_budget_at_its_cap(Some(BOUND)));
+        for claim in [0, 8 * UNCLAIMED_FLOOR] {
+            let _held = (claim > 0).then(|| (bounded.claim(claim), ceiling.claim(claim)));
+            assert_eq!(bounded.device_budget().bytes(), BOUND);
+            assert_eq!(
+                bounded.device_budget().bytes(),
+                ceiling.device_budget().bytes()
+            );
+            assert_eq!(bounded.max_bytes(), ceiling.max_bytes());
+            assert_eq!(bounded.gate_bytes_at_cap(), ceiling.gate_bytes_at_cap());
+            for tile in [BOUND / 64, BOUND / 8, BOUND / 2] {
+                assert_eq!(bounded.limit_for(tile), ceiling.limit_for(tile));
+            }
+            assert_eq!(bounded.device_budget().provenance(), Provenance::Host);
+            assert_eq!(ceiling.device_budget().provenance(), Provenance::Explicit);
+        }
+
+        let above = VramBudget::new(
+            DeviceBudget::probed(UNCLAIMED_FLOOR),
+            Some(INTEGRATED_BUDGET_CAP_BYTES),
+            true,
+        )
+        .with_integrated_cap(BOUND);
+        assert_eq!(above.device_budget().bytes(), BOUND);
+        assert_eq!(above.device_budget().provenance(), Provenance::Host);
+    }
+
+    #[test]
+    fn integrated_cap_leaves_discrete_budgets_alone() {
+        let budget = Arc::new(discrete_budget(8 << 30).with_integrated_cap(PROBE_MIN_DEVICE_BYTES));
+        assert_eq!(budget.device_budget().bytes(), 8 << 30);
+        assert_eq!(budget.max_bytes(), gate_bytes(8 << 30, false));
+        let _claim = budget.claim(1 << 40);
+        assert_eq!(budget.device_budget().bytes(), 8 << 30);
+        assert_eq!(budget.max_bytes(), gate_bytes(8 << 30, false));
+    }
+
+    #[test]
+    fn integrated_budget_bytes_is_the_larger_of_floor_and_claims_under_the_cap() {
+        let floor = UNCLAIMED_FLOOR;
+        let cap = 4 * floor;
+        assert_eq!(integrated_budget_bytes(floor, 0, cap), floor);
+        assert_eq!(integrated_budget_bytes(floor, floor / 2, cap), floor);
+        assert_eq!(integrated_budget_bytes(floor, 2 * floor, cap), 2 * floor);
+        assert_eq!(integrated_budget_bytes(floor, 4 * floor, cap), cap);
+        assert_eq!(integrated_budget_bytes(floor, u64::MAX, cap), cap);
+        assert_eq!(integrated_budget_bytes(floor, 2 * floor, floor), floor);
+    }
+
+    #[test]
+    fn one_large_claim_is_clamped_to_the_integrated_cap() {
+        let budget = integrated_budget_at_its_cap(None);
+        let _claim = budget.claim(8 * INTEGRATED_BUDGET_CAP_BYTES);
+        assert_eq!(budget.device_budget().bytes(), INTEGRATED_BUDGET_CAP_BYTES);
+        assert_eq!(budget.device_budget().provenance(), Provenance::Host);
+        assert_eq!(
+            budget.max_bytes(),
+            gate_bytes(INTEGRATED_BUDGET_CAP_BYTES, true)
+        );
+    }
+
+    #[test]
+    fn many_claims_together_are_clamped_to_the_integrated_cap() {
+        let budget = integrated_budget_at_its_cap(None);
+        let claims: Vec<_> = (0..6)
+            .map(|_| budget.claim(INTEGRATED_BUDGET_CAP_BYTES / 2))
+            .collect();
+        assert_eq!(budget.device_budget().bytes(), INTEGRATED_BUDGET_CAP_BYTES);
+        drop(claims);
+        assert_eq!(budget.device_budget().bytes(), UNCLAIMED_FLOOR);
+    }
+
+    #[test]
+    fn integrated_device_budget_admits_exactly_n_permits() {
+        let mut shapes = vec![(1152, 632)];
+        for side in [704, 1152, 1536] {
+            shapes.push((side, side));
+        }
+        for (width, height) in shapes {
+            for format in [SampleFormat::U16, SampleFormat::F32] {
+                for warped in [true, false] {
+                    let model = device_bytes_per_tile(width, height, 3, 5, warped, format);
+                    let permit = permit_bytes(model, warped, true);
+                    for n in [1usize, 4, 8, 32] {
+                        let what = format!("{width}x{height} {format:?} warped={warped} n={n}");
+                        let gate = gate_bytes(integrated_device_budget(model, warped, n), true);
+                        assert_eq!(tiles_in_flight_for_budget(permit, gate, 32), n, "{what}");
+                        let live = (n - 1) as u64 * permit;
+                        assert!(byte_sum_admission(n - 1, live, permit, gate, 64), "{what}");
+                        assert!(
+                            !byte_sum_admission(n, n as u64 * permit, permit, gate, 64),
+                            "{what}: permit {} fits",
+                            n + 1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integrated_device_budget_saturates() {
+        assert_eq!(integrated_device_budget(u64::MAX, true, 32), u64::MAX);
+        assert_eq!(integrated_device_budget(1000, true, 0), 0);
+    }
+
+    #[test]
+    fn an_integrated_budget_in_force_is_the_floor_or_the_sum_of_claims() {
+        let budget = integrated_budget(None);
+        let at = |budget: &VramBudget| budget.device_budget();
+        assert_eq!(at(&budget).bytes(), UNCLAIMED_FLOOR);
+        assert_eq!(at(&budget).provenance(), Provenance::Host);
+        assert_eq!(budget.max_bytes(), gate_bytes(UNCLAIMED_FLOOR, true));
+
+        let small = budget.claim(UNCLAIMED_FLOOR / 4);
+        assert_eq!(
+            at(&budget).bytes(),
+            UNCLAIMED_FLOOR,
+            "a small claim stays on the floor"
+        );
+        let large = budget.claim(4 * UNCLAIMED_FLOOR);
+        assert_eq!(
+            at(&budget).bytes(),
+            4 * UNCLAIMED_FLOOR + UNCLAIMED_FLOOR / 4
+        );
+        assert_eq!(budget.max_bytes(), gate_bytes(at(&budget).bytes(), true));
+        drop(small);
+        assert_eq!(at(&budget).bytes(), 4 * UNCLAIMED_FLOOR);
+        drop(large);
+        assert_eq!(at(&budget).bytes(), UNCLAIMED_FLOOR);
+    }
+
+    #[test]
+    fn limit_for_follows_the_claims() {
+        let budget = integrated_budget(None);
+        let permit = 200 << 20;
+        let on_floor = budget.limit_for(permit);
+        let claim = budget.claim(integrated_device_budget(permit, true, 12));
+        assert!(budget.limit_for(permit) > on_floor);
+        assert_eq!(budget.limit_for(permit), 12);
+        drop(claim);
+        assert_eq!(budget.limit_for(permit), on_floor);
+    }
+
+    #[test]
+    fn a_claim_that_raises_the_limit_wakes_a_waiter() {
+        let budget = integrated_budget(None);
+        let gate = budget.max_bytes();
+        let holder = budget.acquire_owned(gate);
+        let (sent, received) = std::sync::mpsc::channel();
+        let waiter = {
+            let budget = budget.clone();
+            std::thread::spawn(move || {
+                let permit = budget.acquire_owned(gate);
+                sent.send(()).unwrap();
+                drop(permit);
+            })
+        };
+        assert!(
+            received
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "the gate is full until a claim raises it"
+        );
+        let _claim = budget.claim(4 * UNCLAIMED_FLOOR);
+        received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the claim wakes the waiter");
+        waiter.join().unwrap();
+        drop(holder);
+    }
+
+    #[test]
+    fn a_ceiling_lowers_an_integrated_budget_and_never_raises_it() {
+        let low = integrated_budget(Some(UNCLAIMED_FLOOR / 2));
+        let _claim = low.claim(4 * UNCLAIMED_FLOOR);
+        assert_eq!(low.device_budget().bytes(), UNCLAIMED_FLOOR / 2);
+        assert_eq!(low.device_budget().provenance(), Provenance::Explicit);
+
+        let at_the_shipped_cap =
+            integrated_budget_at_its_cap(Some(INTEGRATED_BUDGET_CAP_BYTES / 4));
+        let _claim = at_the_shipped_cap.claim(8 * INTEGRATED_BUDGET_CAP_BYTES);
+        assert_eq!(
+            at_the_shipped_cap.device_budget(),
+            DeviceBudget::explicit(INTEGRATED_BUDGET_CAP_BYTES / 4),
+            "a ceiling below the shipped cap lowers it"
+        );
+
+        let high = integrated_budget(Some(8 * UNCLAIMED_FLOOR));
+        let _claim = high.claim(2 * UNCLAIMED_FLOOR);
+        assert_eq!(high.device_budget().bytes(), 2 * UNCLAIMED_FLOOR);
+        assert_eq!(high.device_budget().provenance(), Provenance::Host);
+    }
+
+    #[test]
+    fn a_discrete_budget_ignores_claims_and_keeps_its_probed_bytes() {
+        let budget = Arc::new(VramBudget::new(DeviceBudget::probed(8 << 30), None, false));
+        let _claim = budget.claim(1 << 40);
+        assert_eq!(budget.device_budget(), DeviceBudget::probed(8 << 30));
+        assert_eq!(budget.max_bytes(), 8 << 30);
+
+        let capped = VramBudget::new(DeviceBudget::probed(8 << 30), Some(1 << 30), false);
+        assert_eq!(capped.device_budget(), DeviceBudget::explicit(1 << 30));
     }
 
     #[test]
@@ -1300,7 +2172,7 @@ mod tests {
         // No GPU needed: `VramBudget` itself names no `wgpu` type. Two
         // threads both try to acquire a one-permit budget; this proves the
         // gate actually blocks rather than merely computing a limit.
-        let budget = std::sync::Arc::new(VramBudget::new(1));
+        let budget = std::sync::Arc::new(discrete_budget(1));
         let live = std::sync::Arc::new(AtomicUsize::new(0));
         let observed_concurrent = std::sync::Arc::new(AtomicUsize::new(0));
 
@@ -1328,7 +2200,7 @@ mod tests {
 
     #[test]
     fn resident_bytes_count_against_the_byte_sum_but_never_block_an_empty_gate() {
-        let mut gate = VramBudget::new(100);
+        let mut gate = discrete_budget(100);
         gate.cap = 4;
         let budget = Arc::new(gate);
         // Two resident templates already exceed the budget between them.
@@ -1368,7 +2240,7 @@ mod tests {
         // One permit at a time on one thread: `cap` comes from
         // `available_parallelism`, so a nested `acquire_owned` on a single-core
         // host would block forever.
-        let budget = Arc::new(VramBudget::new(1));
+        let budget = Arc::new(discrete_budget(1));
 
         let permit = budget.acquire_owned(1);
         drop(permit);
@@ -1382,5 +2254,135 @@ mod tests {
         // The second interval is measured on its own, not as the max over
         // both.
         assert_eq!(budget.peak_in_flight(), 1);
+    }
+
+    /// A budget of `bytes` over `cap` tiles, discrete or integrated.
+    fn capped_budget(integrated: bool, bytes: u64, cap: usize) -> Arc<VramBudget> {
+        let mut budget = VramBudget::new(DeviceBudget::probed(bytes), None, integrated);
+        budget.cap = cap;
+        Arc::new(budget)
+    }
+
+    const LOWERED_LIMIT_CAPS: [usize; 3] = [1, 3, 32];
+
+    #[test]
+    fn lowered_limit_halves_the_live_count_and_floors_at_one() {
+        for integrated in [false, true] {
+            for cap in LOWERED_LIMIT_CAPS {
+                for live in 1..=cap.min(6) {
+                    let budget = capped_budget(integrated, 1 << 40, cap);
+                    let permits: Vec<_> = (0..live).map(|_| budget.acquire_owned(1)).collect();
+                    let expected = (live / 2).max(1).min(cap);
+                    let retry = budget.lower_in_flight(cap);
+                    let label = format!("integrated={integrated} cap={cap} live={live}");
+                    assert_eq!(budget.in_flight_limit(), expected, "{label}");
+                    assert_eq!(retry, expected < cap, "{label}");
+                    drop(permits);
+                    let reductions = budget.take_in_flight_reductions();
+                    let fell = if expected < cap {
+                        vec![(live, expected)]
+                    } else {
+                        vec![]
+                    };
+                    assert_eq!(reductions, fell, "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lowered_limit_never_rises_until_the_take_restores_the_cap() {
+        let budget = capped_budget(false, 1 << 40, 32);
+        let permits: Vec<_> = (0..8).map(|_| budget.acquire_owned(1)).collect();
+        assert!(budget.lower_in_flight(32));
+        assert_eq!(budget.in_flight_limit(), 4);
+        drop(permits);
+        let permits: Vec<_> = (0..3).map(|_| budget.acquire_owned(1)).collect();
+        assert!(budget.lower_in_flight(4));
+        assert_eq!(budget.in_flight_limit(), 1);
+        drop(permits);
+        let one = budget.acquire_owned(1);
+        assert!(
+            !budget.lower_in_flight(1),
+            "at the floor the tile is not retried"
+        );
+        assert_eq!(budget.in_flight_limit(), 1);
+        drop(one);
+        assert_eq!(budget.take_in_flight_reductions(), vec![(8, 4), (3, 1)]);
+        assert_eq!(budget.in_flight_limit(), 32);
+        assert!(budget.take_in_flight_reductions().is_empty());
+
+        // Admission cannot put eight tiles in flight under a limit of 1, so
+        // the state is set directly: a refusal with eight live tiles must not
+        // read their count as a higher limit.
+        let permits: Vec<_> = (0..8).map(|_| budget.acquire_owned(1)).collect();
+        budget.in_flight.lock().unwrap().lowered = Some(1);
+        assert!(
+            budget.lower_in_flight(3),
+            "a tile admitted under 3 retries at the limit of 1"
+        );
+        assert_eq!(
+            budget.in_flight_limit(),
+            1,
+            "eight live tiles raise nothing"
+        );
+        drop(permits);
+        assert!(
+            budget.take_in_flight_reductions().is_empty(),
+            "no step is recorded"
+        );
+        assert_eq!(budget.in_flight_limit(), 32);
+    }
+
+    #[test]
+    fn lowered_limit_two_refusals_at_one_live_count_lower_once() {
+        let budget = capped_budget(false, 1 << 40, 32);
+        let permits: Vec<_> = (0..4).map(|_| budget.acquire_owned(1)).collect();
+        assert!(budget.lower_in_flight(32));
+        assert!(
+            budget.lower_in_flight(32),
+            "the second refused tile retries too"
+        );
+        assert_eq!(budget.in_flight_limit(), 2);
+        drop(permits);
+        assert_eq!(budget.take_in_flight_reductions(), vec![(4, 2)]);
+    }
+
+    #[test]
+    fn lowered_limit_holds_admission_and_limit_for_and_admits_an_oversize_tile_alone() {
+        let budget = capped_budget(false, 1_000, 32);
+        assert_eq!(budget.limit_for(10), 32);
+        let permits: Vec<_> = (0..4).map(|_| budget.acquire_owned(10)).collect();
+        assert!(budget.lower_in_flight(32));
+        assert_eq!(
+            budget.limit_for(10),
+            2,
+            "limit_for never exceeds the lowered limit"
+        );
+        assert_eq!(budget.limit_for(2_000), 1);
+        drop(permits);
+        let first = budget.acquire_owned(10);
+        assert!(budget.admits(10), "one live tile under a limit of 2");
+        let second = budget.acquire_owned(10);
+        assert!(
+            !budget.admits(10),
+            "the lowered count refuses a third tile that fits the bytes"
+        );
+        drop((first, second));
+        assert!(budget.admits(5_000), "an oversize tile is admitted alone");
+        budget.take_in_flight_reductions();
+        let permits: Vec<_> = (0..3).map(|_| budget.acquire_owned(10)).collect();
+        assert!(budget.admits(10), "the restored cap admits again");
+        drop(permits);
+    }
+
+    #[test]
+    fn lowered_limit_keeps_the_resident_frame_count_on_the_cap() {
+        let budget = capped_budget(false, 1_000, 8);
+        let before = budget.resident_frames(10, 5, 100);
+        let permits: Vec<_> = (0..4).map(|_| budget.acquire_owned(10)).collect();
+        assert!(budget.lower_in_flight(8));
+        assert_eq!(budget.resident_frames(10, 5, 100), before);
+        drop(permits);
     }
 }

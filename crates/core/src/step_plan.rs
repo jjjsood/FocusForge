@@ -47,12 +47,13 @@ pub static PLAN_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
             advanced: false,
             auto: None,
             host_default: None,
+            enabled_by: None,
             stack_max: None,
         },
         ParamDesc::float(
             "aperture",
             "f-stop",
-            "The f-stop set on the lens. Used with the lens optics only.",
+            "The f-stop set on the lens, used only when the optics are a lens.",
             (0.7, 64.0, 0.1),
             false,
             8.0,
@@ -60,7 +61,7 @@ pub static PLAN_PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
         ParamDesc::float(
             "na",
             "Numerical aperture (NA)",
-            "Numerical aperture of a dry objective. Used with the objective optics only.",
+            "The numerical aperture of a dry objective, used only when the optics are an objective.",
             (0.01, 0.95, 0.01),
             false,
             0.25,

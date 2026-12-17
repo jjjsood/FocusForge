@@ -27,8 +27,9 @@ mod warp_reader;
 pub use crop::{auto_crop, crop_rect};
 pub use driver::{
     AlignDriverOptions, AlignRun, DEFAULT_ALIGN_MAX_BYTES_IN_FLIGHT, FailurePolicy, FrameAlignment,
-    ReferenceFrame, ReferencePolicy, StackAlignment, align_stack, align_stack_with,
-    bytes_per_chain_hop, bytes_per_frame_build, bytes_per_registration, bytes_shared_reference,
+    ReferenceFrame, ReferencePolicy, StackAlignment, align_overlap_bytes, align_stack,
+    align_stack_with, bytes_per_chain_hop, bytes_per_frame_build, bytes_per_registration,
+    bytes_shared_reference,
 };
 pub use ecc::{
     CpuMomentSession, DivergenceReason, EccIteration, EccMode, EccParams, EccResult, EccStatus,
@@ -42,4 +43,4 @@ pub use feature_seed::{
 };
 pub use pyramid::{AlignPyramid, LumaAssembler, max_levels};
 pub use transform::{KERNEL_RADIUS, SourceFootprint, Transform};
-pub use warp_reader::{Registration, WarpingReader};
+pub use warp_reader::{Registration, TransformSlots, WarpingReader};

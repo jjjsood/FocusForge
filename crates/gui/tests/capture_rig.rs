@@ -22,11 +22,13 @@ use std::time::Duration;
 use common::Headless;
 use common::capture::*;
 use focusforge_capture::profile::{self, Part};
-use focusforge_capture::setup::STEP_NAMES;
+use focusforge_capture::setup::{Outcome, STEP_NAMES};
 use focusforge_capture_backends::{DeviceList, FoundDevice, check_part, compiled_backends};
 use focusforge_core::params::ParamValue;
+use focusforge_core::update::UpdateCheck;
 use focusforge_gui::live_stack::RangeField;
-use focusforge_gui::rig::{Column, DeviceLister, RigEditor, RigStatus};
+use focusforge_gui::rig::{Column, DeviceLister, FailureCause, RigEditor, RigStatus};
+use focusforge_gui::texts::{Text, TextKey};
 use focusforge_gui::{AppController, RigColumnView, RigFieldView};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::platform::Key;
@@ -41,7 +43,7 @@ fn rows(w: &Headless) -> Vec<(&'static str, String)> {
         .expect("the connection test is open")
         .rows()
         .into_iter()
-        .map(|row| (row.state, row.name))
+        .map(|row| (row.state, focusforge_gui::texts::render(&w.app, &row.name)))
         .collect()
 }
 
@@ -139,6 +141,9 @@ type OverlayCase = (
     fn(&AppController) -> bool,
 );
 
+/// An [`OverlayCase`] with the call that closes it again.
+type Closable = (OverlayCase, fn(&mut AppController));
+
 #[test]
 fn capture_rig_layering_popover_draws_above_each_overlay() {
     let config = TempDir::new().unwrap();
@@ -178,9 +183,9 @@ fn capture_rig_layering_popover_draws_above_each_overlay() {
         let popover = bounds(&of_type(&w, "FFPopover")[0]);
         let dock = bounds(&of_type(&w, "FFDock")[0]);
         assert_eq!(
-            dock.0 - popover.0,
-            37.0,
-            "{overlay}: the popover hangs 37 px out"
+            dock.2 - popover.2,
+            9.0,
+            "{overlay}: the popover ends 9 px inside the dock's right edge"
         );
         assert_eq!(
             popover.2 - popover.0,
@@ -188,7 +193,7 @@ fn capture_rig_layering_popover_draws_above_each_overlay() {
             "{overlay}: the popover is whole"
         );
 
-        // Its leftmost 20 px lie over the overlay.
+        // A click in its leftmost 20 px reaches the popover row.
         let row = ElementHandle::find_by_accessible_label(&w.app, "other")
             .find(|row| within(common::element_center(row), popover))
             .unwrap_or_else(|| panic!("{overlay}: a profile row in the popover"));
@@ -197,7 +202,7 @@ fn capture_rig_layering_popover_draws_above_each_overlay() {
         w.pump();
         assert_eq!(
             w.controller.lock().unwrap().rig().view().name,
-            "other",
+            Text::plain("other"),
             "{overlay}: the popover's leftmost 20 px take the click"
         );
 
@@ -226,6 +231,86 @@ fn capture_rig_layering_popover_draws_above_each_overlay() {
             "{overlay}: the click closes the popover"
         );
         assert!(is_open(&c), "{overlay}: and reaches nothing beneath it");
+    }
+}
+
+/// A raised toast sits in the overlay's own top-left corner, so an open
+/// overlay must take the click on its close button.
+#[test]
+fn capture_rig_layering_open_overlays_draw_above_the_toast() {
+    let config = TempDir::new().unwrap();
+    save_simulator(config.path(), "sim", "");
+    let overlays: [Closable; 3] = [
+        (
+            (
+                "FFRigOverlay",
+                |c| c.open_rig_settings(),
+                |c| c.rig_settings_open(),
+            ),
+            |c| c.close_rig_settings(),
+        ),
+        (
+            (
+                "FFCalculatorOverlay",
+                |c| c.toggle_calculator(),
+                |c| c.calculator_open(),
+            ),
+            |c| c.close_calculator(),
+        ),
+        (
+            (
+                "FFAnalyticsOverlay",
+                |c| drop(c.toggle_analytics()),
+                |c| c.analytics_open(),
+            ),
+            |c| drop(c.toggle_analytics()),
+        ),
+    ];
+    for ((overlay, open, is_open), shut) in overlays {
+        let w = window(config.path());
+        {
+            let mut c = w.controller.lock().unwrap();
+            c.set_window_focused(1, true);
+            c.select_rig_profile("sim").unwrap();
+            open(&mut c);
+            assert!(is_open(&c), "{overlay} opens");
+            c.finish_update_check(UpdateCheck::Newer {
+                version: "999.0.0".parse().unwrap(),
+                url: "https://example.org/release".to_string(),
+            });
+            assert!(c.visible_toast().is_some(), "{overlay}: a toast is raised");
+        }
+        w.pump();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1000));
+        slint::platform::update_timers_and_animations();
+        let click_close = |what: &str| {
+            let button = ElementHandle::find_by_accessible_label(&w.app, "Dismiss notification")
+                .next()
+                .unwrap_or_else(|| panic!("{overlay}: {what}, the toast has a close button"));
+            w.click_at(common::element_center(&button));
+        };
+        let toast_raised = || w.controller.lock().unwrap().visible_toast().is_some();
+
+        click_close("open");
+        assert!(
+            toast_raised(),
+            "{overlay}: the open overlay takes the click over the toast"
+        );
+        assert!(
+            is_open(&w.controller.lock().unwrap()),
+            "{overlay}: stays open"
+        );
+
+        shut(&mut w.controller.lock().unwrap());
+        w.pump();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1000));
+        slint::platform::update_timers_and_animations();
+        assert!(!is_open(&w.controller.lock().unwrap()), "{overlay}: closes");
+        click_close("closed");
+        assert!(
+            !toast_raised(),
+            "{overlay}: with the overlay closed the toast takes the click"
+        );
     }
 }
 
@@ -518,7 +603,10 @@ fn capture_rig_profiles_failed_connect_names_the_outcome_and_connects_again() {
 
     assert!(matches!(
         status(&w),
-        RigStatus::Failed { ref words, .. } if words == "device not found"
+        RigStatus::Failed {
+            cause: FailureCause::Outcome(Outcome::DeviceNotFound),
+            ..
+        }
     ));
     assert!(w.shows("Device not found"));
     assert_eq!(reason(&w), "Rig not connected: device not found");
@@ -642,7 +730,10 @@ fn capture_rig_connection_device_loss_drops_the_connection() {
     press_in(&w, "FFConnectionTest", "Close");
     assert!(matches!(
         status(&w),
-        RigStatus::Failed { ref words, .. } if words == "device not responding"
+        RigStatus::Failed {
+            cause: FailureCause::Outcome(Outcome::DeviceNotResponding),
+            ..
+        }
     ));
     assert!(w.shows("Device not responding"));
     assert_eq!(button_enabled(&w, "Connect"), Some(true));
@@ -754,7 +845,7 @@ fn capture_rig_connection_streams_rows_and_holds_close_while_fire_runs() {
         }
         test.rows()
             .iter()
-            .any(|row| row.name == "Trigger" && row.state == "running")
+            .any(|row| row.name == Text::new(TextKey::Trigger) && row.state == "running")
     });
     let seen = seen.into_inner();
     assert!(
@@ -806,7 +897,7 @@ fn capture_rig_stopped_test_reads_stopped() {
             let test = c.rig().test().expect("the modal is open");
             test.rows()
                 .iter()
-                .any(|row| row.name == "Move" && row.state == "running")
+                .any(|row| row.name == Text::new(TextKey::StepMove) && row.state == "running")
         });
     };
 
@@ -900,7 +991,10 @@ mod driver {
             assert!(
                 matches!(
                     status(&w),
-                    RigStatus::Failed { ref words, .. } if words == "driver not confirmed"
+                    RigStatus::Failed {
+                        cause: FailureCause::DriverNotConfirmed,
+                        ..
+                    }
                 ),
                 "{answer}"
             );
@@ -1002,7 +1096,10 @@ fn capture_rig_overlay_save_writes_the_profile_and_disconnects_a_connected_rig()
     );
     settle(&w);
     assert_eq!(status(&w), RigStatus::NotConnected, "a jog step changed");
-    assert_eq!(w.controller.lock().unwrap().rig().view().name, "sim");
+    assert_eq!(
+        w.controller.lock().unwrap().rig().view().name,
+        Text::plain("sim")
+    );
 }
 
 #[test]
@@ -1082,11 +1179,12 @@ fn capture_rig_new_profile_offers_the_compiled_backends_and_saves_typed_settings
 
     let c = w.controller.lock().unwrap();
     assert!(!c.rig_settings_open());
-    assert!(c.rig_menu_open(), "the popover opens on the reread list");
+    assert!(!c.rig_menu_open(), "a save opens no menu");
     assert_eq!(c.rig().profiles(), ["fresh"]);
     assert!(!c.rig().busy(), "saving opens no rig");
     drop(c);
     assert_eq!(status(&w), RigStatus::NotConnected);
+    assert_eq!(button_enabled(&w, "Connect"), Some(true));
 }
 
 #[test]
@@ -1115,6 +1213,19 @@ fn capture_rig_new_profile_refused_names_show_under_the_name_and_grey_save() {
 }
 
 #[test]
+fn capture_rig_new_profile_default_and_free_names_show_no_refusal() {
+    let config = TempDir::new().unwrap();
+    let w = window(config.path());
+    w.controller.lock().unwrap().open_new_rig_profile();
+    w.pump();
+    let refusal = |w: &Headless| w.app.global::<Shell>().get_rig_editor().name_error;
+    assert_eq!(refusal(&w), "", "the default name");
+    edit(&w, |e| e.edit_name("test"));
+    assert_eq!(refusal(&w), "", "a name no saved profile has");
+    assert!(!w.shows("Name already used"));
+}
+
+#[test]
 fn capture_rig_delete_asks_first_and_cancel_keeps_the_profile() {
     let config = TempDir::new().unwrap();
     save_simulator(config.path(), "a", "");
@@ -1129,6 +1240,46 @@ fn capture_rig_delete_asks_first_and_cancel_keeps_the_profile() {
     assert!(!c.rig_delete_asked());
     assert!(c.rig_settings_open());
     assert_eq!(stored(config.path()), ["a"]);
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn capture_rig_delete_title_keeps_profile_name_verbatim() {
+    let config = TempDir::new().unwrap();
+    // "Delete" is also a word of the window's own.
+    save_simulator(config.path(), "Delete", "");
+    let w = overlay(config.path(), "Delete");
+    press_in(&w, "FFRigOverlay", "Delete");
+
+    let titles = |name: &str| -> Vec<String> {
+        let mut titles: Vec<String> = of_type(&w, "FFDialog")
+            .iter()
+            .flat_map(|dialog| dialog.query_descendants().find_all())
+            .filter_map(|element| element.accessible_label())
+            .map(|label| label.to_string())
+            // The confirm button can read the same as a profile's name.
+            .filter(|label| label.contains(name) && label != name)
+            .collect();
+        // One dialog answers the type query more than once.
+        titles.dedup();
+        titles
+    };
+    // A saved profile's name cannot hold braces, so the view is handed it.
+    for name in ["Delete", "{0} {n}"] {
+        let shell = w.app.global::<Shell>();
+        let mut editor = shell.get_rig_editor();
+        editor.name = name.into();
+        shell.set_rig_editor(editor);
+        let english = format!("Delete profile {name}?");
+        assert_eq!(titles(name), [english.as_str()]);
+
+        focusforge_gui::window_language::apply(Some("qps"));
+        let translated = titles(name);
+        focusforge_gui::window_language::apply(Some("en"));
+        assert_eq!(translated.len(), 1, "{name}: {translated:?}");
+        assert_eq!(translated[0].matches(name).count(), 1, "{translated:?}");
+        assert_ne!(translated[0], english);
+    }
 }
 
 #[test]
@@ -1177,6 +1328,7 @@ fn capture_rig_travel_caption_shows_only_while_the_connected_axis_reports_none()
         w.pump();
         let view = w.controller.lock().unwrap().live_settings_view();
         let stated = view.expect("the Live stack tab is open").step_caption;
+        let stated = stated.map_or_else(String::new, |line| focusforge_gui::texts::english(&line));
         assert_eq!(
             w.app.global::<Shell>().get_live_settings().step_caption,
             stated.as_str()
@@ -1270,6 +1422,55 @@ fn capture_rig_editor_a_folder_setting_shows_a_chooser_button_beside_its_field()
     assert_eq!(buttons(&w, "Choose folder"), 1);
 }
 
+// tier: synthetic; layer: GUI view
+#[test]
+fn capture_rig_editor_words_follow_the_language() {
+    let config = TempDir::new().unwrap();
+    let w = window(config.path());
+    focusforge_gui::window_language::apply(Some("qps"));
+    w.controller.lock().unwrap().open_new_rig_profile();
+    w.pump();
+    let title = || w.app.global::<Shell>().get_rig_editor().title.to_string();
+    let mut shown = vec![
+        (title(), "New profile"),
+        (footer(&w), "Profile name is missing"),
+        (column(&w, "backend").title.to_string(), "Rail"),
+        (
+            column(&w, "backend").placeholder.to_string(),
+            "Choose a rail",
+        ),
+        (column(&w, "trigger").title.to_string(), "Trigger"),
+        (column(&w, "frames").title.to_string(), "Frames"),
+        (
+            column(&w, "trigger").hint.to_string(),
+            "Trigger can be set once the rail is complete.",
+        ),
+        (
+            column(&w, "frames").hint.to_string(),
+            "Frames can be set once the trigger is complete.",
+        ),
+    ];
+    edit(&w, |e| e.edit_name("fresh"));
+    shown.push((footer(&w), "Rail is missing"));
+    edit(&w, |e| e.choose_kind(Column::Rail, Some("simulator")));
+    shown.extend([
+        (
+            field(&w, "backend", "prerun_mm").heading.to_string(),
+            "Movement",
+        ),
+        (
+            column(&w, "trigger").kind_label.to_string(),
+            "From the rail",
+        ),
+    ]);
+    focusforge_gui::window_language::apply(Some("en"));
+    let untranslated: Vec<_> = shown
+        .into_iter()
+        .filter(|(shown, english)| shown.is_empty() || shown == english)
+        .collect();
+    assert!(untranslated.is_empty(), "{untranslated:?}");
+}
+
 #[test]
 fn capture_rig_editor_greys_later_columns_until_the_earlier_one_is_filled() {
     let config = TempDir::new().unwrap();
@@ -1308,6 +1509,153 @@ fn capture_rig_editor_greys_later_columns_until_the_earlier_one_is_filled() {
     );
     assert_eq!(footer(&w), "");
     assert_eq!(button_enabled(&w, "Save"), Some(true));
+}
+
+type Box4 = (f32, f32, f32, f32);
+
+/// Each column's round badge and flat title, with the column's own box.
+fn headers(w: &Headless) -> Vec<(Box4, Box4, Box4)> {
+    // The query repeats the three columns; the first three are the set.
+    let columns: Vec<_> = of_type(w, "RigColumn").into_iter().take(3).collect();
+    assert_eq!(
+        columns
+            .iter()
+            .map(|c| bounds(c).0 as i32)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3,
+        "three columns"
+    );
+    columns
+        .iter()
+        .map(|column| {
+            let badge = bounds(
+                &column
+                    .query_descendants()
+                    .match_predicate(|e| e.type_name().as_deref() == Some("FFBadge"))
+                    .find_first()
+                    .expect("a column has its badge"),
+            );
+            let title = column
+                .query_descendants()
+                .match_predicate(|e| e.type_name().as_deref() == Some("FFSectionHeading"))
+                .find_all()
+                .iter()
+                .map(bounds)
+                .find(|title| {
+                    (title.1 + title.3) / 2.0 > badge.1 && (title.1 + title.3) / 2.0 < badge.3
+                })
+                .expect("a column's title sits beside its badge");
+            (badge, title, bounds(column))
+        })
+        .collect()
+}
+
+#[test]
+fn capture_rig_editor_column_badge_is_round_and_the_title_starts_beside_it() {
+    let config = TempDir::new().unwrap();
+    let w = window(config.path());
+    w.controller.lock().unwrap().open_new_rig_profile();
+    w.pump();
+    common::settle_slide();
+    let states = [
+        ("no rail", ["missing", "waiting", "waiting"]),
+        ("a filled rail", ["filled"; 3]),
+    ];
+    for (state, badges) in states {
+        if state == "a filled rail" {
+            edit(&w, |e| {
+                e.choose_kind(Column::Rail, Some("simulator"));
+                e.edit_field(Column::Rail, "frames", &frames_folder());
+            });
+            common::settle_slide();
+        }
+        assert_eq!(
+            ["backend", "trigger", "frames"].map(|c| column(&w, c).badge.to_string()),
+            badges,
+            "{state}"
+        );
+        for (badge, title, column_box) in headers(&w) {
+            assert_eq!(
+                (badge.2 - badge.0, badge.3 - badge.1),
+                (18.0, 18.0),
+                "{state}: the badge is 18 x 18"
+            );
+            assert_eq!(
+                title.0,
+                badge.2 + 8.0,
+                "{state}: the title starts 8 px after the badge"
+            );
+            assert!(
+                title.2 <= column_box.2,
+                "{state}: the title ends inside its column"
+            );
+        }
+    }
+}
+
+#[test]
+fn capture_rig_editor_new_profile_shows_a_rail_placeholder_and_no_fields_until_a_rail_is_chosen() {
+    let config = TempDir::new().unwrap();
+    let w = window(config.path());
+    w.controller.lock().unwrap().open_new_rig_profile();
+    w.pump();
+    let rail = column(&w, "backend");
+    assert_eq!(rail.placeholder, "Choose a rail");
+    assert_eq!(rail.kind_label, "");
+    assert_eq!(rail.fields.row_count(), 0, "no Movement before a rail");
+
+    edit(&w, |e| e.choose_kind(Column::Rail, Some("simulator")));
+    assert_eq!(column(&w, "backend").placeholder, "");
+    assert_eq!(field(&w, "backend", "prerun_mm").heading, "Movement");
+    for name in ["trigger", "frames"] {
+        assert_eq!(column(&w, name).placeholder, "", "{name}");
+    }
+}
+
+#[test]
+fn capture_rig_editor_locked_columns_show_a_hint_and_take_no_input() {
+    let config = TempDir::new().unwrap();
+    let w = window(config.path());
+    w.controller.lock().unwrap().open_new_rig_profile();
+    w.pump();
+    common::settle_slide();
+    assert!(
+        of_type(&w, "FFDisabledScrim").is_empty(),
+        "no scrim over a column"
+    );
+    assert_eq!(
+        column(&w, "trigger").hint,
+        "Trigger can be set once the rail is complete."
+    );
+    assert_eq!(
+        column(&w, "frames").hint,
+        "Frames can be set once the trigger is complete."
+    );
+    let menu_of = |index: usize| {
+        let menu = of_type(&w, "RigColumn")
+            .remove(index)
+            .query_descendants()
+            .match_predicate(|e| e.type_name().as_deref() == Some("FFMenu"))
+            .find_first()
+            .expect("a column has its kind menu");
+        common::element_center(&menu)
+    };
+    let open_menu = |w: &Headless| w.app.global::<Shell>().get_rig_editor().open_menu;
+    w.click_at(menu_of(1));
+    w.pump();
+    assert_eq!(open_menu(&w), "", "the locked Trigger menu takes no click");
+    w.click_at(menu_of(0));
+    w.pump();
+    assert_eq!(open_menu(&w), "backend", "the Rail menu, unlocked, opens");
+
+    edit(&w, |e| {
+        e.choose_kind(Column::Rail, Some("simulator"));
+        e.edit_field(Column::Rail, "frames", &frames_folder());
+    });
+    for name in ["trigger", "frames"] {
+        assert_eq!(column(&w, name).hint, "", "{name} unlocked");
+    }
 }
 
 #[cfg(feature = "capture-ccapi")]
@@ -1369,9 +1717,12 @@ fn capture_rig_editor_grbl_has_segmented_enums_and_refuses_an_empty_port() {
         assert!(!f.selected.is_empty(), "{id}: a variant is selected");
     }
     let output = field(&w, "trigger", "trigger_output");
-    assert_eq!(output.selected, output.segments.row_data(0).unwrap());
-    // A segment label picks its variant.
-    let other = field(&w, "backend", "axis").segments.row_data(1).unwrap();
+    assert_eq!(output.selected, output.segment_ids.row_data(0).unwrap());
+    // A segment id picks its variant.
+    let other = field(&w, "backend", "axis")
+        .segment_ids
+        .row_data(1)
+        .unwrap();
     w.app
         .global::<Shell>()
         .invoke_rig_field_edited("backend".into(), "axis".into(), other.clone());
@@ -1487,10 +1838,13 @@ fn capture_rig_editor_rename_keeps_the_chosen_connected_profile() {
     press_in(&w, "FFRigOverlay", "Save");
     assert_eq!(stored(config.path()), ["other", "renamed"]);
     assert_eq!(status(&w), RigStatus::Connected, "a rename keeps the rig");
-    assert_eq!(w.controller.lock().unwrap().rig().view().name, "renamed");
+    assert_eq!(
+        w.controller.lock().unwrap().rig().view().name,
+        Text::plain("renamed")
+    );
 }
 
-/// A profile name longer than the PROFILE NAME field scrolls with the cursor:
+/// A profile name longer than the profile name field scrolls with the cursor:
 /// the cursor at the end stays 4 px inside the field's right edge, and at the
 /// start the name shows from its first letter.
 #[test]
@@ -1503,7 +1857,7 @@ fn rig_profile_name_field_scrolls_to_keep_the_cursor_visible() {
         of_type(&w, "FFTextField")
             .into_iter()
             .min_by(|a, b| a.absolute_position().y.total_cmp(&b.absolute_position().y))
-            .expect("the overlay shows the PROFILE NAME field")
+            .expect("the overlay shows the profile name field")
     };
     w.click(&name_field());
     common::assert_field_follows_cursor(&w.app, &name_field);
@@ -1543,7 +1897,10 @@ fn capture_rig_editor_a_connection_change_disconnects_and_a_mechanics_edit_does_
         RigStatus::NotConnected,
         "a rail setting changed"
     );
-    assert_eq!(w.controller.lock().unwrap().rig().view().name, "sim");
+    assert_eq!(
+        w.controller.lock().unwrap().rig().view().name,
+        Text::plain("sim")
+    );
     assert_eq!(button_enabled(&w, "Connect"), Some(true));
     assert_eq!(button_enabled(&w, "Disconnect"), None);
 }
@@ -1664,6 +2021,39 @@ fn capture_rig_editor_device_auto_switch_and_disabled_field() {
     w.press("Save");
     let saved = profile::load(&profile_dir(config.path()), "usb-set").unwrap();
     assert!(!saved.backend_settings.contains_key("port"));
+}
+
+// tier: synthetic; layer: GUI view
+#[cfg(all(feature = "capture-wemacro", feature = "capture-grbl"))]
+#[test]
+fn capture_rig_field_names_wrap_the_frame_word_only() {
+    let config = TempDir::new().unwrap();
+    save_profile(config.path(), "usb", "wemacro", "", None);
+    let answer = Arc::new(Mutex::new(listing(&[], None, None)));
+    let auto = device_overlay(config.path(), "usb", answering(&answer));
+    search_ends(&auto);
+    let port = field(&auto, "backend", "port").label;
+
+    let removable = new_profile(config.path(), "mill", "grbl");
+    let shell = removable.app.global::<Shell>();
+    shell.invoke_rig_row_added("backend".into());
+    shell.invoke_rig_row_edited("backend".into(), 0, "home_on_connect".into(), "".into());
+    removable.pump();
+    let home = field(&removable, "backend", "home_on_connect").label;
+
+    assert_eq!(buttons(&auto, &format!("Auto {port}")), 1);
+    assert_eq!(buttons(&removable, &format!("Remove {home}")), 1);
+
+    // The pseudo-language accents the frame word and pads the end, around the
+    // label as the field shows it.
+    focusforge_gui::window_language::apply(Some("qps"));
+    auto.pump();
+    removable.pump();
+    let port = field(&auto, "backend", "port").label;
+    let home = field(&removable, "backend", "home_on_connect").label;
+    assert_eq!(buttons(&auto, &format!("Áúţó {port} ~~")), 1);
+    assert_eq!(buttons(&removable, &format!("Ŕémóvé {home} ~~~")), 1);
+    focusforge_gui::window_language::apply(Some("en"));
 }
 
 #[cfg(feature = "capture-wemacro")]
@@ -1879,4 +2269,101 @@ fn capture_rig_editor_device_rows_by_kind() {
     assert!(!host.has_auto && !host.search);
     assert_eq!(buttons(&w, "Search devices"), 0);
     assert_eq!(buttons(&w, "Auto Host"), 0);
+}
+
+/// Switches the window to the pseudo-language and pushes the state again.
+fn show_pseudo_language(w: &Headless) {
+    slint::select_bundled_translation("qps").expect("the window bundles qps");
+    w.pump();
+}
+
+fn strings(model: slint::ModelRc<slint::SharedString>) -> Vec<String> {
+    model.iter().map(String::from).collect()
+}
+
+// tier: synthetic; layer: GUI controller
+#[cfg(feature = "capture-grbl")]
+#[test]
+fn choice_selection_reports_the_variant_id_in_a_rig_field() {
+    let config = TempDir::new().unwrap();
+    let w = new_profile(config.path(), "mill", "grbl");
+    edit(&w, |e| {
+        e.edit_field(Column::Rail, "port", "/dev/ttyACM0");
+    });
+    show_pseudo_language(&w);
+
+    w.press("Çóóļáñţ ~~~");
+
+    assert_eq!(field(&w, "trigger", "trigger_output").selected, "coolant");
+}
+
+// tier: synthetic; layer: GUI view
+#[cfg(all(feature = "capture-grbl", feature = "capture-process"))]
+#[test]
+fn capture_fields_show_the_looked_up_label() {
+    let config = TempDir::new().unwrap();
+    let label_and_unit = |w: &Headless, column: &str, id: &str| {
+        let f = field(w, column, id);
+        (f.label.to_string(), f.unit.to_string())
+    };
+    let pair = |label: &str, unit: &str| (label.to_string(), unit.to_string());
+
+    // The rig editor: the mechanics, and a kind's own settings.
+    let w = new_profile(config.path(), "mill", "grbl");
+    show_pseudo_language(&w);
+    assert_eq!(
+        label_and_unit(&w, "backend", "jog_step_um"),
+        pair("Çóáŕšé šţép ~~~~ ~", "µm")
+    );
+    assert_eq!(label_and_unit(&w, "backend", "port"), pair("Póŕţ ~~", ""));
+    assert_eq!(
+        strings(field(&w, "backend", "axis").segments),
+        ["X ~", "Ý ~", "Ž ~"]
+    );
+    drop(w);
+
+    // A field a driver's settings file describes has no entry.
+    let driver = config.path().join("driver.txt");
+    std::fs::write(&driver, "not a program\n").unwrap();
+    std::fs::write(
+        config.path().join("driver.txt.settings.json"),
+        r#"{ "name": "Test rail", "settings": [
+            { "id": "gain", "label": "Gain (dB)", "help": "The gain.",
+              "kind": { "kind": "float", "min": 0.0, "max": 10.0, "step": 0.1,
+                        "logarithmic": false },
+              "default": 1.0, "advanced": false } ] }"#,
+    )
+    .unwrap();
+    let settings = format!("command = {:?}", driver.display().to_string());
+    save_profile(config.path(), "proc", "process", &settings, None);
+    let w = overlay(config.path(), "proc");
+    show_pseudo_language(&w);
+    assert_eq!(
+        label_and_unit(&w, "backend", "command"),
+        pair("Ďŕívéŕ pŕóĝŕám ~~~~ ~", "")
+    );
+    assert_eq!(label_and_unit(&w, "backend", "gain"), pair("Gain", "dB"));
+    drop(w);
+
+    // The live settings.
+    save_simulator(config.path(), "sim", "turntable_degrees = [0, 360]");
+    let w = connected_window(config.path());
+    show_pseudo_language(&w);
+    let live = w.app.global::<Shell>().get_live_settings();
+    let timing: Vec<String> = live.timing.iter().map(|row| row.label.into()).collect();
+    assert_eq!(
+        timing,
+        [
+            "Ŵáíţ béfóŕé šĥóţ (š) ~~~~ ~~",
+            "Ŵáíţ áfţéŕ šĥóţ (š) ~~~~ ~~",
+            "Máx ŵáíţ fóŕ fŕámé (š) ~~~~ ~~~",
+        ]
+    );
+    let turntable = [
+        live.turntable.start.label,
+        live.turntable.step.label,
+        live.turntable.count.label,
+    ];
+    assert_eq!(turntable, ["Šţáŕţ ~~", "Šţép ~~", "Šţáçķš ~~"]);
+    assert_eq!(live.reshoot_label, "Ŕé-šĥóóţ páššéš ~~~~ ~");
 }

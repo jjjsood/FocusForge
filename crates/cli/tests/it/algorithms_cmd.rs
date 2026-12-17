@@ -295,11 +295,11 @@ fn real_stack_ids() -> Vec<String> {
 }
 
 /// Each parameter's help is printed on its own indented line directly under
-/// the parameter's header line. The schemas differ in length, so a fixed
-/// line offset cannot satisfy all of them.
+/// the parameter's header line. The schemas declare different parameters, so
+/// a fixed line offset cannot satisfy all of them.
 #[test]
 fn a_schema_prints_each_parameters_help_under_it() {
-    let mut lengths = Vec::new();
+    let mut schemas = Vec::new();
     for id in real_stack_ids() {
         let output = bin()
             .args(["algorithms", &id])
@@ -309,7 +309,13 @@ fn a_schema_prints_each_parameters_help_under_it() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let lines: Vec<&str> = stdout.lines().collect();
         let entry = registry::find(&id).expect("registered");
-        lengths.push(entry.params().len());
+        schemas.push(
+            entry
+                .params()
+                .iter()
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>(),
+        );
         for desc in entry.params() {
             let header = lines
                 .iter()
@@ -323,11 +329,11 @@ fn a_schema_prints_each_parameters_help_under_it() {
             );
         }
     }
-    lengths.sort_unstable();
-    lengths.dedup();
+    schemas.sort_unstable();
+    schemas.dedup();
     assert!(
-        lengths.len() > 1,
-        "the schemas differ in length: {lengths:?}"
+        schemas.len() > 1,
+        "the schemas declare different parameter ids: {schemas:?}"
     );
 }
 
@@ -482,4 +488,142 @@ fn project_params_text_listing_names_them_after_the_algorithms() {
     ] {
         assert!(stdout.contains(&format!("{id} - ")), "{id} in {stdout}");
     }
+}
+
+#[test]
+fn featureless_smoothing_param_is_listed_and_range_checked() {
+    for id in ["laplacian", "depth-map"] {
+        let output = bin()
+            .args(["algorithms", id])
+            .output()
+            .expect("failed to run binary");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut lines = stdout
+            .lines()
+            .skip_while(|l| !l.starts_with("  featureless-smoothing: "));
+        let line = lines.next().expect("featureless-smoothing is listed");
+        assert!(
+            line.contains("float [0, 1]") && line.contains("default 0.0 "),
+            "{id}: {line}"
+        );
+        let help = lines.next().expect("featureless-smoothing has help");
+        for needle in ["0 turns it off (the default)", "0.3 is a sensible value"] {
+            assert!(help.contains(needle), "{help}");
+        }
+    }
+
+    let frames = common::fixtures_dir().join("mantis-64").join("frames");
+    let out_dir = common::tmp_dir("algorithms_cmd_featureless_smoothing");
+    for (value, needle) in [
+        (
+            "-1",
+            "featureless-smoothing: value -1 is outside the allowed range [0, 1]",
+        ),
+        (
+            "2",
+            "featureless-smoothing: value 2 is outside the allowed range [0, 1]",
+        ),
+        ("abc", "featureless-smoothing: "),
+    ] {
+        let target = out_dir.join(value);
+        let output = bin()
+            .args(["-q", "stack"])
+            .arg(&frames)
+            .arg("-o")
+            .arg(&target)
+            .args(["--algorithm", "laplacian", "--set"])
+            .arg(format!("featureless-smoothing={value}"))
+            .output()
+            .expect("failed to run binary");
+        assert!(!output.status.success(), "{value}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(needle), "{value}: {stderr}");
+        assert!(!target.exists(), "{value}: no output is written");
+    }
+}
+
+/// The two range-projection entries follow `featureless-smoothing`, the radius
+/// names the switch it depends on, and the CLI accepts the radius while the
+/// switch is off.
+#[test]
+fn algorithms_report_lists_range_projection() {
+    let report = |extra: &[&str]| {
+        let output = bin()
+            .args(["algorithms", "laplacian"])
+            .args(extra)
+            .output()
+            .expect("failed to run binary");
+        assert!(output.status.success(), "{extra:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let position = |lines: &[String], prefix: &str| {
+        lines
+            .iter()
+            .position(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no line starting {prefix:?} in {lines:#?}"))
+    };
+
+    let lines = report(&[]);
+    let smoothing = position(&lines, "  featureless-smoothing: ");
+    let switch = position(&lines, "  range-projection: ");
+    let radius = position(&lines, "  range-projection-radius: ");
+    assert!(smoothing < switch && switch < radius, "{lines:#?}");
+    assert_eq!(
+        lines[switch],
+        "  range-projection: bool default false value false (Default)"
+    );
+    assert_eq!(
+        lines[radius],
+        "  range-projection-radius: int [2, 8] default 4 value 4 (Default)"
+    );
+    let dependents: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i] == "    used only with range-projection=true")
+        .collect();
+    assert_eq!(dependents.len(), 1, "{lines:#?}");
+    assert!(
+        dependents[0] > radius
+            && lines[radius + 1..dependents[0]]
+                .iter()
+                .all(|l| l.starts_with("    ")),
+        "the line sits under the radius: {lines:#?}"
+    );
+
+    let lines = report(&["--set", "range-projection=true"]);
+    assert_eq!(
+        lines[position(&lines, "  range-projection: ")],
+        "  range-projection: bool default false value true (Explicit)"
+    );
+
+    let lines = report(&["--set", "range-projection-radius=6"]);
+    assert_eq!(
+        lines[position(&lines, "  range-projection-radius: ")],
+        "  range-projection-radius: int [2, 8] default 4 value 6 (Explicit)"
+    );
+    assert_eq!(
+        lines[position(&lines, "  range-projection: ")],
+        "  range-projection: bool default false value false (Default)"
+    );
+
+    let output = bin()
+        .args(["algorithms", "laplacian", "--json"])
+        .output()
+        .expect("failed to run binary");
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    let params = json["algorithms"][0]["params"].as_array().expect("params");
+    let entry = |id: &str| {
+        params
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("{id} in {params:?}"))
+    };
+    assert_eq!(
+        entry("range-projection-radius")["enabled_by"],
+        "range-projection"
+    );
+    assert!(entry("levels").get("enabled_by").is_none());
 }

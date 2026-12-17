@@ -3,185 +3,78 @@
 // The overlay's left rail: the four file-level actions and the `Recent`
 // list -- the shell's only owner of file-level actions.
 
-import { Theme } from "../../theme.slint";
-import { FFPressRipple } from "../../components/ff_press_ripple.slint";
-import { RecentRowView, Shell } from "../../shell_state.slint";
-
-component FFRailAction inherits Rectangle {
-    in property <image> glyph;
-    in property <string> label;
-    in property <string> shortcut;
-    in property <bool> enabled: true;
-    callback triggered();
-
-    // 0 enabled, 1 disabled: the colours that differ fade along it.
-    property <float> disabled-mix: !root.enabled ? 1.0 : 0.0;
-    animate disabled-mix { duration: Theme.motion-fast; easing: ease-out; }
-
-    height: 36px;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-enabled: root.enabled;
-
-    area := TouchArea {
-        enabled: root.enabled;
-        width: 100%;
-        height: 100%;
-        clicked => {
-            ripple.click();
-            root.triggered();
-        }
-    }
-    ripple := FFPressRipple {
-        pressed: area.pressed;
-        pressed-x: area.pressed-x;
-        pressed-y: area.pressed-y;
-        enabled: root.enabled;
-    }
-    Image {
-        source: root.glyph;
-        colorize: Theme.text-disabled.mix(Theme.text-secondary, root.disabled-mix);
-        x: 20px;
-        y: (parent.height - self.height) / 2;
-        width: Theme.icon-md;
-        height: Theme.icon-md;
-    }
-    Text {
-        text: root.label;
-        color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
-        font-size: Theme.text-value.size;
-        font-weight: Theme.text-value.weight;
-        x: 52px;
-        width: 170px;
-        height: 100%;
-        vertical-alignment: center;
-    }
-    Text {
-        text: root.shortcut;
-        color: Theme.text-disabled;
-        font-size: Theme.text-body.size;
-        font-weight: Theme.text-body.weight;
-        x: 0px;
-        width: 280px;
-        height: 100%;
-        vertical-alignment: center;
-        horizontal-alignment: right;
-    }
-}
-
-component FFRecentRow inherits Rectangle {
-    in property <RecentRowView> view;
-    callback triggered();
-
-    height: 46px;
-    accessible-role: button;
-    accessible-enabled: true;
-    accessible-label: root.view.name;
-
-    TouchArea {
-        width: 100%;
-        height: 100%;
-        clicked => { root.triggered(); }
-    }
-    Text {
-        text: root.view.name;
-        color: Theme.text-primary;
-        font-size: Theme.text-value.size;
-        font-weight: Theme.text-value.weight;
-        x: 20px;
-        y: 0px;
-        width: 190px;
-        height: 20px;
-        overflow: elide;
-    }
-    Text {
-        text: root.view.date-text;
-        color: Theme.text-muted;
-        font-size: Theme.text-body.size;
-        font-weight: Theme.text-body.weight;
-        x: 0px;
-        y: 0px;
-        width: 280px;
-        height: 20px;
-        horizontal-alignment: right;
-    }
-    Text {
-        text: root.view.folder;
-        color: Theme.text-disabled;
-        font-size: Theme.text-body.size;
-        font-weight: Theme.text-body.weight;
-        x: 20px;
-        y: 22px;
-        width: 260px;
-        height: 18px;
-        overflow: elide;
-    }
-}
+import { ShellGeometry } from "../../geometry.slint";
+import { FFDivider } from "../../components/ff_divider.slint";
+import { FFRailAction } from "../../components/ff_rail_action.slint";
+import { FFRecentRow } from "../../components/ff_recent_row.slint";
+import { FFSectionHeading } from "../../components/ff_section_heading.slint";
+import { Shell } from "../../shell_state.slint";
 
 export component FFProjectsRail inherits Rectangle {
-    background: transparent;
-
     new-project := FFRailAction {
         x: 0px;
-        y: 20px;
+        y: ShellGeometry.projects-rail-actions-y;
         width: parent.width;
         glyph: @image-url("../../../../../assets/icons/plus.svg");
-        label: "New project";
-        shortcut: "Ctrl+N";
+        label: @tr("Projects rail, action" => "New project");
+        shortcut: @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "N");
+        tooltip: @tr("Projects rail, new tooltip" => "Start a project from a folder of images");
         triggered => { Shell.projects-new-project-requested(); }
     }
     open-project := FFRailAction {
         x: 0px;
-        y: 56px;
+        y: new-project.y + new-project.height;
         width: parent.width;
         glyph: @image-url("../../../../../assets/icons/folder-open.svg");
-        label: "Open project…";
-        shortcut: "Ctrl+O";
+        label: @tr("Projects rail, action" => "Open project…");
+        shortcut: @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "O");
+        tooltip: @tr("Projects rail, open tooltip" => "Pick a saved project file");
         triggered => { Shell.projects-open-project-requested(); }
     }
     save-project := FFRailAction {
         x: 0px;
-        y: 92px;
+        y: open-project.y + open-project.height;
         width: parent.width;
         glyph: @image-url("../../../../../assets/icons/save.svg");
-        label: "Save project";
-        shortcut: "Ctrl+S";
+        label: @tr("Projects rail, action" => "Save project");
+        shortcut: @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "S");
         enabled: Shell.projects-save-enabled;
+        tooltip: @tr("Projects rail, save tooltip" => "Write the current project to its file");
         triggered => { Shell.projects-save-project-requested(); }
     }
     close-project := FFRailAction {
         x: 0px;
-        y: 128px;
+        y: save-project.y + save-project.height;
         width: parent.width;
         glyph: @image-url("../../../../../assets/icons/x.svg");
-        label: "Close project";
-        shortcut: "Ctrl+W";
+        label: @tr("Projects rail, action" => "Close project");
+        shortcut: @tr("keyboard key" => "Ctrl") + " " + @tr("keyboard key" => "W");
+        tooltip: @tr("Projects rail, close tooltip" => "Remove the current tab; you are asked first about unsaved work");
         triggered => { Shell.projects-close-project-requested(); }
     }
 
-    Rectangle {
-        x: 12px;
-        y: 176px;
-        width: parent.width - 24px;
-        height: 1px;
-        background: Theme.border-default;
+    FFDivider {
+        x: ShellGeometry.projects-rail-rule-inset;
+        y: ShellGeometry.projects-rail-rule-y;
+        width: parent.width - 2 * ShellGeometry.projects-rail-rule-inset;
     }
 
-    Text {
-        text: "RECENT";
-        color: Theme.text-muted;
-        font-size: Theme.text-section.size;
-        font-weight: Theme.text-section.weight;
-        letter-spacing: Theme.text-section.letter-spacing;
-        x: 20px;
-        y: 192px;
+    FFSectionHeading {
+        x: 0px;
+        y: ShellGeometry.projects-recent-heading-y;
+        width: parent.width;
+        label: @tr("Projects rail, list heading" => "Recent");
+        flat: true;
+        inset: ShellGeometry.rail-inset;
     }
 
     for row[i] in Shell.recent-rows: recent-row := FFRecentRow {
         x: 0px;
-        y: 222px + i * 46px;
+        y: ShellGeometry.projects-recent-rows-y + i * ShellGeometry.recent-row-height;
         width: parent.width;
-        view: row;
+        name: row.name;
+        date-text: row.date-text;
+        folder: row.folder;
         triggered => { Shell.projects-recent-clicked(i); }
     }
 }

@@ -99,7 +99,7 @@ fn no_hint_when_clean_or_marked() {
     let dir = data_dir(&marked_cmd);
     seed_panic_report(&dir, "20260918T010203Z-focusforge-cli-7");
     focusforge_diagnostics::crash_notice::mark_reported(
-        &dir,
+        &focusforge_diagnostics::crash_dir(&dir),
         &["20260918T010203Z-focusforge-cli-7".to_string()],
     )
     .unwrap();

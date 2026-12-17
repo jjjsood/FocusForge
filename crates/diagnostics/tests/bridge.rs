@@ -34,7 +34,8 @@ fn tracing_events_and_log_records_both_reach_the_file_sink() {
     }
     let dir = tempfile::tempdir().unwrap();
     let diagnostics = focusforge_diagnostics::init(&focusforge_diagnostics::Options {
-        data_dir: Some(dir.path().to_path_buf()),
+        log_dir: Some(focusforge_diagnostics::log_dir(dir.path())),
+        crash_dir: Some(focusforge_diagnostics::crash_dir(dir.path())),
         verbosity: 0,
     });
     let log_path = diagnostics.log_path().expect("file sink must have opened");

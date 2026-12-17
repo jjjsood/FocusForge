@@ -8,9 +8,15 @@ import { ShellGeometry } from "../geometry.slint";
 import { FFField } from "ff_field.slint";
 import { FFMenuList } from "ff_menu_list.slint";
 import { FFUnfold } from "ff_unfold.slint";
+import { FFTooltip } from "ff_tooltip.slint";
+import { FFWidestText } from "ff_widest_text.slint";
 
 export component FFMenu inherits Rectangle {
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: "";
     in property <string> label: "";
+    // Muted text shown in the closed row while `label` is empty.
+    in property <string> placeholder: "";
     in property <[string]> choices: [];
     in property <[string]> choice-ids: [];
     in property <bool> show-choice-ids: true;
@@ -25,13 +31,13 @@ export component FFMenu inherits Rectangle {
     in property <string> name: "";
     // Sits on a tint as light as its own field: draws the base surface.
     in property <bool> recessed: false;
+    // A menu inside a floating bar: its field takes `radius-small` corners.
+    in property <bool> bar: false;
     // A caller that stacks several menus in a paint-ordered list (so a
     // later sibling would otherwise be drawn over this one's open list)
     // draws the list itself, over everything, and sets this so this
     // instance draws none of its own.
     in property <bool> external-list: false;
-    // While false, the open menu draws no focus ring.
-    in property <bool> ring-when-open: true;
     // The chevron's distance from the right edge; a narrow menu draws it
     // closer so the label keeps its room.
     in property <length> chevron-inset: Theme.space-4;
@@ -40,6 +46,13 @@ export component FFMenu inherits Rectangle {
     // True while this menu's own list shows, the fold back included: a caller
     // keeps the menu stacked over its later siblings for that long.
     out property <bool> list-drawn: list-fold.drawn;
+    // The width the closed row and the open list need for the widest choice.
+    out property <length> needed-width: max(
+        Theme.space-2 + fit.preferred-width + root.chevron-inset + Theme.icon-sm + Theme.space-2,
+        fit.preferred-width + 2 * Theme.space-3 + Theme.space-1 + Theme.icon-sm);
+    // The width the closed row alone needs, for a menu whose list is drawn apart.
+    out property <length> closed-width: Theme.space-2 + fit.preferred-width + Theme.space-1 + Theme.icon-sm + root.chevron-inset;
+    @testable out property <length> text-overflow: max(0px, closed.text-end - chevron.x);
     callback toggled();
     callback option-selected(string);
     callback previous-requested();
@@ -59,22 +72,28 @@ export component FFMenu inherits Rectangle {
     accessible-expanded: root.open;
     accessible-action-default => { if !root.disabled { root.toggled(); } }
 
+    fit := FFWidestText { texts: root.choices; }
+
     closed := FFField {
         width: 100%;
         height: root.field-height;
         text: root.label;
-        focused: root.focused || (root.open && root.ring-when-open) || focus.has-focus;
+        placeholder: root.placeholder;
+        // Keyboard focus only: an open list alone draws no ring.
+        focused: root.focused || focus.has-focus;
         disabled: root.disabled;
         invalid: root.invalid;
         recessed: root.recessed;
+        bar: root.bar;
     }
 
-    chevron := Text {
+    chevron := Image {
         x: parent.width - root.chevron-inset - self.width;
         y: (root.field-height - self.height) / 2;
-        text: "\u{2304}";
-        color: Theme.text-disabled.mix(Theme.text-secondary, closed.disabled-mix);
-        font-size: Theme.text-value.size;
+        width: Theme.icon-sm;
+        height: Theme.icon-sm;
+        source: @image-url("../../../../assets/icons/chevron-down.svg");
+        colorize: Theme.text-disabled.mix(Theme.text-muted, closed.disabled-mix);
     }
 
     area := TouchArea {
@@ -120,5 +139,10 @@ export component FFMenu inherits Rectangle {
             focused-index: root.open ? max(root.focused-index, 0) : -1;
             option-selected(picked) => { root.option-selected(picked); }
         }
+    }
+
+    // Not over the open list.
+    if root.tooltip != "" && !root.open: Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

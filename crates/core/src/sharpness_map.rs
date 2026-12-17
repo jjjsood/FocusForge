@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use rayon::prelude::*;
 
-use crate::algorithm::TileReader;
+use crate::algorithm::{AlgorithmError, TileReader};
 use crate::fuse::sharpness::DETAIL_REACH;
 use crate::gpu::SharpnessBackend;
 pub use crate::sharp_areas::sharpness_plan;
@@ -371,13 +371,18 @@ fn scale_with_backend(
     })
 }
 
-/// A backend error after which its device is lost leaves the scale to the
-/// CPU (`Ok(None)`); any other error fails the run.
+/// A backend error after which its device is lost, or that says it ran out
+/// of device memory, leaves the scale to the CPU (`Ok(None)`); any other error
+/// fails the run.
 fn lost_or_fail(
     backend: &dyn SharpnessBackend,
     error: SharpAreasError,
 ) -> Result<Option<SharpnessScale>, SharpAreasError> {
     match error {
+        SharpAreasError::Read(error @ AlgorithmError::DeviceOutOfMemory { .. }) => {
+            tracing::warn!(%error, "the sharpness scale finishes on the CPU");
+            Ok(None)
+        }
         SharpAreasError::Read(error) if backend.device_lost() => {
             tracing::info!(%error, "device lost; the sharpness scale finishes on the CPU");
             Ok(None)

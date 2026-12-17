@@ -8,18 +8,22 @@
 
 use crate::common;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use focusforge_core::project::BrushMode;
 use focusforge_gui::function_registry::FunctionId;
 use focusforge_gui::input_map::{
-    Action, ActionEvent, Binding, Button, DEFAULT_BINDINGS, Modifiers, PointerKind, Trigger,
-    key_caps,
+    Action, ActionEvent, Area, Binding, Button, DEFAULT_BINDINGS, FIXED_SHORTCUTS, InputTable,
+    Modifiers, Platform, PointerKind, ShortcutAreaView, ShortcutRowView, Trigger, key_caps,
+    key_caps_on,
 };
-use focusforge_gui::input_map::{InputGroupView, InputRowView, InputTable};
+use focusforge_gui::texts::{Text, TextKey, english};
 use focusforge_gui::viewport::PaneRect;
-use focusforge_gui::{AppController, ChromeKey, OverlayMode, ShellEvent, ShellMode, input_config};
+use focusforge_gui::{
+    AppController, ChromeKey, OverlayMode, SettingsSection, ShellEvent, ShellMode, ShortcutNotice,
+    input_config,
+};
 
 const NONE: Modifiers = Modifiers::NONE;
 
@@ -178,20 +182,20 @@ fn defaults_match_the_settled_table() {
         assert_eq!(binding.editor, *editor, "row {i}: editor");
     }
 
-    let cells = |search: bool, input: &str| {
-        all_rows(&InputTable::default().display_groups(search))
+    let caps = |search: bool, label: TextKey| {
+        all_rows(&InputTable::default().shortcut_areas(search, Platform::Other))
             .into_iter()
-            .find(|row| row.input == input)
-            .map(|row| (row.stacking, row.editor))
+            .find(|row| row.label == label)
+            .map(|row| row.chords)
     };
     assert_eq!(
-        cells(false, "P"),
-        Some(("—".into(), "Brush preview".into()))
+        caps(false, TextKey::ActionToggleBrushPreview),
+        Some(vec![vec!["P".into()]])
     );
-    assert_eq!(cells(false, "Ctrl + K"), None);
+    assert_eq!(caps(false, TextKey::ActionOpenFunctionSearch), None);
     assert_eq!(
-        cells(true, "Ctrl + K"),
-        Some(("—".into(), "Search tools".into()))
+        caps(true, TextKey::ActionOpenFunctionSearch),
+        Some(vec![vec!["Ctrl".into(), "K".into()]])
     );
 
     assert_eq!(
@@ -219,8 +223,12 @@ fn defaults_match_the_settled_table() {
     assert!(Action::ALL.contains(&Action::ToggleBrushPreview));
     assert_eq!(Action::ALL.len(), 23);
     for (input, name, label) in [
-        ("O", "toggle-overlay", "Overlay"),
-        ("Shift + O", "cycle-overlay-mode", "Overlay mode"),
+        (&["O"][..], "toggle-overlay", TextKey::ActionToggleOverlay),
+        (
+            &["Shift", "O"],
+            "cycle-overlay-mode",
+            TextKey::ActionCycleOverlayMode,
+        ),
     ] {
         assert_eq!(action(name).to_string(), name);
         assert_eq!(action(name).label(), label);
@@ -229,7 +237,10 @@ fn defaults_match_the_settled_table() {
             refusal.to_string().contains(name),
             "the accepted names include {name}: {refusal}"
         );
-        assert_eq!(cells(false, input), Some((label.into(), label.into())));
+        assert_eq!(
+            caps(false, label),
+            Some(vec![input.iter().map(|c| c.to_string()).collect()])
+        );
     }
     for action in Action::ALL {
         assert_eq!(action.to_string().parse::<Action>(), Ok(action));
@@ -310,37 +321,39 @@ fn named_key_triggers_round_trip() {
 
 #[test]
 fn motion_rows_show_in_their_own_group() {
-    let row = |input: &str, stacking: &str| InputRowView {
-        input: input.into(),
-        stacking: stacking.into(),
-        editor: "\u{2014}".into(),
+    let arrow = |shift: bool, key: &str| {
+        let mut caps: Vec<String> = shift.then(|| "Shift".to_string()).into_iter().collect();
+        caps.push(key.to_string());
+        vec![caps]
     };
     for search in [false, true] {
-        let groups = InputTable::default().display_groups(search);
-        let [.., motion, window] = groups.as_slice() else {
-            panic!("{groups:?}");
-        };
-        assert_eq!(motion.heading, "MOTION");
+        let areas = InputTable::default().shortcut_areas(search, Platform::Other);
+        let live = areas.last().expect("areas");
+        assert_eq!(live.area, Area::Live);
+        let rows: Vec<_> = live
+            .rows
+            .iter()
+            .map(|r| (r.label, r.chords.clone(), r.editable))
+            .collect();
         assert_eq!(
-            motion.rows,
+            rows,
             [
-                row("\u{2190} / Shift + \u{2190}", "Jog back / Jog back (fine)"),
-                row(
-                    "\u{2192} / Shift + \u{2192}",
-                    "Jog forward / Jog forward (fine)"
+                (TextKey::ActionJogBack, arrow(false, "\u{2190}"), true),
+                (TextKey::ActionJogForward, arrow(false, "\u{2192}"), true),
+                (TextKey::ActionJogBackFine, arrow(true, "\u{2190}"), true),
+                (TextKey::ActionJogForwardFine, arrow(true, "\u{2192}"), true),
+                (
+                    TextKey::ActionStopMotion,
+                    vec![vec!["F8".to_string()]],
+                    true
                 ),
-                row("F8", "Stop motion"),
             ]
         );
-        assert_eq!(window.heading, "WINDOW");
-        assert_eq!(
-            window.rows,
-            [InputRowView {
-                input: "Esc".into(),
-                stacking: "Close panel".into(),
-                editor: "Close panel".into(),
-            }]
-        );
+        let general = area_labels(&areas, Area::General);
+        assert!(general.contains(&TextKey::ShortcutClosePanel));
+        for label in [TextKey::ActionJogBack, TextKey::ActionStopMotion] {
+            assert!(!general.contains(&label), "{label:?} is a live row");
+        }
     }
 }
 
@@ -431,16 +444,21 @@ fn overlay_action_rows_rebind_like_any_other() {
         assert_ne!(table.action(&key_o, mode), Some(toggle), "{mode:?}");
     }
     assert_eq!(table.editor_trigger(toggle), None);
-    let groups = table.display_groups(false);
-    let brush = groups.iter().find(|g| g.heading == "BRUSH").expect("BRUSH");
+    let areas = table.shortcut_areas(false, Platform::Other);
+    let editor = areas
+        .iter()
+        .find(|a| a.area == Area::Editor)
+        .expect("Editor");
+    let preview = editor
+        .rows
+        .iter()
+        .find(|r| r.label == TextKey::ActionToggleBrushPreview)
+        .unwrap_or_else(|| panic!("{editor:?}"));
     assert!(
-        brush.rows.contains(&InputRowView {
-            input: "O".into(),
-            stacking: "—".into(),
-            editor: "Brush preview".into(),
-        }),
-        "{brush:?}"
+        preview.chords.contains(&vec!["O".to_string()]),
+        "{preview:?}"
     );
+    assert!(!area_labels(&areas, Area::General).contains(&TextKey::ActionToggleOverlay));
 
     // The toggle moved onto the brush preview's key.
     let table = load(row_toml("p", Some(toggle), Some(toggle))).table;
@@ -856,6 +874,20 @@ fn bad_config_is_refused_by_name() {
                 assert_eq!(line, 7, "the line of the trigger key in the whole file");
             }
             other => panic!("expected UnknownTrigger, got {other}"),
+        }
+    }
+
+    // Two rows rebinding one default row: both are named.
+    {
+        let (_, problem) = expect_one_problem(
+            "[[bindings]]\ntrigger = \"b\"\neditor = \"toggle-brush-preview\"\n\n\
+             [[bindings]]\ntrigger = \"v\"\neditor = \"toggle-brush-preview\"\n",
+        );
+        match problem {
+            input_config::ConfigError::DuplicateTrigger {
+                line, first_line, ..
+            } => assert_eq!((line, first_line), (6, 2)),
+            other => panic!("expected DuplicateTrigger, got {other}"),
         }
     }
 
@@ -1284,14 +1316,14 @@ fn mode_actions_rebind_from_the_settings_file() {
         "other rows keep their defaults"
     );
 
-    let rows = all_rows(&editor.input_groups());
+    let rows = all_rows(&editor.shortcut_areas());
     let row = rows
         .iter()
-        .find(|row| row.input == "1")
+        .find(|row| row.chords.contains(&vec!["1".to_string()]))
         .unwrap_or_else(|| panic!("a row for key 1: {rows:?}"));
-    assert_eq!(row.editor, "Brush: Detail");
+    assert_eq!(row.label, TextKey::ActionBrushModeDetail);
     let (line, refusals) = editor.input_source();
-    assert_eq!(line, "1 shortcut changed.");
+    assert_eq!(english(&line), "1 shortcut changed.");
     assert!(refusals.is_empty());
 
     // A mode nobody defined is refused by name and line; the table stays whole.
@@ -1554,6 +1586,7 @@ fn open_function_search_key_only_in_editor_mode() {
 
     // While open, no table action fires: not the shortcut again, not a mode
     // key, not undo.
+    common::install_english_function_names(&mut editor);
     editor.function_search_edited("pi");
     let mode = brush_mode(&editor);
     for (text, mods) in [("k", CTRL), ("2", NONE), ("z", CTRL), ("p", NONE)] {
@@ -1620,24 +1653,19 @@ fn open_function_search_key_only_in_editor_mode() {
 }
 
 /// Every display row of `groups`, in display order.
-fn all_rows(groups: &[InputGroupView]) -> Vec<InputRowView> {
-    groups.iter().flat_map(|g| g.rows.iter().cloned()).collect()
-}
-
-fn headings(groups: &[InputGroupView]) -> Vec<&'static str> {
-    groups.iter().map(|g| g.heading).collect()
+fn all_rows(areas: &[ShortcutAreaView]) -> Vec<ShortcutRowView> {
+    areas.iter().flat_map(|a| a.rows.iter().cloned()).collect()
 }
 
 #[test]
 fn input_map_row_follows_search_availability() {
     let mut c = AppController::new();
-    let groups = c.input_groups();
-    assert_eq!(all_rows(&groups).len(), 16 + 5);
-    assert!(!headings(&groups).contains(&"SEARCH"));
+    let areas = c.shortcut_areas();
+    assert_eq!(all_rows(&areas).len(), 25);
     assert!(
-        all_rows(&groups)
+        all_rows(&areas)
             .iter()
-            .all(|row| row.editor != "Search tools")
+            .all(|row| row.label != TextKey::ActionOpenFunctionSearch)
     );
     assert_eq!(DEFAULT_BINDINGS[14].trigger.to_string(), "ctrl+k");
     assert_eq!(DEFAULT_BINDINGS[14].stacking, None);
@@ -1647,28 +1675,23 @@ fn input_map_row_follows_search_availability() {
     );
 
     c.set_function_bar_capacity(1);
-    let groups = c.input_groups();
-    assert_eq!(all_rows(&groups).len(), 17 + 5);
+    let areas = c.shortcut_areas();
+    assert_eq!(all_rows(&areas).len(), 26);
     assert_eq!(
-        headings(&groups),
-        [
-            "PROJECT", "VIEW", "FRAMES", "BRUSH", "HISTORY", "SEARCH", "MOTION", "WINDOW"
-        ]
+        area_labels(&areas, Area::Editor).last(),
+        Some(&TextKey::ActionOpenFunctionSearch)
     );
-    let search = &groups[5];
-    assert_eq!(
-        search.rows,
-        [InputRowView {
-            input: "Ctrl + K".into(),
-            stacking: "—".into(),
-            editor: "Search tools".into(),
-        }]
-    );
+    let search = all_rows(&areas)
+        .into_iter()
+        .find(|row| row.label == TextKey::ActionOpenFunctionSearch)
+        .expect("the search row");
+    assert_eq!(search.chords, [vec!["Ctrl", "K"]]);
+    assert!(search.editable);
 
     c.set_function_bar_capacity(focusforge_gui::function_bar::PIN_LIMIT);
-    let groups = c.input_groups();
-    assert_eq!(all_rows(&groups).len(), 16 + 5);
-    assert!(!headings(&groups).contains(&"SEARCH"));
+    let areas = c.shortcut_areas();
+    assert_eq!(all_rows(&areas).len(), 25);
+    assert!(!area_labels(&areas, Area::Editor).contains(&TextKey::ActionOpenFunctionSearch));
     assert_eq!(
         DEFAULT_BINDINGS[14].editor,
         Some(Action::OpenFunctionSearch),
@@ -1713,7 +1736,7 @@ fn open_function_search_rebind_moves_the_hint() {
     for (name, toml, needle) in [
         (
             "rebind_unknown_trigger",
-            "[input]\n\n[[input.bindings]]\ntrigger = \"ctrl+j\"\neditor = \"open-function-search\"\n",
+            "[input]\n\n[[input.bindings]]\ntrigger = \"ctrl+j\"\nstacking = \"undo\"\neditor = \"open-function-search\"\n",
             "ctrl+j",
         ),
         (
@@ -1906,12 +1929,12 @@ fn alt_is_only_the_pipette() {
     }
     assert!(DEFAULT_BINDINGS.iter().all(|b| b.trigger != alt_wheel));
 
-    let rows = all_rows(&table.display_groups(false));
-    assert_eq!(rows.len(), 16 + 5);
+    let rows = all_rows(&table.shortcut_areas(false, Platform::Other));
+    assert_eq!(rows.len(), 25);
     assert!(
-        rows.iter()
-            .all(|row| !row.input.to_lowercase().contains("alt + wheel")
-                && !row.input.to_lowercase().contains("alt+wheel")),
+        rows.iter().all(|row| row.chords.iter().all(|caps| {
+            !(caps.contains(&"Alt".to_string()) && caps.contains(&"Wheel".to_string()))
+        })),
         "no row names Alt + Wheel: {rows:?}"
     );
     assert!("overlay-opacity".parse::<Action>().is_err());
@@ -2040,18 +2063,13 @@ fn paint_drag_is_a_hidden_table_row() {
     );
     assert_eq!(table.action(&left_drag, ShellMode::Stacking), None);
 
-    let rows = all_rows(&table.display_groups(false));
-    assert_eq!(
-        rows.len(),
-        16 + 5,
-        "sixteen rebindable rows and five fixed ones"
-    );
+    let rows = all_rows(&table.shortcut_areas(false, Platform::Other));
+    assert_eq!(rows.len(), 25, "twenty table rows and five fixed ones");
     assert!(
-        rows.iter().all(
-            |row| !format!("{} {} {}", row.input, row.stacking, row.editor)
+        rows.iter()
+            .all(|row| !format!("{:?} {:?}", row.label, row.chords)
                 .to_lowercase()
-                .contains("paint")
-        ),
+                .contains("paint")),
         "the paint drag is not shown: {rows:?}"
     );
 
@@ -2120,6 +2138,7 @@ const RAW_GESTURE_CALLBACK_EXCEPTIONS: &[&str] = &[
     "images_panel.slint",
     "checkpoint_panel.slint",
     "ff_image_row.slint",
+    "ff_project_card.slint",
     "gallery.slint",
     "ff_manifest_list.slint",
     "ff_modal_panel.slint",
@@ -2184,14 +2203,15 @@ fn has_unit_literal(code: &str) -> bool {
     })
 }
 
-/// The Input map tab is layout over shared components: one component, no
-/// styling or size of its own, the table row declared once under
-/// `components/`. Neither the tab nor the row can edit a binding.
+/// The Shortcuts tab is layout over shared components: one component, no
+/// styling or size of its own, the shortcut row declared once under
+/// `components/`. Neither the tab nor the row takes keys or text; the dialog's
+/// own focus scope does, and the tab's callbacks only forward.
 #[test]
 fn input_map_tab_uses_only_shared_settings_components() {
     let ui = common::ui_dir();
     let read = |path: &PathBuf| common::strip_line_comments(&fs::read_to_string(path).unwrap());
-    let row_path = ui.join("components/ff_input_table_row.slint");
+    let row_path = ui.join("components/ff_shortcut_row.slint");
     let tab = read(&ui.join("shell/settings_modal/input_map_tab.slint"));
     let row = read(&row_path);
 
@@ -2210,7 +2230,7 @@ fn input_map_tab_uses_only_shared_settings_components() {
             "the tab imports only shared components, the theme, the geometry and the shell state: {import}"
         );
     }
-    for shared in ["FFSettingsSection {", "FFInputTableRow {"] {
+    for shared in ["FFSettingsSection {", "FFShortcutRow {"] {
         assert!(tab.contains(shared), "the tab does not draw {shared}");
     }
     // The scrolling frame fills the tab and places the scrollbar at its
@@ -2239,25 +2259,27 @@ fn input_map_tab_uses_only_shared_settings_components() {
 
     let declaring: Vec<PathBuf> = common::find_slint_files(&ui)
         .into_iter()
-        .filter(|path| declared_components(&read(path)).contains(&"FFInputTableRow"))
+        .filter(|path| declared_components(&read(path)).contains(&"FFShortcutRow"))
         .collect();
     assert_eq!(declaring, [row_path]);
 
     for (file, code) in [
         ("input_map_tab.slint", &tab),
-        ("ff_input_table_row.slint", &row),
+        ("ff_shortcut_row.slint", &row),
     ] {
-        for needle in ["TouchArea", "FocusScope", "TextInput", "LineEdit"] {
-            assert!(!code.contains(needle), "{file} is not read-only: {needle}");
+        for needle in ["FocusScope", "TextInput", "LineEdit"] {
+            assert!(
+                !code.contains(needle),
+                "{file} takes keys or text: {needle}"
+            );
         }
     }
-    for needle in ["callback", "=>"] {
-        assert!(
-            !row.contains(needle),
-            "ff_input_table_row.slint is not read-only: {needle}"
-        );
-    }
-    // The tab's only callbacks forward its scrollbar's pointer and drag.
+    assert!(
+        !tab.contains("TouchArea"),
+        "the tab has no pointer handling of its own"
+    );
+    // The tab's only callbacks forward its scrollbar's pointer and drag and
+    // the row's clicks, Apply and Cancel.
     for line in tab.lines().map(str::trim) {
         if line.contains("callback") {
             assert!(
@@ -2266,10 +2288,15 @@ fn input_map_tab_uses_only_shared_settings_components() {
             );
         }
         if line.replace("<=>", "").contains("=>") {
+            let scrollbar = (line.starts_with("pointer(") || line.starts_with("dragged("))
+                && line.contains("Shell.input-map-scrollbar-");
+            let row = ["clicked =>", "applied =>", "cancelled =>"]
+                .iter()
+                .any(|handler| line.starts_with(handler))
+                && line.contains("Shell.shortcut-");
             assert!(
-                (line.starts_with("pointer(") || line.starts_with("dragged("))
-                    && line.contains("Shell.input-map-scrollbar-"),
-                "input_map_tab.slint handles something other than the scrollbar: {line}"
+                scrollbar || row,
+                "input_map_tab.slint handles something other than the scrollbar or the rows: {line}"
             );
         }
     }
@@ -2333,90 +2360,132 @@ fn input_modules_are_slint_free() {
     }
 }
 
-/// A row joins the group of the action it carries, by its stacking column
-/// first, else its editor column, else OTHER (last); the trigger's place in
-/// the table does not decide.
+/// A row sits in the area its action belongs to: both modes the same action
+/// → General, one mode → that mode's block, different actions → one row in each;
+/// a table row with no action is not listed. The trigger's place in the table
+/// does not decide; rows keep table order inside a block.
 #[test]
 fn display_rows_group_by_action() {
-    let place = |table: &InputTable, input: &str| -> (&'static str, usize) {
-        let groups = table.display_groups(false);
-        for g in &groups {
-            if let Some(i) = g.rows.iter().position(|r| r.input == input) {
-                return (g.heading, i);
+    let place = |table: &InputTable, label: TextKey| -> (Area, usize) {
+        let areas = table.shortcut_areas(false, Platform::Other);
+        for a in &areas {
+            if let Some(i) = a.rows.iter().position(|r| r.label == label) {
+                return (a.area, i);
             }
         }
-        panic!("no row {input}: {groups:?}");
+        panic!("no row {label:?}: {areas:?}");
     };
     let shipped = InputTable::default();
-    assert_eq!(place(&shipped, "Wheel"), ("VIEW", 0));
-    assert_eq!(place(&shipped, "Shift + Wheel"), ("VIEW", 1));
-    assert_eq!(place(&shipped, "O"), ("VIEW", 3), "after the pan drags");
-    assert_eq!(place(&shipped, "Shift + O"), ("VIEW", 4));
-    assert_eq!(place(&shipped, "Ctrl + Wheel"), ("FRAMES", 0));
     assert_eq!(
-        place(&shipped, "Ctrl + Z / Ctrl + Shift + Z"),
-        ("HISTORY", 0)
+        place(&shipped, TextKey::ActionZoomAtCursor),
+        (Area::General, 5),
+        "after the fixed rows"
     );
-    assert!(!headings(&shipped.display_groups(false)).contains(&"OTHER"));
+    assert_eq!(
+        place(&shipped, TextKey::ActionStepSourceFrame),
+        (Area::General, 6)
+    );
+    assert_eq!(
+        place(&shipped, TextKey::ActionToggleOverlay),
+        (Area::General, 9)
+    );
+    assert_eq!(
+        place(&shipped, TextKey::ActionCycleOverlayMode),
+        (Area::General, 10)
+    );
+    assert_eq!(
+        place(&shipped, TextKey::ActionPanHorizontal),
+        (Area::Stacking, 0)
+    );
+    assert_eq!(place(&shipped, TextKey::ActionBrushSize), (Area::Editor, 0));
+    assert_eq!(place(&shipped, TextKey::ActionUndo), (Area::Editor, 1));
+    assert_eq!(place(&shipped, TextKey::ActionStopMotion), (Area::Live, 4));
 
     let mut rebound = InputTable::default();
     rebound.bindings[0].stacking = Some(Action::Undo);
-    assert_eq!(place(&rebound, "Wheel"), ("HISTORY", 0), "stacking decides");
     assert_eq!(
-        place(&rebound, "Ctrl + Z / Ctrl + Shift + Z"),
-        ("HISTORY", 1),
-        "rows keep table order inside a group"
+        place(&rebound, TextKey::ActionUndo),
+        (Area::Stacking, 0),
+        "table order"
+    );
+    assert_eq!(
+        place(&rebound, TextKey::ActionZoomAtCursor),
+        (Area::Editor, 0),
+        "split by mode"
+    );
+    assert_eq!(
+        place(&rebound, TextKey::ActionPanHorizontal),
+        (Area::Stacking, 1)
     );
 
     let mut editor_only = InputTable::default();
     editor_only.bindings[2].stacking = None;
+    let areas = editor_only.shortcut_areas(false, Platform::Other);
+    assert!(
+        areas.iter().all(|a| a.area != Area::Stacking),
+        "no stacking row, no stacking block"
+    );
     assert_eq!(
-        place(&editor_only, "Shift + Wheel"),
-        ("BRUSH", 0),
-        "with no stacking action the editor action decides"
+        place(&editor_only, TextKey::ActionBrushSize),
+        (Area::Editor, 0)
     );
 
     let mut unbound = InputTable::default();
     unbound.bindings[1].stacking = None;
     unbound.bindings[1].editor = None;
-    let groups = unbound.display_groups(false);
-    let last = groups.last().expect("groups");
-    assert_eq!(last.heading, "OTHER");
+    let areas = unbound.shortcut_areas(false, Platform::Other);
+    assert!(
+        !all_rows(&areas)
+            .iter()
+            .any(|r| r.label == TextKey::ActionStepSourceFrame)
+    );
     assert_eq!(
-        last.rows,
-        [InputRowView {
-            input: "Ctrl + Wheel".into(),
-            stacking: "—".into(),
-            editor: "—".into(),
-        }]
+        all_rows(&areas).len(),
+        24,
+        "a row with no action is not listed"
     );
 }
 
-/// The five shortcuts no `[input]` table can rebind lead and close the list
-/// with the same action in both columns, and never enter the table.
+/// The five shortcuts no `[input]` table can rebind lead General, read-only,
+/// and never enter the table.
 #[test]
 fn fixed_shortcuts_listed_not_rebindable() {
-    let fixed = |input: &str, action: &str| InputRowView {
-        input: input.into(),
-        stacking: action.into(),
-        editor: action.into(),
-    };
     let table = InputTable::default();
-    let groups = table.display_groups(false);
-    let first = groups.first().expect("groups");
-    assert_eq!(first.heading, "PROJECT");
+    let areas = table.shortcut_areas(false, Platform::Other);
+    let general = areas.first().expect("areas");
+    assert_eq!(general.area, Area::General);
+    let fixed: Vec<_> = general
+        .rows
+        .iter()
+        .take(5)
+        .map(|r| (r.label, r.chords.clone(), r.editable, r.binding))
+        .collect();
+    let chord = |caps: &[&str]| vec![caps.iter().map(|c| c.to_string()).collect::<Vec<_>>()];
     assert_eq!(
-        first.rows,
+        fixed,
         [
-            fixed("Ctrl + N", "New project"),
-            fixed("Ctrl + O", "Open project"),
-            fixed("Ctrl + S", "Save project"),
-            fixed("Ctrl + W", "Close project"),
+            (
+                TextKey::ShortcutNewProject,
+                chord(&["Ctrl", "N"]),
+                false,
+                None
+            ),
+            (
+                TextKey::ShortcutOpenProject,
+                chord(&["Ctrl", "O"]),
+                false,
+                None
+            ),
+            (TextKey::SaveProject, chord(&["Ctrl", "S"]), false, None),
+            (
+                TextKey::ShortcutCloseProject,
+                chord(&["Ctrl", "W"]),
+                false,
+                None
+            ),
+            (TextKey::ShortcutClosePanel, chord(&["Esc"]), false, None),
         ]
     );
-    let last = groups.last().expect("groups");
-    assert_eq!(last.heading, "WINDOW");
-    assert_eq!(last.rows, [fixed("Esc", "Close panel")]);
 
     for b in &table.bindings {
         let trigger = b.trigger.to_string();
@@ -2446,4 +2515,679 @@ fn fixed_shortcuts_listed_not_rebindable() {
         InputTable::default(),
         "the built-in table stays"
     );
+}
+
+// ---------------------------------------------------------------------
+// The shortcut view: area blocks and platform key names.
+// ---------------------------------------------------------------------
+
+fn key_binding(
+    key: char,
+    mods: Modifiers,
+    stacking: Option<Action>,
+    editor: Option<Action>,
+) -> Binding {
+    Binding {
+        trigger: Trigger::Key { key, mods },
+        stacking,
+        editor,
+    }
+}
+
+/// The areas an action of `binding` must sit in, written from the rule
+/// rather than from the view code.
+fn expected_areas(binding: &Binding) -> Vec<(Area, Action)> {
+    use Action::*;
+    let live = |a: Action| {
+        matches!(
+            a,
+            JogBack | JogForward | JogBackFine | JogForwardFine | StopMotion
+        )
+    };
+    match (binding.stacking, binding.editor) {
+        (Some(s), Some(e)) if s == e && live(s) => vec![(Area::Live, s)],
+        (Some(s), Some(e)) if s == e => vec![(Area::General, s)],
+        (s, e) => [(Area::Stacking, s), (Area::Editor, e)]
+            .into_iter()
+            .filter_map(|(area, a)| a.map(|a| (if live(a) { Area::Live } else { area }, a)))
+            .collect(),
+    }
+}
+
+fn area_labels(areas: &[ShortcutAreaView], area: Area) -> Vec<TextKey> {
+    areas
+        .iter()
+        .filter(|a| a.area == area)
+        .flat_map(|a| a.rows.iter().map(|r| r.label))
+        .collect()
+}
+
+#[test]
+fn shortcuts_rows_group_by_area() {
+    let defaults = InputTable::default();
+
+    // The shipped table, literally.
+    let areas = defaults.shortcut_areas(false, Platform::Other);
+    assert_eq!(
+        areas.iter().map(|a| a.heading).collect::<Vec<_>>(),
+        [
+            TextKey::ShortcutAreaGeneral,
+            TextKey::ShortcutAreaStacking,
+            TextKey::ShortcutAreaEditor,
+            TextKey::ShortcutAreaLive,
+        ]
+    );
+    assert_eq!(
+        area_labels(&areas, Area::General),
+        [
+            TextKey::ShortcutNewProject,
+            TextKey::ShortcutOpenProject,
+            TextKey::SaveProject,
+            TextKey::ShortcutCloseProject,
+            TextKey::ShortcutClosePanel,
+            TextKey::ActionZoomAtCursor,
+            TextKey::ActionStepSourceFrame,
+            TextKey::ActionPan,
+            TextKey::ActionPickSourceUnderPointer,
+            TextKey::ActionToggleOverlay,
+            TextKey::ActionCycleOverlayMode,
+        ]
+    );
+    assert_eq!(
+        area_labels(&areas, Area::Stacking),
+        [TextKey::ActionPanHorizontal]
+    );
+    assert_eq!(
+        area_labels(&areas, Area::Editor),
+        [
+            TextKey::ActionBrushSize,
+            TextKey::ActionUndo,
+            TextKey::ActionRedo,
+            TextKey::ActionBrushModeNormal,
+            TextKey::ActionBrushModeLighten,
+            TextKey::ActionBrushModeDarken,
+            TextKey::ActionBrushModeDetail,
+            TextKey::ActionToggleBrushPreview,
+        ]
+    );
+    assert_eq!(
+        area_labels(&areas, Area::Live),
+        [
+            TextKey::ActionJogBack,
+            TextKey::ActionJogForward,
+            TextKey::ActionJogBackFine,
+            TextKey::ActionJogForwardFine,
+            TextKey::ActionStopMotion
+        ]
+    );
+    let with_search = defaults.shortcut_areas(true, Platform::Other);
+    assert_eq!(
+        area_labels(&with_search, Area::Editor).last(),
+        Some(&TextKey::ActionOpenFunctionSearch)
+    );
+
+    let row = |area: Area, label: TextKey| {
+        areas
+            .iter()
+            .filter(|a| a.area == area)
+            .flat_map(|a| a.rows.iter())
+            .find(|r| r.label == label)
+            .unwrap_or_else(|| panic!("no {label:?} row in {area:?}"))
+            .clone()
+    };
+    let pan = row(Area::General, TextKey::ActionPan);
+    assert_eq!(pan.chords, [vec!["Middle Drag"], vec!["Space", "Drag"]]);
+    assert!(
+        !pan.editable && pan.binding.is_none(),
+        "two gestures, read-only"
+    );
+    let new = row(Area::General, TextKey::ShortcutNewProject);
+    assert_eq!(new.chords, [vec!["Ctrl", "N"]]);
+    assert!(
+        !new.editable && new.binding.is_none(),
+        "fixed rows stay read-only"
+    );
+    let size = row(Area::Editor, TextKey::ActionBrushSize);
+    assert!(
+        !size.editable && size.binding == Some(2),
+        "a wheel row is not editable"
+    );
+    let preview = row(Area::Editor, TextKey::ActionToggleBrushPreview);
+    assert!(preview.editable && preview.binding == Some(13));
+    assert!(row(Area::General, TextKey::ActionToggleOverlay).editable);
+
+    // Tables the rule must hold for: rebound key, a row with different actions
+    // per mode, and a key given to a second action of its mode.
+    let mut rebound = defaults.clone();
+    rebound.bindings[13].trigger = Trigger::Key {
+        key: 'b',
+        mods: NONE,
+    };
+    let mut split = defaults.clone();
+    split.bindings[20] = key_binding(
+        'o',
+        NONE,
+        Some(Action::ToggleOverlay),
+        Some(Action::BrushSoftness),
+    );
+    let mut doubled = defaults.clone();
+    doubled
+        .bindings
+        .push(key_binding('u', NONE, None, Some(Action::Undo)));
+    for (name, table) in [
+        ("defaults", &defaults),
+        ("rebound", &rebound),
+        ("split", &split),
+        ("doubled", &doubled),
+    ] {
+        for search in [false, true] {
+            let areas = table.shortcut_areas(search, Platform::Other);
+            let mut seen = Vec::new();
+            for block in &areas {
+                assert!(
+                    !block.rows.is_empty(),
+                    "{name}: empty {:?} block",
+                    block.area
+                );
+                for r in &block.rows {
+                    let key = (block.area, r.label);
+                    assert!(!seen.contains(&key), "{name}/{search}: {key:?} twice");
+                    seen.push(key);
+                    let keyboard = r
+                        .binding
+                        .is_some_and(|i| matches!(table.bindings[i].trigger, Trigger::Key { .. }));
+                    assert_eq!(r.editable, keyboard, "{name}: {:?}", r.label);
+                }
+            }
+            let order = [Area::General, Area::Stacking, Area::Editor, Area::Live];
+            let positions: Vec<usize> = areas
+                .iter()
+                .map(|a| order.iter().position(|o| *o == a.area).unwrap())
+                .collect();
+            assert!(positions.is_sorted(), "{name}: areas out of order");
+            for (i, b) in table.bindings.iter().enumerate() {
+                let hidden = matches!(b.trigger, Trigger::Drag { button: Button::Left, mods } if mods == NONE)
+                    || (!search && b.editor == Some(Action::OpenFunctionSearch));
+                for (area, action) in expected_areas(b) {
+                    let found = areas
+                        .iter()
+                        .filter(|a| a.area == area)
+                        .flat_map(|a| a.rows.iter())
+                        .any(|r| r.label == action.label());
+                    assert_eq!(
+                        found, !hidden,
+                        "{name}/{search}: binding {i} {action:?} in {area:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    let areas = rebound.shortcut_areas(false, Platform::Other);
+    let preview = areas
+        .iter()
+        .flat_map(|a| a.rows.iter())
+        .find(|r| r.label == TextKey::ActionToggleBrushPreview)
+        .unwrap();
+    assert_eq!(preview.chords, [vec!["B"]]);
+    assert!(preview.editable);
+
+    let areas = split.shortcut_areas(false, Platform::Other);
+    assert!(!area_labels(&areas, Area::General).contains(&TextKey::ActionToggleOverlay));
+    assert_eq!(
+        area_labels(&areas, Area::Stacking),
+        [TextKey::ActionPanHorizontal, TextKey::ActionToggleOverlay]
+    );
+    assert!(area_labels(&areas, Area::Editor).contains(&TextKey::ActionBrushSoftness));
+
+    // A second key on one action joins that row's chords and makes it read-only.
+    let areas = doubled.shortcut_areas(false, Platform::Other);
+    let undo = areas
+        .iter()
+        .flat_map(|a| a.rows.iter())
+        .find(|r| r.label == TextKey::ActionUndo)
+        .unwrap();
+    assert_eq!(undo.chords, [vec!["Ctrl", "Z"], vec!["U"]]);
+    assert!(!undo.editable);
+}
+
+#[test]
+fn key_caps_use_mac_names_on_macos() {
+    let triggers: Vec<Trigger> = DEFAULT_BINDINGS
+        .iter()
+        .map(|b| b.trigger)
+        .chain(FIXED_SHORTCUTS.iter().map(|&(t, _)| t))
+        .chain(["ctrl+shift+alt+q", "space+left-drag", "shift+wheel"].map(|s| s.parse().unwrap()))
+        .collect();
+    let is_mac_modifier = |cap: &str| ["\u{2318}", "\u{2325}", "\u{21E7}"].contains(&cap);
+    for trigger in &triggers {
+        let mac = key_caps_on(trigger, Platform::Mac);
+        let other = key_caps_on(trigger, Platform::Other);
+        assert_eq!(mac.len(), other.len(), "{trigger}");
+        assert!(
+            !other.iter().any(|c| is_mac_modifier(c)),
+            "{trigger}: {other:?}"
+        );
+        assert!(
+            !mac.iter()
+                .any(|c| ["Ctrl", "Alt", "Shift"].contains(&c.as_str())),
+            "{trigger}: {mac:?}"
+        );
+        let plain = |caps: &[String]| -> Vec<String> {
+            caps.iter()
+                .filter(|c| !is_mac_modifier(c) && !["Ctrl", "Alt", "Shift"].contains(&c.as_str()))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            plain(&mac),
+            plain(&other),
+            "{trigger}: the non-modifier caps"
+        );
+    }
+
+    let q: Trigger = "ctrl+shift+alt+q".parse().unwrap();
+    assert_eq!(
+        key_caps_on(&q, Platform::Other),
+        ["Ctrl", "Shift", "Alt", "Q"]
+    );
+    assert_eq!(
+        key_caps_on(&q, Platform::Mac),
+        ["\u{2325}", "\u{21E7}", "\u{2318}", "Q"]
+    );
+    assert_eq!(
+        q.to_string(),
+        "ctrl+shift+alt+q",
+        "the file spelling is the same on every platform"
+    );
+    let click: Trigger = "alt+left-click".parse().unwrap();
+    assert_eq!(key_caps_on(&click, Platform::Mac), ["\u{2325}", "Click"]);
+
+    let rows = |platform| {
+        InputTable::default()
+            .shortcut_areas(true, platform)
+            .into_iter()
+            .flat_map(|a| a.rows)
+            .map(|r| (r.label, r.chords))
+            .collect::<Vec<_>>()
+    };
+    let mac = rows(Platform::Mac);
+    let find = |label: TextKey| mac.iter().find(|(l, _)| *l == label).unwrap().1.clone();
+    assert_eq!(find(TextKey::ActionUndo), [vec!["\u{2318}", "Z"]]);
+    assert_eq!(
+        find(TextKey::ActionRedo),
+        [vec!["\u{21E7}", "\u{2318}", "Z"]]
+    );
+    assert_eq!(find(TextKey::ShortcutNewProject), [vec!["\u{2318}", "N"]]);
+    assert_eq!(
+        find(TextKey::ActionPickSourceUnderPointer),
+        [vec!["\u{2325}", "Click"]]
+    );
+    assert_eq!(find(TextKey::ShortcutClosePanel), [vec!["Esc"]]);
+    let other = rows(Platform::Other);
+    assert_eq!(mac.len(), other.len());
+    assert!(
+        mac.iter().zip(&other).all(|(m, o)| m.0 == o.0),
+        "same rows, same order"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Rebinding in the window.
+// ---------------------------------------------------------------------
+
+const SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..Modifiers::NONE
+};
+
+/// A controller in `mode` with Settings open on the Shortcuts tab and
+/// `dir` as its config directory.
+fn shortcuts_open(mode: ShellMode, dir: &Path) -> AppController {
+    let mut controller = AppController::new_with_mode_for_test(mode);
+    controller.install_recent(vec![], dir.to_path_buf());
+    controller.open_settings();
+    controller.select_settings_section(SettingsSection::InputMap);
+    controller
+}
+
+fn row_binding(controller: &AppController, label: TextKey) -> usize {
+    controller
+        .shortcut_areas()
+        .iter()
+        .flat_map(|a| a.rows.iter())
+        .find(|r| r.label == label)
+        .and_then(|r| r.binding)
+        .unwrap_or_else(|| panic!("no single-binding row {label:?}"))
+}
+
+fn row_caps(controller: &AppController, label: TextKey) -> Vec<Vec<String>> {
+    controller
+        .shortcut_areas()
+        .iter()
+        .flat_map(|a| a.rows.iter())
+        .find(|r| r.label == label)
+        .unwrap_or_else(|| panic!("no row {label:?}"))
+        .chords
+        .clone()
+}
+
+fn settings_bytes(dir: &Path) -> Option<Vec<u8>> {
+    fs::read(dir.join("settings.toml")).ok()
+}
+
+#[test]
+fn rebinding_a_key_applies_and_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = shortcuts_open(ShellMode::Editor, dir.path());
+    let events = common::record_events(&mut editor);
+
+    let preview = row_binding(&editor, TextKey::ActionToggleBrushPreview);
+    assert!(editor.start_listening(preview));
+    assert!(editor.shortcut_key("b", NONE));
+    assert_eq!(editor.shortcut_listening(), None);
+    assert_eq!(
+        editor.shortcut_pending(),
+        Some((preview, vec!["B".to_string()]))
+    );
+    assert_eq!(
+        row_caps(&editor, TextKey::ActionToggleBrushPreview),
+        [["P"]],
+        "a pending key changes nothing"
+    );
+    assert_eq!(settings_bytes(dir.path()), None, "nor saves anything");
+    assert!(editor.apply_shortcut());
+    assert_eq!(editor.shortcut_pending(), None);
+    assert_eq!(editor.shortcut_notice(), None);
+    assert_eq!(
+        row_caps(&editor, TextKey::ActionToggleBrushPreview),
+        [["B"]]
+    );
+
+    let overlay = row_binding(&editor, TextKey::ActionToggleOverlay);
+    assert!(editor.start_listening(overlay));
+    assert!(
+        editor.shortcut_key("V", SHIFT),
+        "Slint reports the shifted letter"
+    );
+    assert!(editor.apply_shortcut());
+    assert_eq!(
+        row_caps(&editor, TextKey::ActionToggleOverlay),
+        [["Shift", "V"]]
+    );
+    assert_eq!(english(&editor.input_source().0), "2 shortcuts changed.");
+
+    editor.close_settings();
+    events.lock().unwrap().clear();
+    editor.key(true, "p", NONE);
+    editor.key(true, "o", NONE);
+    assert_eq!(fired(&events), [], "the old keys fire nothing");
+    editor.key(true, "b", NONE);
+    editor.key(true, "V", SHIFT);
+    assert_eq!(
+        fired(&events),
+        [Action::ToggleBrushPreview, Action::ToggleOverlay]
+    );
+
+    let loaded = input_config::load(dir.path());
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    match &loaded.provenance {
+        input_config::Provenance::File { overridden, .. } => assert_eq!(*overridden, 2),
+        other => panic!("expected a file, got {other:?}"),
+    }
+    let mut restarted = AppController::new();
+    restarted.install_input_table(loaded.table.clone());
+    assert_eq!(restarted.shortcut_areas(), editor.shortcut_areas());
+
+    // The General row fires in the other mode as well.
+    let events = common::record_events(&mut restarted);
+    restarted.key(true, "V", SHIFT);
+    restarted.key(true, "o", NONE);
+    restarted.key(true, "b", NONE);
+    assert_eq!(fired(&events), [Action::ToggleOverlay]);
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn control_shortcuts_follow_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = shortcuts_open(ShellMode::Editor, dir.path());
+    assert_eq!(editor.action_key_caps(Action::Undo), ["Ctrl", "Z"]);
+    assert_eq!(editor.action_key_caps(Action::JogBack), ["\u{2190}"]);
+
+    let mut table = InputTable::default();
+    table.bindings.retain(|b| b.editor != Some(Action::Redo));
+    let mut unbound = AppController::new();
+    unbound.install_input_table(table);
+    assert!(unbound.action_key_caps(Action::Redo).is_empty());
+
+    let undo = row_binding(&editor, TextKey::ActionUndo);
+    assert!(editor.start_listening(undo));
+    assert!(editor.shortcut_key("y", CTRL));
+    assert!(editor.apply_shortcut());
+    assert_eq!(editor.action_key_caps(Action::Undo), ["Ctrl", "Y"]);
+}
+
+#[test]
+fn rebinding_to_a_taken_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = shortcuts_open(ShellMode::Editor, dir.path());
+    let undo = row_binding(&c, TextKey::ActionUndo);
+    let preview = row_binding(&c, TextKey::ActionToggleBrushPreview);
+    let view = c.shortcut_areas();
+    let no_file_yet = settings_bytes(dir.path());
+
+    let refused = |c: &mut AppController, binding, text: &str, mods, expected: ShortcutNotice| {
+        assert!(c.start_listening(binding));
+        assert!(c.shortcut_key(text, mods));
+        c.apply_shortcut();
+        assert_eq!(
+            c.shortcut_listening(),
+            None,
+            "{text:?}: a refusal ends listening"
+        );
+        assert_eq!(c.shortcut_pending(), None, "{text:?}: nor stays pending");
+        assert_eq!(
+            c.shortcut_notice(),
+            Some((binding, &expected)),
+            "{text:?}: a refusal leaves its reason"
+        );
+    };
+    let taken = |caps: &[&str], holder| ShortcutNotice::Taken {
+        caps: caps.iter().map(|c| c.to_string()).collect(),
+        holder,
+    };
+    let other = |key| ShortcutNotice::Refused(Text::new(key));
+    let search = taken(&["Ctrl", "K"], TextKey::ActionOpenFunctionSearch);
+    refused(&mut c, undo, "k", CTRL, search);
+    let new_project = taken(&["Ctrl", "N"], TextKey::ShortcutNewProject);
+    refused(&mut c, undo, "n", CTRL, new_project);
+    let brush_preview = taken(&["P"], TextKey::ActionToggleBrushPreview);
+    refused(&mut c, undo, "p", NONE, brush_preview);
+    let space = other(TextKey::ShortcutSpaceRefused);
+    refused(&mut c, preview, " ", NONE, space);
+    let no_cap = other(TextKey::ShortcutKeyRefused);
+    refused(&mut c, preview, "\u{F704}", NONE, no_cap);
+
+    assert_eq!(c.shortcut_areas(), view, "nothing changed in the table");
+    assert_eq!(settings_bytes(dir.path()), no_file_yet, "nor in the file");
+
+    // Starting again clears the reason.
+    assert!(c.start_listening(preview));
+    assert_eq!(c.shortcut_notice(), None);
+
+    // `arrow-left` is held only in stacking; Brush preview is editor-only.
+    assert!(c.shortcut_key("\u{F702}", NONE));
+    assert!(c.apply_shortcut());
+    assert_eq!(c.shortcut_notice(), None);
+    assert_eq!(
+        row_caps(&c, TextKey::ActionToggleBrushPreview),
+        [["\u{2190}"]]
+    );
+    assert_eq!(row_caps(&c, TextKey::ActionJogBack), [["\u{2190}"]]);
+
+    let loaded = input_config::load(dir.path());
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    let mut restarted = AppController::new();
+    restarted.install_input_table(loaded.table);
+    assert_eq!(restarted.shortcut_areas(), c.shortcut_areas());
+    c.close_settings();
+    let events = common::record_events(&mut c);
+    c.key(true, "\u{F702}", NONE);
+    assert_eq!(fired(&events), [Action::ToggleBrushPreview]);
+    let mut stacking = AppController::new();
+    stacking.install_input_table(restarted_table(dir.path()));
+    let events = common::record_events(&mut stacking);
+    stacking.key(true, "\u{F702}", NONE);
+    assert_eq!(fired(&events), [Action::JogBack]);
+}
+
+fn restarted_table(dir: &Path) -> InputTable {
+    input_config::load(dir).table
+}
+
+/// A key given up by one row and taken by another loads back onto the right
+/// rows, whichever of the two is written first.
+#[test]
+fn rebinding_onto_a_freed_default_key_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = shortcuts_open(ShellMode::Editor, dir.path());
+    for (label, key, mods) in [
+        (TextKey::ActionToggleOverlay, "V", SHIFT),
+        (TextKey::ActionToggleBrushPreview, "o", NONE),
+    ] {
+        let row = row_binding(&editor, label);
+        assert!(editor.start_listening(row));
+        assert!(editor.shortcut_key(key, mods));
+        assert!(editor.apply_shortcut());
+        assert_eq!(editor.shortcut_notice(), None, "{label:?}");
+    }
+    let loaded = input_config::load(dir.path());
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    let mut restarted = AppController::new();
+    restarted.install_input_table(loaded.table);
+    assert_eq!(restarted.shortcut_areas(), editor.shortcut_areas());
+}
+
+#[test]
+fn rebinding_with_an_unwritable_config_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("settings.toml")).unwrap();
+    let mut c = shortcuts_open(ShellMode::Editor, dir.path());
+    let before = c.shortcut_areas();
+    let preview = row_binding(&c, TextKey::ActionToggleBrushPreview);
+    assert!(c.start_listening(preview));
+    assert!(c.shortcut_key("b", NONE));
+    assert!(c.apply_shortcut());
+    let (row, notice) = c.shortcut_notice().expect("the failure is reported");
+    assert_eq!(row, preview);
+    let ShortcutNotice::Refused(text) = notice else {
+        panic!("{notice:?}");
+    };
+    assert_eq!(text.key, TextKey::ShortcutsNotSaved);
+    let message = english(text);
+    assert!(
+        message.contains("could not be saved")
+            && message.contains(&dir.path().join("settings.toml").display().to_string()),
+        "{message}"
+    );
+    assert_eq!(c.shortcut_areas(), before);
+    assert_eq!(c.shortcut_listening(), None);
+
+    let mut bare = AppController::new_with_mode_for_test(ShellMode::Editor);
+    bare.open_settings();
+    let before = bare.shortcut_areas();
+    assert!(bare.start_listening(preview));
+    assert!(bare.shortcut_key("b", NONE));
+    assert!(bare.apply_shortcut());
+    let no_folder = ShortcutNotice::Refused(Text::new(TextKey::ShortcutNoSettingsFolder));
+    assert_eq!(bare.shortcut_notice(), Some((preview, &no_folder)));
+    assert_eq!(bare.shortcut_areas(), before);
+    assert_eq!(
+        english(&bare.input_source().0),
+        "Default shortcuts.",
+        "the line does not claim a change"
+    );
+}
+
+#[test]
+fn listening_row_swallows_keys_and_esc_cancels() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = shortcuts_open(ShellMode::Editor, dir.path());
+    let events = common::record_events(&mut c);
+    let undo = row_binding(&c, TextKey::ActionUndo);
+    let wheel = 0;
+    assert!(!c.start_listening(wheel), "a gesture row cannot listen");
+    assert!(!c.start_listening(usize::MAX));
+    assert!(
+        !c.shortcut_key("b", NONE),
+        "not listening: the key is not taken"
+    );
+
+    assert!(c.start_listening(undo));
+    for modifier_only in ["\u{10}", "\u{11}", "\u{12}", "\u{16}", "\u{17}", "\u{18}"] {
+        assert!(c.shortcut_key(modifier_only, SHIFT));
+        assert_eq!(c.shortcut_listening(), Some(undo), "{modifier_only:?}");
+    }
+    assert_eq!(c.shortcut_notice(), None);
+
+    // A key that belongs to a table row is taken, not fired.
+    assert!(c.shortcut_key("p", NONE));
+    assert!(c.apply_shortcut());
+    assert_eq!(fired(&events), []);
+    assert!(matches!(
+        c.shortcut_notice(),
+        Some((
+            _,
+            ShortcutNotice::Taken {
+                holder: TextKey::ActionToggleBrushPreview,
+                ..
+            }
+        ))
+    ));
+
+    // Esc ends listening and leaves Settings open.
+    assert!(c.start_listening(undo));
+    assert!(c.shortcut_key("\u{1b}", NONE));
+    assert_eq!(c.shortcut_listening(), None);
+    assert_eq!(c.shortcut_notice(), None);
+    assert!(c.settings_open());
+    assert_eq!(settings_bytes(dir.path()), None);
+
+    // A pressed key waits for Apply; Esc, Cancel, another row, closing and a
+    // section change drop it.
+    assert!(!c.apply_shortcut(), "nothing pending");
+    assert!(c.start_listening(undo));
+    assert!(c.shortcut_key("g", NONE));
+    assert!(c.shortcut_key("\u{1b}", NONE), "Esc is taken while pending");
+    assert_eq!(c.shortcut_pending(), None);
+    assert!(c.settings_open());
+
+    assert!(c.start_listening(undo));
+    assert!(c.shortcut_key("g", NONE));
+    assert!(c.shortcut_key("h", NONE), "a second key replaces the first");
+    assert_eq!(c.shortcut_pending(), Some((undo, vec!["H".to_string()])));
+    c.cancel_listening();
+    assert_eq!(c.shortcut_pending(), None, "Cancel drops it");
+    assert!(!c.apply_shortcut());
+    assert_eq!(settings_bytes(dir.path()), None);
+
+    let overlay = row_binding(&c, TextKey::ActionToggleOverlay);
+    assert!(c.start_listening(undo));
+    assert!(c.shortcut_key("g", NONE));
+    assert!(c.start_listening(overlay));
+    assert_eq!(c.shortcut_pending(), None, "another row drops it");
+
+    assert!(c.shortcut_key("g", NONE));
+    c.close_settings();
+    assert_eq!(c.shortcut_pending(), None, "closing drops it");
+    c.open_settings();
+    assert!(c.start_listening(undo));
+    c.select_settings_section(SettingsSection::Appearance);
+    assert_eq!(c.shortcut_listening(), None, "a section change cancels");
+    c.select_settings_section(SettingsSection::InputMap);
+    assert!(c.start_listening(undo));
+    assert!(c.shortcut_key("g", NONE));
+    c.select_settings_section(SettingsSection::Appearance);
+    assert_eq!(c.shortcut_pending(), None, "a section change drops it");
 }

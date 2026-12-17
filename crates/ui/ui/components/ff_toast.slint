@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The one in-app notice: a 300 x 84 card over the canvas with a kind stripe,
-// icon, title, a link whose text is the `link-label` property and a close
-// control. A closed toast fades out on `Theme.motion-slow` and takes no input
-// from the first frame of the exit.
+// The one in-app notice, a card with an optional action button. Closed, it
+// fades out and takes no input from the first frame of the exit.
 
 import { Theme } from "../theme.slint";
+import { ShellGeometry } from "../geometry.slint";
 import { FFAppear } from "ff_appear.slint";
-import { FFHeading } from "ff_heading.slint";
+import { FFButton } from "ff_button.slint";
+import { FFFocusOutline } from "ff_focus_outline.slint";
 import { FFIconButton } from "ff_icon_button.slint";
 import { FFNotificationGlyph } from "ff_notification_glyph.slint";
 import { FFRowText } from "ff_row_text.slint";
@@ -17,89 +17,116 @@ export component FFToast inherits FFAppear {
     // "info" | "warning" | "failure" | "crash".
     in property <string> kind: "info";
     in property <string> title: "";
-    in property <string> link-label: "Open notification";
+    in property <string> context: "";
+    // "" for a toast without a button; otherwise "working-folder" | "folder"
+    // | "download" | "diagnostics".
+    in property <string> action: "";
     // Drawn without the pointer or the keyboard being there, as `FFField`'s
     // own `hovered` and `focused` are.
     in property <bool> hovered: false;
     in property <bool> focused: false;
-    out property <bool> has-hover: card.has-hover || close.has-hover;
-    out property <bool> has-focus: key.has-focus;
+    out property <bool> has-hover: card.has-hover || close.has-hover || action-button.has-hover;
+    out property <bool> has-focus: key.has-focus || action-button.has-focus;
     // The pointer or the keyboard is on the toast.
     out property <bool> held: root.has-hover || root.has-focus;
     callback dismissed();
-    callback link-activated();
+    // The card itself was clicked, or activated from the keyboard.
+    callback activated(bool /* by keyboard */);
+    callback action-activated();
+    // How far a title that does not wrap, the elided context or the button
+    // exceeds its place in the card; 0 when they fit.
+    @testable out property <length> text-overflow: max(0px,
+        title-text.wrap == TextWrap.no-wrap ? title-text.preferred-width - title-text.width : 0px,
+        context-text.preferred-width - context-text.width,
+        root.action != "" ? action-button.x + action-button.width - (root.width - Theme.space-3) : 0px);
 
-    property <bool> ringed: root.focused || key.has-focus;
+    property <bool> lit: root.hovered || root.has-hover;
+    // What the title needs beyond one line.
+    property <length> title-extra: title-text.height - 18px;
 
     shown: root.toast-open;
     fade-out: true;
     slow: true;
-    width: 300px;
-    height: 84px;
-    background: root.hovered || root.has-hover ? Theme.surface-overlay : Theme.surface-raised;
+    width: 320px;
+    height: (root.action != "" ? 98px : 60px) + root.title-extra;
+    background: root.lit ? Theme.surface-overlay : Theme.surface-raised;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.border-strong;
     accessible-role: button;
     accessible-label: root.title;
-    accessible-action-default => { root.link-activated(); }
+    accessible-action-default => { root.activated(true); }
 
     key := FocusScope {
         enabled: root.toast-open;
         focus-on-click: false;
         KeyBinding {
             keys: @keys(Return);
-            activated => { root.link-activated(); }
+            activated => { root.activated(true); }
         }
     }
 
     card := TouchArea {
-        clicked => { root.link-activated(); }
+        clicked => { root.activated(false); }
     }
 
-    Rectangle {
-        x: root.ringed ? 1px : 0px;
-        y: root.ringed ? 1px : 0px;
-        width: 3px;
-        height: parent.height - 2 * self.y;
-        background: glyph.tone;
-    }
-
-    glyph := FFNotificationGlyph {
+    FFNotificationGlyph {
         x: Theme.space-3;
         y: Theme.space-3;
         kind: root.kind;
     }
 
-    FFHeading {
+    title-text := FFRowText {
         x: 38px;
-        y: Theme.space-2;
+        y: Theme.space-3;
         width: close.x - self.x - Theme.space-2;
-        height: 20px;
-        size: "body";
+        height: max(18px, self.preferred-height);
         text: root.title;
+        wrap: word-wrap;
+    }
+
+    context-text := FFRowText {
+        x: 38px;
+        y: 30px + root.title-extra;
+        width: close.x - self.x - Theme.space-2;
+        height: 18px;
+        text: root.context;
+        caption: true;
         overflow: elide;
     }
 
-    FFRowText {
+    action-button := FFButton {
         x: 38px;
-        y: 34px;
-        height: 20px;
-        text: root.link-label;
-        accent: true;
+        y: 58px + root.title-extra;
+        width: self.preferred-width;
+        visible: root.action != "";
+        focusable: root.toast-open && root.action != "";
+        kind: root.lit ? "on-overlay" : "default";
+        medium-label: true;
+        text: root.action == "folder" ? @tr("Notification row, button" => "Change folder")
+            : root.action == "download" ? @tr("Notification toast, link" => "Open download page")
+            : root.action == "diagnostics" ? @tr("Notification row, button" => "Diagnostics")
+            : @tr("Notification row, button" => "Change working folder");
+        tooltip: root.action == "folder" ? @tr("Notification row, folder tooltip" => "Go to Settings to pick another folder")
+            : root.action == "download" ? @tr("Notification toast, download tooltip" => "Open the download page in the browser")
+            : root.action == "diagnostics" ? @tr("Notification row, diagnostics tooltip" => "Go to Settings to make a support file")
+            : @tr("Notification row, working folder tooltip" => "Go to Settings to pick another working folder");
+        clicked => { root.action-activated(); }
     }
 
     close := FFIconButton {
         x: parent.width - self.width - Theme.space-2;
-        y: Theme.space-1 + 2px;
+        y: Theme.space-2;
         icon: @image-url("../../../../assets/icons/x.svg");
-        pad: Theme.space-1;
-        quiet: true;
-        accessible-label: "Dismiss notification";
+        glyph-size: Theme.icon-sm;
+        pad: (ShellGeometry.button-height - self.glyph-size) / 2;
+        round: true;
+        name: @tr("Notification toast, close button" => "Dismiss notification");
+        tooltip: self.name;
         triggered => { root.dismissed(); }
     }
 
-    if root.ringed: Rectangle {
-        width: 100%;
-        height: 100%;
-        border-width: 1px;
-        border-color: Theme.accent-default;
+    if root.focused || key.has-focus: FFFocusOutline {
+        radius: Theme.radius-card;
     }
 }

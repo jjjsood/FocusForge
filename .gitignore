@@ -11,3 +11,4 @@ crates/*/.scratch/
 *.code-workspace
 /.locks/
 /book/
+/book-i18n/

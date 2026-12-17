@@ -116,11 +116,15 @@ pub(crate) fn build_pipeline(
 }
 
 /// The workgroup counts of a 1-D kernel over `invocations` invocations:
-/// `ceil(invocations / 64)` on x alone. A count past the device's
-/// `max_compute_workgroups_per_dimension` fails validation, so every tile
-/// entry point refuses one first (`crate::budget::dispatch_limit_shortfall`).
+/// `ceil(invocations / 64)` workgroups folded into rows of 65,535, the least
+/// `max_compute_workgroups_per_dimension` any device offers, so no `u32` count
+/// needs more than 1,025 rows. The kernel recovers its flat index with the
+/// prelude's `linear_index` and returns past its count. Above 4,294,901,760
+/// invocations the trailing ones' index wraps `u32`; a storage binding never
+/// holds that many.
 pub(crate) fn linear_groups(invocations: u32) -> [u32; 3] {
-    [invocations.div_ceil(64), 1, 1]
+    let groups = invocations.div_ceil(64);
+    [groups.min(65_535), groups.div_ceil(65_535), 1]
 }
 
 /// The workgroup counts of a kernel with an 8 x 8 workgroup indexing
@@ -205,4 +209,44 @@ pub(crate) fn upload_params(
     queue.write_buffer(&buffer, 0, bytes);
     record_timing(TimingCounter::UploadBytes, bytes.len() as u64);
     buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linear_groups;
+
+    /// One full row of invocations: 65,535 workgroups of 64.
+    const ROW: u64 = 65_535 * 64;
+
+    #[test]
+    fn linear_groups_fold() {
+        let counts = [
+            0,
+            1,
+            63,
+            64,
+            65_535 * 64,
+            65_535 * 64 + 1,
+            3344 * 3344 * 3,
+            u32::MAX,
+        ];
+        for n in counts {
+            let [x, y, z] = linear_groups(n);
+            assert_eq!(z, 1, "count {n}: z");
+            assert!(x <= 65_535 && y <= 65_535, "count {n}: {x} x {y} groups");
+            // Every row is x workgroups wide, so flat indices run 0..launched
+            // without a gap or a repeat.
+            let launched = u64::from(x) * u64::from(y) * 64;
+            assert!(launched >= u64::from(n), "count {n}: launches {launched}");
+            assert!(
+                launched - u64::from(n) < ROW,
+                "count {n}: {} idle invocations",
+                launched - u64::from(n)
+            );
+        }
+        assert_eq!(linear_groups(65_535 * 64), [65_535, 1, 1]);
+        assert_eq!(linear_groups(65_535 * 64 + 1), [65_535, 2, 1]);
+        assert_eq!(linear_groups(0)[0], 0, "no work launches nothing");
+        assert_eq!(linear_groups(u32::MAX), [65_535, 1_025, 1]);
+    }
 }

@@ -79,11 +79,15 @@ across it.
 ### How to repair it
 
 1. Fuse again with another fusion method and compare at 100 %. The
-   **Algorithm** picker in the dock's **FUSE** settings offers **Details**,
+   **Method** menu in the dock's **Fuse** settings offers **Details**,
    **Soft transitions** and **Focus map**; see
    [Stacking settings](../guide/stacking.md). Which one is best depends on
    the scene, so try more than one on a stack that shows halos.
-2. Retouch what remains: in the editor, choose the frame that shows the area
+2. For a dark ring or bright rim around the subject, switch
+   [**Range projection**](../guide/stacking.md#range-projection) on and fuse
+   again. For patches in smooth areas with no detail, raise
+   [**Smooth featureless areas**](../guide/stacking.md#smooth-featureless-areas).
+3. Retouch what remains: in the editor, choose the frame that shows the area
    the way it should look and paint it in with the brush. For a halo that is
    a frame in which the background beside the edge looks clean; for a near
    object with a far edge drawn across it, the frame in which the near object
@@ -94,7 +98,7 @@ across it.
 
 ![Two crops of the same window side by side: the antenna and the rim of the head. Left: the sharp upper part of the antenna is offset to the right of a soft copy of itself and no longer meets its lower part. Right: the antenna runs in one piece across the rim.](../assets/manual/failure-images/motion.jpg)
 
-*Simulated camera movement: frames 03 to 07 moved 20 pixels sideways and 12 vertically against frames 00 to 02. Left: fused with alignment off. Right: fused with alignment on (**Mode** set to **Translation only**), which puts the frames back in register.*
+*Simulated camera movement: frames 03 to 07 moved 20 pixels sideways and 12 vertically against frames 00 to 02. Left: fused with alignment off. Right: fused with alignment on (**Corrects** set to **Shift only**), which puts the frames back in register.*
 
 ### What you see
 
@@ -132,18 +136,19 @@ series or calm moments. All of this is covered in
   window asks **Keep this fused result?**, naming the frames that "could not
   be aligned". Look at the result before you choose **Keep** or **Discard**.
   See [Alignment](../guide/alignment.md).
-- If a frame does not register, open **More...** in the **ALIGN** settings
-  and set **Mode** to **Translation only**, which corrects shifts but not rotation or scale and
+- If a frame does not register, open **More** in the **Align** settings
+  and set **Corrects** to **Shift only**, which corrects shifts but not rotation or scale and
   copes better with frames that hold little detail. In the example above, the
-  default **Rotation + Scale** could not register frame 02 onto frame 03,
-  because most of that small window is plain blur; **Translation only** could.
+  default **Shift, rotation and scale** could not register frame 02 onto frame 03,
+  because most of that small window is plain blur; **Shift only** could.
 - **Subject movement:** alignment cannot help, because it moves whole frames
   and the rest of the scene did not move. Instead:
   1. Find the frames in which the subject moved: select them one after the
      other in the [Images panel](../guide/images-panel.md) and compare them
      in the frame pane beside the **Composite** pane.
-  2. **Exclude** them in the [Images panel](../guide/images-panel.md) and fuse
-     again. An excluded frame stays in the list and can be included again.
+  2. Leave them out with the eye button in the
+     [Images panel](../guide/images-panel.md) and fuse again. An excluded frame
+     stays in the list and can be included again.
   3. Repair what is left with the brush, painting the area from one frame in
      which it is sharp. See [Retouching](../guide/retouch.md).
 - If the movement spans the frames that hold a part of the subject sharp,
@@ -183,9 +188,9 @@ overlap, and check the series for missed frames before you pack up. See
 
 ### How to repair it
 
-- If the frames exist but were left out, put them back: **Include** an
-  excluded frame in the [Images panel](../guide/images-panel.md) (or add the
-  missing files) and fuse again.
+- If the frames exist but were left out, put them back: click the crossed-out
+  eye on an excluded frame in the [Images panel](../guide/images-panel.md) (or
+  add the missing files) and fuse again.
 - If the frames were never taken, no setting or retouch can recover the
   detail; retouching can only paint from frames you have. Shoot the missing
   range again, ideally the whole series.

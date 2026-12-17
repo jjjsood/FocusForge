@@ -5,7 +5,9 @@
 
 import { Theme } from "../theme.slint";
 import { ShellGeometry } from "../geometry.slint";
+import { FFFocusOutline } from "ff_focus_outline.slint";
 import { FFPressRipple } from "ff_press_ripple.slint";
+import { FFTooltip } from "ff_tooltip.slint";
 
 export component FFPinButton inherits Rectangle {
     in property <bool> pinned: false;
@@ -13,6 +15,12 @@ export component FFPinButton inherits Rectangle {
     in property <bool> enabled: true;
     // Drawn focused without the keyboard being there.
     in property <bool> focused: false;
+    property <string> label: !root.enabled
+        ? @tr("Function pin, button" => "Bar is full")
+        : root.pinned ? @tr("Function pin, button" => "Unpin from bar")
+        : @tr("Function pin, button" => "Pin to bar");
+    // Shown after the pointer rests on the control; empty shows nothing.
+    in property <string> tooltip: root.label;
     out property <bool> has-focus: key.has-focus;
     out property <bool> has-hover: area.has-hover;
     callback toggled();
@@ -25,13 +33,13 @@ export component FFPinButton inherits Rectangle {
     forward-focus: key;
     width: ShellGeometry.search-pin-button;
     height: ShellGeometry.search-pin-button;
-    border-radius: Theme.radius-sm;
+    border-radius: Theme.radius-small;
     background: !root.enabled ? transparent
         : root.pinned ? Theme.accent-subtle
         : area.has-hover ? Theme.surface-hover
         : transparent;
     accessible-role: button;
-    accessible-label: !root.enabled ? "Bar is full" : root.pinned ? "Unpin from bar" : "Pin to bar";
+    accessible-label: root.label;
     accessible-enabled: root.enabled;
     accessible-checkable: true;
     accessible-checked: root.pinned;
@@ -54,7 +62,7 @@ export component FFPinButton inherits Rectangle {
         pressed-x: area.pressed-x;
         pressed-y: area.pressed-y;
         enabled: root.enabled;
-        radius: Theme.radius-sm;
+        radius: Theme.radius-small;
     }
 
     // Lucide `pin`: the needle, then the head.
@@ -76,12 +84,8 @@ export component FFPinButton inherits Rectangle {
         transform-rotation: 45deg;
     }
 
-    if root.focused || key.has-focus: Rectangle {
-        width: 100%;
-        height: 100%;
-        border-width: 1px;
-        border-color: Theme.accent-default;
-        border-radius: Theme.radius-sm;
+    if root.focused || key.has-focus: FFFocusOutline {
+        radius: Theme.radius-small;
     }
 
     area := TouchArea {
@@ -91,5 +95,9 @@ export component FFPinButton inherits Rectangle {
             ripple.click();
             root.toggled();
         }
+    }
+
+    if root.tooltip != "": Tooltip {
+        FFTooltip { text: root.tooltip; }
     }
 }

@@ -9,7 +9,7 @@
 use crate::common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -20,13 +20,13 @@ use focusforge_core::algorithm::{
     StackAlgorithm, TileCtx, TileOutput, TileReader,
 };
 use focusforge_core::align::warp::WarpedTile;
-use focusforge_core::align::{AlignError, FailurePolicy, Transform};
+use focusforge_core::align::{AlignError, FailurePolicy, Transform, TransformSlots};
 use focusforge_core::defect_mask::DefectMask;
 use focusforge_core::defect_repair::{DEMOSAIC_REACH, DefectReport, DefectSettings};
 use focusforge_core::display::{PreviewCost, PreviewKind, PreviewKinds, StagePreview};
 use focusforge_core::equalize::{EqualizeSettings, UNIT_GAIN};
 use focusforge_core::fuse::laplacian::Laplacian;
-use focusforge_core::gpu::{BackendInfo, TileBackend};
+use focusforge_core::gpu::{AlignBackend, BackendInfo, FuseMethod, RunRate, TileBackend};
 use focusforge_core::io::{FrameDesc, FrameReader, TiffHeader, TiffSpec, TiffWriter};
 use focusforge_core::job::{
     AlignIdentity, ControlState, FrameFingerprint, JobControl, JobProgress, JobStage,
@@ -34,13 +34,16 @@ use focusforge_core::job::{
 };
 use focusforge_core::params::{ParamDesc, ParamValue, ParamValues, Provenance};
 use focusforge_core::pipeline::{
-    self, AlignRequest, FreeSpaceProbe, FuseOutcome, FuseOutput, FuseProduct, FuseReport,
-    FuseRequest, PipelineError, PrepareSource, RunStage, StageObserver, VolumeShortfall,
-    VolumeSpace,
+    self, ALIGN_RERUN_NOTICE, AlignRequest, FreeSpaceProbe, FuseOutcome, FuseOutput, FuseProduct,
+    FuseReport, FuseRequest, PipelineError, PrepareSource, RunStage, StageObserver,
+    VolumeShortfall, VolumeSpace,
 };
 use focusforge_core::project::{self, Project};
 use focusforge_core::registry;
-use focusforge_core::tile::{Rect, SampleFormat, Tile, TileError};
+use focusforge_core::test_algorithms::Renamed;
+use focusforge_core::tile::{
+    Rect, SampleFormat, Tile, TileError, TilePlan, TileSchedulerOptions, TileSizeSource,
+};
 use focusforge_core::zmap::ZMapReader;
 
 fn mantis_frames(count: usize) -> Vec<PathBuf> {
@@ -249,6 +252,7 @@ fn tiff_run_refuses_when_run_space_is_short() {
         assert_eq!(
             shortfalls.as_slice(),
             [VolumeShortfall {
+                dirs: vec![request.scratch_root.clone(), root.clone()],
                 path: root,
                 needed,
                 free
@@ -283,13 +287,26 @@ fn run_space_is_summed_per_volume() {
     };
     let (scratch_term, output_term) = (term(&root), term(&out_dir));
     assert!(scratch_term > 0 && output_term > 0);
+    for shortfall in &split {
+        let want = if shortfall.path == root {
+            vec![request.scratch_root.clone()]
+        } else {
+            vec![out_dir.clone()]
+        };
+        assert_eq!(
+            shortfall.dirs, want,
+            "each volume lists only its own directory"
+        );
+    }
 
     // One volume: the single shortfall carries the sum, at the first path.
-    let (mut request, root, _) = split_request("space_volumes", "project.ffp");
+    let (mut request, root, out_dir) = split_request("space_volumes", "project.ffp");
+    let scratch_dir = request.scratch_root.clone();
     let one = refusal(&mut request, recording_probe(|_| volume("only", 0)).0);
     assert_eq!(
         one,
         [VolumeShortfall {
+            dirs: vec![scratch_dir.clone(), out_dir.clone()],
             path: root,
             needed: scratch_term + output_term,
             free: 0
@@ -302,6 +319,7 @@ fn run_space_is_summed_per_volume() {
     assert_eq!(
         only_output,
         [VolumeShortfall {
+            dirs: vec![out_dir.clone()],
             path: out_dir,
             needed: output_term,
             free: 0
@@ -398,12 +416,45 @@ fn check_free_space_sums_destinations_per_volume_for_any_caller() {
     };
     assert_eq!(short.len(), 1, "{short:?}");
     assert_eq!((short[0].needed, short[0].free), (15, 14));
+    assert_eq!(
+        short[0].dirs,
+        [first.clone(), second.clone()],
+        "both destinations summed on the volume are listed"
+    );
     assert_eq!(asked.lock().expect("probe log").len(), 2);
 
     let (probe, _) = recording_probe(|_| volume("one", 15));
     pipeline::check_free_space(Some(&probe), &destinations).expect("15 bytes fit 15 free");
     pipeline::check_free_space(None, &[(dir.as_path(), 1)])
         .expect("the system answers for one byte");
+}
+
+#[test]
+fn free_space_measures_nearest_existing_ancestor() {
+    let dir = scratch("free-space-ancestor");
+    let missing = dir.join("not/yet/there");
+    let (probe, asked) = recording_probe(|_| volume("one", 123));
+    for target in [dir.as_path(), missing.as_path()] {
+        assert_eq!(
+            pipeline::free_space(Some(&probe), target).expect("the probe answers"),
+            123,
+            "{target:?}"
+        );
+    }
+    let asked = asked.lock().expect("probe log");
+    assert_eq!(
+        *asked,
+        [dir.clone(), dir.clone()],
+        "a missing folder is measured where its nearest existing ancestor lives"
+    );
+
+    let failing = recording_probe(|_| Err(std::io::ErrorKind::PermissionDenied.into())).0;
+    let error = pipeline::free_space(Some(&failing), &missing).expect_err("the probe refuses");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(
+        pipeline::free_space(None, &missing).is_ok(),
+        "the system answers for a missing folder too"
+    );
 }
 
 #[test]
@@ -1769,6 +1820,10 @@ struct CappedBackend {
     cap: u32,
     shortfall: Option<String>,
     asked: Mutex<Vec<(u32, u32)>>,
+    /// The settings of every shortfall query, in call order.
+    budget_params: Mutex<Vec<FuseMethod>>,
+    /// The settings of every fuse call, in call order.
+    fuse_params: Mutex<Vec<FuseMethod>>,
     /// Reports the device as lost, so every tile finishes on the host.
     lost: bool,
 }
@@ -1783,7 +1838,7 @@ impl TileBackend for CappedBackend {
         }
     }
 
-    fn max_tile_size(&self, _samples_per_pixel: u32) -> u32 {
+    fn max_tile_size(&self, _samples_per_pixel: u32, _method: FuseMethod) -> u32 {
         self.cap
     }
 
@@ -1796,11 +1851,12 @@ impl TileBackend for CappedBackend {
         width: u32,
         height: u32,
         _samples_per_pixel: u32,
-        _levels: u32,
+        method: FuseMethod,
         _transforms: &[Transform],
         _sample_format: SampleFormat,
     ) -> Option<String> {
         self.asked.lock().unwrap().push((width, height));
+        self.budget_params.lock().unwrap().push(method);
         self.shortfall.clone()
     }
 
@@ -1820,11 +1876,16 @@ impl TileBackend for CappedBackend {
         &self,
         reader: &dyn TileReader,
         _frame: (u32, u32),
-        transforms: &[Transform],
+        transforms: &TransformSlots,
         rect: Rect,
+        _cone: Rect,
         samples_per_pixel: u32,
-        levels: u32,
+        method: FuseMethod,
     ) -> Result<TileOutput, AlgorithmError> {
+        self.fuse_params.lock().unwrap().push(method);
+        let FuseMethod::Laplacian { levels, .. } = method else {
+            panic!("the stub fuses Laplacian tiles only");
+        };
         assert!(
             self.shortfall.is_none(),
             "a backend that reports a shortfall must never fuse"
@@ -1837,8 +1898,12 @@ impl TileBackend for CappedBackend {
             self.cap
         );
         let mut tiles = Vec::with_capacity(transforms.len());
-        for (i, t) in transforms.iter().enumerate() {
-            assert_eq!(*t, Transform::identity(), "no alignment runs here");
+        for i in 0..transforms.len() {
+            assert_eq!(
+                transforms.wait(i)?,
+                Transform::identity(),
+                "no alignment runs here"
+            );
             let mut samples = vec![0u16; (rect.width * rect.height * samples_per_pixel) as usize];
             reader.read(ReadReq::plain(i, rect), ReadBuf::U16(&mut samples))?;
             tiles.push(Tile {
@@ -1859,8 +1924,120 @@ fn leaked_backend(cap: u32, shortfall: Option<&str>) -> &'static CappedBackend {
         cap,
         shortfall: shortfall.map(str::to_string),
         asked: Mutex::new(Vec::new()),
+        budget_params: Mutex::new(Vec::new()),
+        fuse_params: Mutex::new(Vec::new()),
         lost: false,
     }))
+}
+
+/// A host-fusion backend that takes a device claim of `5 GiB` per run and
+/// notes how many claims are live while it fuses.
+struct ClaimingBackend {
+    inner: CappedBackend,
+    live: Arc<AtomicUsize>,
+    seen_while_fusing: AtomicUsize,
+    asked_in_flight: Mutex<Vec<usize>>,
+}
+
+struct ClaimGuard(Arc<AtomicUsize>);
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl TileBackend for ClaimingBackend {
+    fn info(&self) -> BackendInfo {
+        self.inner.info()
+    }
+
+    fn claim_device_budget(
+        &self,
+        _width: u32,
+        _height: u32,
+        _samples_per_pixel: u32,
+        _method: FuseMethod,
+        _transforms: &[Transform],
+        _sample_format: SampleFormat,
+        tiles_in_flight: usize,
+    ) -> Option<focusforge_core::gpu::DeviceClaim> {
+        self.asked_in_flight.lock().unwrap().push(tiles_in_flight);
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Some(focusforge_core::gpu::DeviceClaim::new(
+            5 << 30,
+            Provenance::Host,
+            Box::new(ClaimGuard(self.live.clone())),
+        ))
+    }
+
+    fn warp_tile(
+        &self,
+        reader: &dyn TileReader,
+        frame_index: usize,
+        frame: (u32, u32),
+        samples_per_pixel: u32,
+        dst: Rect,
+        transform: &Transform,
+    ) -> Result<WarpedTile, AlignError> {
+        self.inner.warp_tile(
+            reader,
+            frame_index,
+            frame,
+            samples_per_pixel,
+            dst,
+            transform,
+        )
+    }
+
+    fn warp_fuse_tile(
+        &self,
+        reader: &dyn TileReader,
+        frame: (u32, u32),
+        transforms: &TransformSlots,
+        rect: Rect,
+        _cone: Rect,
+        samples_per_pixel: u32,
+        method: FuseMethod,
+    ) -> Result<TileOutput, AlgorithmError> {
+        self.seen_while_fusing
+            .fetch_max(self.live.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.inner.warp_fuse_tile(
+            reader,
+            frame,
+            transforms,
+            rect,
+            rect,
+            samples_per_pixel,
+            method,
+        )
+    }
+}
+
+#[test]
+fn a_run_holds_the_backends_device_claim_while_it_fuses_and_reports_its_budget() {
+    let backend: &'static ClaimingBackend = Box::leak(Box::new(ClaimingBackend {
+        inner: CappedBackend {
+            cap: u32::MAX,
+            shortfall: None,
+            asked: Mutex::new(Vec::new()),
+            budget_params: Mutex::new(Vec::new()),
+            fuse_params: Mutex::new(Vec::new()),
+            lost: false,
+        },
+        live: Arc::new(AtomicUsize::new(0)),
+        seen_while_fusing: AtomicUsize::new(0),
+        asked_in_flight: Mutex::new(Vec::new()),
+    }));
+    let run = held_run("device_claim", 256, 2, Some(backend)).expect("the run completes");
+    assert!(run.report.device_tiles > 0, "the backend fused");
+    assert_eq!(run.report.device_budget, Some((5 << 30, Provenance::Host)));
+    assert_eq!(
+        *backend.asked_in_flight.lock().unwrap(),
+        [run.report.in_flight_limit]
+    );
+    assert_eq!(backend.seen_while_fusing.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.live.load(Ordering::SeqCst), 0, "the claim dropped");
 }
 
 fn capped_backend(cap: u32) -> &'static dyn TileBackend {
@@ -2112,10 +2289,79 @@ fn resume_keeps_the_recorded_tile_size_when_the_derived_one_differs() {
 }
 
 #[test]
+fn stated_tile_size_above_the_device_cap_is_reported() {
+    let notice = "tile size 448 px is larger than the 256 px the GPU accepts at this frame; \
+                  using 256 px";
+    let run = |label: &str, tile_size: u32, backend: &'static dyn TileBackend| {
+        let observer = NoticeObserver::default();
+        let run = held_run_observed(label, tile_size, 3, Some(backend), &observer)
+            .expect("a capped run completes");
+        let notices = observer.notices.into_inner().unwrap();
+        (run.report.tile_size, run.report.tile_size_source, notices)
+    };
+
+    assert_eq!(
+        run("notice_448", 448, capped_backend(256)),
+        (256, TileSizeSource::DeviceCap, vec![notice.to_string()])
+    );
+    assert_eq!(
+        run("notice_256", 256, capped_backend(256)),
+        (256, TileSizeSource::Stated, vec![])
+    );
+
+    // A 64 px frame clamps the read rect below the cap: nothing is lowered.
+    let mut explicit = ParamValues::new();
+    explicit.insert("levels".to_string(), ParamValue::Int(3));
+    let mut request = base_request("notice_clamped", mantis_64_frames(3), explicit);
+    request.output = FuseOutput::Hold(scratch("notice_clamped_hold"));
+    request.backend = Some(capped_backend(256));
+    let observer = NoticeObserver::default();
+    let FuseOutcome::Completed(report) =
+        focusforge_core::pipeline::run(&request, &observer, JobControl::new(), None)
+            .expect("a frame-clamped run completes")
+    else {
+        panic!("expected a completed run");
+    };
+    assert_eq!(report.tile_size_source, TileSizeSource::Stated);
+    assert!(observer.notices.into_inner().unwrap().is_empty());
+
+    // A recorded size above the cap is reported, not dropped without a word.
+    let mut explicit = ParamValues::new();
+    explicit.insert("levels".to_string(), ParamValue::Int(3));
+    let mut request = base_request("notice_resumed", mantis_frames(3), explicit);
+    request.output = FuseOutput::Hold(scratch("notice_resumed_hold"));
+    request.max_host_memory = Some(1);
+    request.poll = Duration::from_millis(1);
+    let control = JobControl::new();
+    let outcome = focusforge_core::pipeline::run(
+        &request,
+        &CancelAfterFirstUnit(Arc::clone(&control)),
+        control,
+        None,
+    )
+    .expect("a cancel is not an error");
+    assert!(matches!(outcome, FuseOutcome::Cancelled { .. }));
+    request.tile_size = None;
+    request.resume = true;
+    request.backend = Some(capped_backend(256));
+    let observer = NoticeObserver::default();
+    let outcome = focusforge_core::pipeline::run(&request, &observer, JobControl::new(), None);
+    assert!(
+        outcome.is_err_and(|err| err.to_string().contains("tile_size")),
+        "the 448 px record cannot resume at 256 px"
+    );
+    assert_eq!(
+        *observer.notices.lock().unwrap(),
+        std::slice::from_ref(&notice.to_string())
+    );
+}
+
+#[test]
 fn a_backend_cap_lowers_the_planned_tile_size() {
     let capped =
         held_run("cap_256_backend", 448, 3, Some(capped_backend(256))).expect("a capped run");
     assert_eq!(capped.report.tile_size, 256);
+    assert_eq!(capped.report.tile_size_source, TileSizeSource::DeviceCap);
 
     let plain = held_run("cap_256_plain", 256, 3, None).expect("a backend-free run at 256");
     assert_eq!(plain.report.tile_size, 256);
@@ -2133,6 +2379,331 @@ fn a_backend_cap_lowers_the_planned_tile_size() {
         capped.zmap == plain.zmap,
         "the capped run must write the Z-Map a backend-free run at 256 writes"
     );
+}
+
+/// A backend that only answers the planner: it reports `tiles` held on its
+/// device and never fuses.
+struct PlanningBackend {
+    tiles: Option<usize>,
+    /// Whether it reports the tiles of a warped run as bound by host-side work.
+    keeps_workers: bool,
+    asked: Mutex<Vec<FuseMethod>>,
+}
+
+impl TileBackend for PlanningBackend {
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
+            name: "planning-stub".into(),
+            backend: "planning-stub".into(),
+            driver: "planning-stub".into(),
+            driver_info: "planning-stub".into(),
+        }
+    }
+
+    fn device_tiles_in_flight(
+        &self,
+        _width: u32,
+        _height: u32,
+        _samples_per_pixel: u32,
+        method: FuseMethod,
+        _transforms: &[Transform],
+        _sample_format: SampleFormat,
+    ) -> Option<usize> {
+        self.asked.lock().unwrap().push(method);
+        self.tiles
+    }
+
+    fn derived_tiles_keep_host_workers(
+        &self,
+        _method: FuseMethod,
+        transforms: &[Transform],
+    ) -> bool {
+        self.keeps_workers && !transforms.is_empty()
+    }
+
+    fn warp_tile(
+        &self,
+        _reader: &dyn TileReader,
+        _frame_index: usize,
+        _frame: (u32, u32),
+        _samples_per_pixel: u32,
+        _dst: Rect,
+        _transform: &Transform,
+    ) -> Result<WarpedTile, AlignError> {
+        unimplemented!("the planner never warps")
+    }
+
+    fn warp_fuse_tile(
+        &self,
+        _reader: &dyn TileReader,
+        _frame: (u32, u32),
+        _transforms: &TransformSlots,
+        _rect: Rect,
+        _cone: Rect,
+        _samples_per_pixel: u32,
+        _method: FuseMethod,
+    ) -> Result<TileOutput, AlgorithmError> {
+        unimplemented!("the planner never fuses")
+    }
+}
+
+fn planning_backend(tiles: Option<usize>) -> PlanningBackend {
+    PlanningBackend {
+        tiles,
+        keeps_workers: false,
+        asked: Mutex::new(Vec::new()),
+    }
+}
+
+/// A reader of 16-bit frames the planner sizes tiles for and never reads.
+struct UnreadFrames;
+
+impl TileReader for UnreadFrames {
+    fn read_plain(&self, _: usize, _: Rect, _: &mut [u16]) -> Result<(), AlgorithmError> {
+        unimplemented!("the planner never reads")
+    }
+}
+
+/// A backend reporting the tiles its device holds plans from that device's
+/// rule, not the host's: where the host budget leaves room for one tile in
+/// flight, the host rule takes a larger tile than the device rule, which wants
+/// two host tiles. A backend that reports nothing plans from the host rule.
+#[test]
+fn a_device_reporting_its_tiles_plans_from_the_device_rule() {
+    let mut explicit = ParamValues::new();
+    explicit.insert("levels".to_string(), ParamValue::Int(3));
+    let support = registry::find_stack("laplacian")
+        .expect("laplacian must be registered")
+        .tile_support(&explicit);
+    let frame = (2048, 2048);
+    let default = support.default_tile_size();
+    let options = |budget: u64| {
+        let mut options = TileSchedulerOptions::explicit_budget(".scratch", budget);
+        options.apply_support(support);
+        options
+    };
+    let plan = |budget: u64, tiles: Option<usize>| {
+        pipeline::plan_tile_size(
+            &options(budget),
+            None,
+            &UnreadFrames,
+            frame,
+            3,
+            false,
+            Some((
+                &planning_backend(tiles),
+                FuseMethod::Laplacian {
+                    levels: 3,
+                    range_projection: None,
+                },
+            )),
+        )
+    };
+
+    // One host tile in flight at the default size, so two never fit at any
+    // size the device rule considers; the host rule takes the largest tile
+    // whose single copy fits.
+    let tight = 2 * options(0).tile_bytes(&UnreadFrames, frame, 3) - 1;
+    let device = plan(tight, Some(2));
+    let host = plan(tight, None);
+    assert_eq!(
+        (device.size, device.source),
+        (default, TileSizeSource::DeviceBudget)
+    );
+    assert_eq!(
+        (host.size, host.source),
+        (704, TileSizeSource::ThreadBudget)
+    );
+    assert_ne!(device.size, host.size);
+
+    // A roomy budget: the largest size that still plans four tiles, whatever
+    // the host's thread count.
+    let roomy = plan(1 << 40, Some(2));
+    assert_eq!(
+        (roomy.size, roomy.source),
+        (2048, TileSizeSource::DeviceBudget)
+    );
+}
+
+/// A backend that reports its warped tiles as host-bound plans them at the
+/// largest grid size whose tile concurrency, `min(device tiles, planned tiles,
+/// host threads)`, is no lower than at the default size, still from the device
+/// rule; an unaligned run, a stated size and a backend that reports nothing
+/// plan what they planned before.
+#[test]
+fn keeping_host_workers_lowers_only_the_derived_size_of_a_warped_run() {
+    let mut explicit = ParamValues::new();
+    explicit.insert("levels".to_string(), ParamValue::Int(3));
+    let support = registry::find_stack("laplacian")
+        .expect("laplacian must be registered")
+        .tile_support(&explicit);
+    let frame = (4096, 4096);
+    let mut options = TileSchedulerOptions::explicit_budget(".scratch", 1 << 40);
+    options.apply_support(support);
+    let backend = |keeps_workers| PlanningBackend {
+        keeps_workers,
+        ..planning_backend(Some(8))
+    };
+    let plan = |keeps_workers: bool, stated: Option<u32>, aligned: bool| {
+        pipeline::plan_tile_size(
+            &options,
+            stated,
+            &UnreadFrames,
+            frame,
+            3,
+            aligned,
+            Some((
+                &backend(keeps_workers),
+                FuseMethod::Laplacian {
+                    levels: 3,
+                    range_projection: None,
+                },
+            )),
+        )
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let tiles =
+        |size: u32| TilePlan::new(frame.0, frame.1, size, support).map_or(0, |plan| plan.len());
+    let concurrency = |size: u32| tiles(size).min(8).min(threads);
+    let default = support.default_tile_size();
+    // The planner's grid steps by 64 px from the default.
+    let expected = (default + 64..=4160)
+        .step_by(64)
+        .filter(|&size| tiles(size) >= 4 && concurrency(size) >= concurrency(default))
+        .last()
+        .unwrap_or(default);
+
+    let open = plan(false, None, true);
+    assert_eq!(
+        (open.size, open.source, tiles(open.size)),
+        (4096, TileSizeSource::DeviceBudget, 4),
+        "the plan without the hook"
+    );
+    let kept = plan(true, None, true);
+    assert_eq!(
+        (kept.size, kept.source),
+        (expected, TileSizeSource::DeviceBudget),
+        "{threads} host threads"
+    );
+    assert!(concurrency(kept.size) >= concurrency(default));
+    if threads > 4 {
+        assert!(kept.size < open.size, "{threads} host threads");
+    } else {
+        assert_eq!(
+            kept, open,
+            "{threads} host threads keep it at the open plan"
+        );
+    }
+    assert_eq!(
+        plan(true, None, false),
+        plan(false, None, false),
+        "an unwarped run keeps no workers"
+    );
+    assert_eq!(
+        plan(true, Some(2048), true),
+        pipeline::PlannedTileSize {
+            size: 2048,
+            source: TileSizeSource::Stated
+        },
+        "a stated size is the user's"
+    );
+}
+
+/// The planner hands the device the method the run fuses with, resolved values
+/// included, and reports the device rule; with no backend it plans from the
+/// host's threads.
+#[test]
+fn the_planner_asks_the_device_about_the_run_method() {
+    let mut weighted = ParamValues::new();
+    weighted.insert("radius".to_string(), ParamValue::Int(5));
+    weighted.insert("weight-exponent".to_string(), ParamValue::Float(2.5));
+    let mut laplacian = ParamValues::new();
+    laplacian.insert("levels".to_string(), ParamValue::Int(3));
+    let mut depth_map = ParamValues::new();
+    depth_map.insert("score-radius".to_string(), ParamValue::Int(3));
+    depth_map.insert("smoothing-radius".to_string(), ParamValue::Int(11));
+
+    let cases = [
+        (
+            "weighted-average",
+            weighted,
+            FuseMethod::WeightedAverage {
+                radius: 5,
+                exponent: 2.5,
+            },
+        ),
+        (
+            "laplacian",
+            laplacian,
+            FuseMethod::Laplacian {
+                levels: 3,
+                range_projection: None,
+            },
+        ),
+        (
+            "depth-map",
+            depth_map,
+            FuseMethod::DepthMap {
+                score_radius: 3,
+                smoothing_radius: 11,
+            },
+        ),
+    ];
+    for (id, values, expected) in cases {
+        let algorithm = registry::find_stack(id).expect("the algorithm is registered");
+        let method = algorithm
+            .device_method(&values)
+            .expect("the algorithm names a device method");
+        assert_eq!(method, expected, "{id}");
+        let mut options = TileSchedulerOptions::explicit_budget(".scratch", 1 << 40);
+        options.apply_support(algorithm.tile_support(&values));
+        let plan = |backend: Option<(&dyn TileBackend, FuseMethod)>| {
+            pipeline::plan_tile_size(
+                &options,
+                None,
+                &UnreadFrames,
+                (2048, 2048),
+                3,
+                false,
+                backend,
+            )
+        };
+
+        let device = planning_backend(Some(2));
+        let planned = plan(Some((&device, method)));
+        assert_eq!(planned.source, TileSizeSource::DeviceBudget, "{id}");
+        let asked = device.asked.lock().unwrap();
+        assert!(!asked.is_empty(), "{id}: the planner asked the device");
+        assert!(
+            asked.iter().all(|asked| *asked == expected),
+            "{id}: asked {asked:?}"
+        );
+        drop(asked);
+
+        assert_eq!(plan(None).source, TileSizeSource::ThreadBudget, "{id}");
+    }
+}
+
+/// A backend that reports a shortfall for every tile would turn any run it is
+/// offered to into a notice; an algorithm with no device method is never
+/// offered it.
+#[test]
+fn an_algorithm_without_a_device_method_is_not_offered_the_backend() {
+    let backend = leaked_backend(u32::MAX, Some("the device must not be asked"));
+    let mut request = base_request("no_device_method", mantis_frames(3), ParamValues::new());
+    request.algorithm = registry::find_stack("dummy-stack").expect("dummy-stack is registered");
+    request.output = FuseOutput::Hold(scratch("no_device_method_hold"));
+    request.tile_size = Some(256);
+    request.backend = Some(backend);
+    let FuseOutcome::Completed(report) =
+        focusforge_core::pipeline::run(&request, &NoopObserver, JobControl::new(), None)
+            .expect("a run with no device method and a backend completes on the host")
+    else {
+        panic!("expected a completed run");
+    };
+    assert_eq!(report.gpu_fallback, None);
+    assert_eq!(report.device_tiles, 0);
+    assert!(backend.asked.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -2221,6 +2792,77 @@ fn deep_levels_past_the_device_cap_fuse_on_the_host() {
 }
 
 #[test]
+fn backend_receives_range_projection() {
+    let run = |label: &str, entries: &[(&str, ParamValue)], backend: &'static CappedBackend| {
+        let mut explicit = ParamValues::new();
+        explicit.insert("levels".to_string(), ParamValue::Int(3));
+        for (id, value) in entries {
+            explicit.insert((*id).to_string(), value.clone());
+        }
+        let mut request = base_request(label, mantis_frames(3), explicit);
+        request.output = FuseOutput::Hold(scratch(&format!("{label}_hold")));
+        request.backend = Some(backend);
+        let observer = NoticeObserver::default();
+        let FuseOutcome::Completed(report) =
+            focusforge_core::pipeline::run(&request, &observer, JobControl::new(), None)
+                .unwrap_or_else(|err| panic!("{label}: {err}"))
+        else {
+            panic!("{label}: expected a completed run");
+        };
+        assert!(
+            observer.notices.lock().unwrap().is_empty(),
+            "{label}: no notice"
+        );
+        held_run_of(report)
+    };
+    let params = |range_projection| FuseMethod::Laplacian {
+        levels: 3,
+        range_projection,
+    };
+    for (label, entries, expected) in [
+        ("rp_recv_unset", vec![], params(None)),
+        (
+            "rp_recv_off",
+            vec![("range-projection", ParamValue::Bool(false))],
+            params(None),
+        ),
+        (
+            "rp_recv_off_radius",
+            vec![
+                ("range-projection", ParamValue::Bool(false)),
+                ("range-projection-radius", ParamValue::Int(6)),
+            ],
+            params(None),
+        ),
+        (
+            "rp_recv_on",
+            vec![("range-projection", ParamValue::Bool(true))],
+            params(Some(4)),
+        ),
+        (
+            "rp_recv_on_radius",
+            vec![
+                ("range-projection", ParamValue::Bool(true)),
+                ("range-projection-radius", ParamValue::Int(6)),
+            ],
+            params(Some(6)),
+        ),
+    ] {
+        let backend = leaked_backend(u32::MAX, None);
+        let held = run(label, &entries, backend);
+        assert!(held.report.tiles > 1, "{label}: two tiles at least");
+        assert_eq!(held.report.device_tiles, held.report.tiles, "{label}");
+        let budget = backend.budget_params.lock().unwrap();
+        assert!(!budget.is_empty(), "{label}: the shortfall query ran");
+        assert!(budget.iter().all(|p| *p == expected), "{label}: {budget:?}");
+        let fused = backend.fuse_params.lock().unwrap();
+        assert_eq!(fused.len(), held.report.tiles, "{label}");
+        assert!(fused.iter().all(|p| *p == expected), "{label}: {fused:?}");
+        assert!(held.report.gpu_fallback.is_none(), "{label}");
+    }
+}
+
+#[test]
 fn an_explicit_tile_size_below_the_levels_minimum_is_refused_whatever_the_cap() {
     for backend in [None, Some(capped_backend(64))] {
         let Err(err) = held_run("explicit_64", 64, 5, backend) else {
@@ -2278,6 +2920,8 @@ fn gpu_fallback_runs_on_the_host_and_reports_why() {
         cap: u32::MAX,
         shortfall: None,
         asked: Mutex::new(Vec::new()),
+        budget_params: Mutex::new(Vec::new()),
+        fuse_params: Mutex::new(Vec::new()),
         lost: true,
     }));
     let run =
@@ -2298,6 +2942,59 @@ fn gpu_fallback_runs_on_the_host_and_reports_why() {
     assert_eq!(run.report.device_tiles, 0);
     assert!(run.composite == plain.composite, "composite on the host");
     assert!(run.zmap == plain.zmap, "Z-Map on the host");
+}
+
+#[test]
+fn featureless_smoothing_runs_on_the_cpu_with_a_notice() {
+    let run = |label: &str,
+               gate: f64,
+               backend: Option<&'static dyn TileBackend>,
+               observer: &dyn StageObserver| {
+        let mut explicit = ParamValues::new();
+        explicit.insert("levels".to_string(), ParamValue::Int(3));
+        explicit.insert("featureless-smoothing".to_string(), ParamValue::Float(gate));
+        let mut request = base_request(label, mantis_frames(3), explicit);
+        request.output = FuseOutput::Hold(scratch(&format!("{label}_hold")));
+        request.tile_size = Some(256);
+        request.backend = backend;
+        let FuseOutcome::Completed(report) =
+            focusforge_core::pipeline::run(&request, observer, JobControl::new(), None)
+                .expect("the run completes")
+        else {
+            panic!("expected a completed run");
+        };
+        held_run_of(report)
+    };
+
+    let plain = run("smoothing_plain", 0.3, None, &NoopObserver);
+    assert!(
+        plain.report.gpu_fallback.is_none(),
+        "without a backend there is nothing to fall back from"
+    );
+
+    let backend = leaked_backend(u32::MAX, None);
+    let observer = NoticeObserver::default();
+    let gated = run("smoothing_gated", 0.3, Some(backend), &observer);
+    let notices = observer.notices.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].ends_with("continuing on the CPU path"),
+        "{notices:?}"
+    );
+    assert_eq!(gated.report.gpu_fallback.as_ref(), Some(&notices[0]));
+    assert_eq!(gated.report.device_tiles, 0);
+    assert!(gated.composite == plain.composite, "composite on the host");
+    assert!(gated.zmap == plain.zmap, "Z-Map on the host");
+
+    let off = run(
+        "smoothing_off",
+        0.0,
+        Some(leaked_backend(u32::MAX, None)),
+        &NoopObserver,
+    );
+    assert!(off.report.gpu_fallback.is_none());
+    assert_eq!(off.report.device_tiles, off.report.tiles);
+    assert!(off.report.tiles > 1);
 }
 
 // ---------------------------------------------------------------------
@@ -2856,6 +3553,8 @@ fn equalization_reaches_every_fusion_path() {
         cap: 256,
         shortfall: None,
         asked: Mutex::new(Vec::new()),
+        budget_params: Mutex::new(Vec::new()),
+        fuse_params: Mutex::new(Vec::new()),
         lost: true,
     }));
     let short = leaked_backend(u32::MAX, Some("one tile does not fit"));
@@ -3610,6 +4309,8 @@ fn preview_feed_gpu_path() {
                 cap: u32::MAX,
                 shortfall: None,
                 asked: Mutex::new(Vec::new()),
+                budget_params: Mutex::new(Vec::new()),
+                fuse_params: Mutex::new(Vec::new()),
                 lost,
             }))
         };
@@ -3943,6 +4644,8 @@ fn sharpness_heatmap_backend_path() {
             cap: u32::MAX,
             shortfall: None,
             asked: Mutex::new(Vec::new()),
+            budget_params: Mutex::new(Vec::new()),
+            fuse_params: Mutex::new(Vec::new()),
             lost,
         }));
         let log = PreviewLog::heat_only();
@@ -5186,4 +5889,1738 @@ fn defect_repair_is_part_of_the_cached_alignment_identity() {
         empty.align_cached,
         "an empty union keeps the unrepaired identity"
     );
+}
+
+// Overlapped alignment: the fuse starts while the alignment is estimated.
+
+type FrameHook = Box<dyn Fn(usize, bool) -> Result<(), AlgorithmError> + Send + Sync>;
+
+/// `pyramidal-ecc`'s schema with a translation per frame. `on_frame` sees the
+/// frame about to register and whether an accelerator was passed; a run with
+/// an accelerator is shifted by `accelerator_offset` from the CPU run.
+#[derive(Default)]
+struct OverlapAlign {
+    accelerator_offset: f64,
+    shifted: Option<usize>,
+    diverging: Option<usize>,
+    on_frame: Option<FrameHook>,
+    calls: AtomicUsize,
+}
+
+impl OverlapAlign {
+    fn leak(self) -> &'static Self {
+        Box::leak(Box::new(self))
+    }
+}
+
+impl AlignAlgorithm for OverlapAlign {
+    fn id(&self) -> &str {
+        "overlap-align"
+    }
+    fn display_name(&self) -> &str {
+        "Overlap Align"
+    }
+    fn params(&self) -> &[ParamDesc] {
+        registry::find_align("pyramidal-ecc")
+            .expect("pyramidal-ecc must be registered")
+            .params()
+    }
+    fn align_frame(
+        &self,
+        ctx: &AlignContext<'_>,
+        frame: usize,
+        _cfg: &ParamValues,
+    ) -> Result<AlignOutcome, AlgorithmError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let accelerated = ctx.align_backend().is_some();
+        if let Some(hook) = &self.on_frame {
+            hook(frame, accelerated)?;
+        }
+        let status = if self.diverging == Some(frame) {
+            AlignStatus::Diverged(focusforge_core::align::DivergenceReason::SingularHessian)
+        } else {
+            AlignStatus::Converged
+        };
+        let mut dx = if self.shifted == Some(frame) {
+            1000.0
+        } else {
+            0.5 + 0.25 * (frame % 4) as f64
+        };
+        if accelerated {
+            dx += self.accelerator_offset;
+        }
+        Ok(AlignOutcome {
+            transform: Transform::translation(dx, 0.0),
+            status,
+            iterations: 1,
+            residual: 1.0,
+        })
+    }
+}
+
+/// A tile, a frame and the transform that tile got for it or the error.
+type SlotRead = (usize, usize, Result<Transform, String>);
+
+/// A device that waits for every frame's transform in order, logs what it
+/// got and hands the tile back to the host, which then reads through the
+/// same slots.
+#[derive(Default)]
+struct SlotBackend {
+    next_call: AtomicUsize,
+    reads: Mutex<Vec<SlotRead>>,
+}
+
+impl SlotBackend {
+    fn leak() -> &'static Self {
+        Box::leak(Box::default())
+    }
+    fn has_read(&self, frame: usize) -> bool {
+        self.reads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, f, got)| *f == frame && got.is_ok())
+    }
+}
+
+impl TileBackend for SlotBackend {
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
+            name: "slot-probe".into(),
+            backend: "slot-probe".into(),
+            driver: "slot-probe".into(),
+            driver_info: "slot-probe".into(),
+        }
+    }
+
+    fn max_tile_size(&self, _samples_per_pixel: u32, _method: FuseMethod) -> u32 {
+        4096
+    }
+
+    fn warp_tile(
+        &self,
+        _reader: &dyn TileReader,
+        _frame_index: usize,
+        _frame: (u32, u32),
+        _samples_per_pixel: u32,
+        _dst: Rect,
+        _transform: &Transform,
+    ) -> Result<WarpedTile, AlignError> {
+        unimplemented!("the pipeline fuses through warp_fuse_tile")
+    }
+
+    fn warp_fuse_tile(
+        &self,
+        _reader: &dyn TileReader,
+        _frame: (u32, u32),
+        transforms: &TransformSlots,
+        _rect: Rect,
+        _cone: Rect,
+        _samples_per_pixel: u32,
+        _method: FuseMethod,
+    ) -> Result<TileOutput, AlgorithmError> {
+        let call = self.next_call.fetch_add(1, Ordering::SeqCst);
+        for frame in 0..transforms.len() {
+            let got = transforms.wait(frame);
+            self.reads.lock().unwrap().push((
+                call,
+                frame,
+                got.as_ref().map(|t| *t).map_err(|err| err.to_string()),
+            ));
+            got?;
+        }
+        Err(AlgorithmError::HostRequired {
+            reason: "slot probe".to_string(),
+        })
+    }
+}
+
+/// An accelerator that opens no session: the align run only sees that one
+/// was passed.
+struct StubAccelerator;
+
+impl AlignBackend for StubAccelerator {
+    fn open_ecc(
+        &self,
+        _request: &focusforge_core::gpu::EccSessionRequest<'_>,
+    ) -> Result<Option<Box<dyn focusforge_core::gpu::EccMomentSession>>, AlgorithmError> {
+        Ok(None)
+    }
+}
+
+/// Polls `reached` until it holds, failing the run with `what` after 10 s.
+fn wait_until(what: &str, reached: impl Fn() -> bool) -> Result<(), AlgorithmError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !reached() {
+        if Instant::now() >= deadline {
+            return Err(AlgorithmError::Failed {
+                algorithm: "overlap-align".to_string(),
+                detail: format!("timed out waiting for {what}"),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+fn overlap_request(
+    label: &str,
+    method: &str,
+    (policy, reference): (&str, &str),
+    algorithm: &'static OverlapAlign,
+) -> FuseRequest {
+    let mut explicit = ParamValues::new();
+    if method == "laplacian" {
+        explicit.insert("levels".to_string(), ParamValue::Int(1));
+    }
+    let mut request = base_request(label, mantis_frames(6), explicit);
+    request.algorithm = registry::find_stack(method).expect("method must be registered");
+    request.output = FuseOutput::Hold(scratch(&format!("{label}_hold")));
+    // Below the 512 px crop, so tile seams are exercised.
+    request.tile_size = Some(256);
+    let mut align = ParamValues::new();
+    align.insert(
+        "reference-policy".to_string(),
+        ParamValue::Enum(policy.to_string()),
+    );
+    align.insert(
+        "reference-frame".to_string(),
+        ParamValue::Enum(reference.to_string()),
+    );
+    request.align = Some(AlignRequest {
+        algorithm,
+        explicit: align,
+        lax: false,
+    });
+    request
+}
+
+fn run_held(
+    request: &FuseRequest,
+    observer: &dyn StageObserver,
+    control: Arc<JobControl>,
+) -> Result<HeldRun, PipelineError> {
+    let cache = StageCache::open(&request.scratch_root).expect("stage cache must open");
+    match focusforge_core::pipeline::run(request, observer, control, Some(&cache))? {
+        FuseOutcome::Completed(report) => Ok(held_run_of(report)),
+        FuseOutcome::Cancelled { .. } => panic!("the run was cancelled"),
+    }
+}
+
+fn transforms_of(run: &HeldRun) -> Vec<Transform> {
+    let aligned = run.report.align.as_ref().expect("the run aligned");
+    aligned
+        .alignment
+        .frames
+        .iter()
+        .map(|f| f.transform)
+        .collect()
+}
+
+fn assert_same_output(actual: &HeldRun, expected: &HeldRun, what: &str) {
+    assert!(actual.composite == expected.composite, "{what}: composite");
+    assert!(actual.zmap == expected.zmap, "{what}: Z-Map");
+    assert_transforms_bit_eq(&transforms_of(actual), &transforms_of(expected), what);
+}
+
+/// `method` under another id, so a run with it is not on the pipeline's list
+/// of paths that align first and reaches the overlap on any backend.
+fn unlisted(method: &str) -> &'static Renamed {
+    let inner = registry::find_stack(method).expect("method must be registered");
+    Renamed::new("overlapped-probe", inner)
+}
+
+/// A tile's frame read: the tile's read rect (x, y, width, height) and the frame.
+type ReadKey = (u32, u32, u32, u32, usize);
+
+/// `method` under another id that, at the top of every tile, reads each frame
+/// of the tile once and logs a hash of the samples: the hash shows which
+/// transform a read was warped with, and a read that did not wait for its
+/// transform hashes differently from one that did.
+struct ReadProbe {
+    inner: &'static Renamed,
+    reads: Mutex<std::collections::BTreeMap<ReadKey, u64>>,
+}
+
+impl ReadProbe {
+    fn leak(method: &str) -> &'static Self {
+        Box::leak(Box::new(Self {
+            inner: unlisted(method),
+            reads: Mutex::default(),
+        }))
+    }
+
+    fn has_read(&self, frame: usize) -> bool {
+        self.reads.lock().unwrap().keys().any(|key| key.4 == frame)
+    }
+
+    /// What the tiles read since the last call.
+    fn take(&self) -> std::collections::BTreeMap<ReadKey, u64> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+}
+
+impl StackAlgorithm for ReadProbe {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+
+    fn params(&self) -> &[ParamDesc] {
+        self.inner.params()
+    }
+
+    fn fuse(&self, ctx: &TileCtx<'_>, cfg: &ParamValues) -> Result<TileOutput, AlgorithmError> {
+        use std::hash::{Hash, Hasher};
+        let rect = ctx.rect();
+        ctx.for_each_frame_as::<u16>(|frame, samples, _| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            samples.hash(&mut hasher);
+            self.reads.lock().unwrap().insert(
+                (rect.x, rect.y, rect.width, rect.height, frame),
+                hasher.finish(),
+            );
+            Ok(())
+        })?;
+        self.inner.fuse(ctx, cfg)
+    }
+
+    fn fuse_f32(
+        &self,
+        ctx: &TileCtx<'_>,
+        cfg: &ParamValues,
+    ) -> Result<TileOutput<f32>, AlgorithmError> {
+        self.inner.fuse_f32(ctx, cfg)
+    }
+
+    fn project_defaults(&self) -> &[(&'static str, ParamValue)] {
+        self.inner.project_defaults()
+    }
+
+    fn tile_support(&self, cfg: &ParamValues) -> focusforge_core::tile::plan::TileSupport {
+        self.inner.tile_support(cfg)
+    }
+
+    fn device_method(&self, cfg: &ParamValues) -> Option<FuseMethod> {
+        self.inner.device_method(cfg)
+    }
+
+    fn working_bytes_per_pixel(
+        &self,
+        cfg: &ParamValues,
+        samples_per_pixel: u32,
+        format: SampleFormat,
+    ) -> u64 {
+        self.inner
+            .working_bytes_per_pixel(cfg, samples_per_pixel, format)
+    }
+
+    fn heat_scale(&self, cfg: &ParamValues, samples_per_pixel: u32) -> Option<f64> {
+        self.inner.heat_scale(cfg, samples_per_pixel)
+    }
+}
+
+/// Every tile read of `actual` is `expected`'s: the same frames at the same
+/// tiles, warped by the same transforms.
+fn assert_same_reads(
+    actual: &std::collections::BTreeMap<ReadKey, u64>,
+    expected: &std::collections::BTreeMap<ReadKey, u64>,
+    what: &str,
+) {
+    let differing: std::collections::BTreeSet<_> = actual
+        .keys()
+        .chain(expected.keys())
+        .filter(|key| actual.get(key) != expected.get(key))
+        .collect();
+    assert!(
+        differing.is_empty(),
+        "{what}: reads (tile rect, frame) that differ from the sequential run's: {differing:?}"
+    );
+}
+
+/// Holds `frame` until a tile has read the frame before it, then gives a read
+/// of `frame` itself 50 ms to show: one that does not wait for the transform
+/// shows within it, one that does never does. `early` notes the hold.
+fn hold_until_read(probe: &'static ReadProbe, frame: usize, early: Arc<AtomicBool>) -> FrameHook {
+    Box::new(move |at, _| {
+        if at == frame {
+            wait_until("a tile's read before the last transform", || {
+                probe.has_read(frame - 1)
+            })?;
+            early.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while !probe.has_read(frame) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A real aligner whose frames the test can hold before they register.
+struct HeldAlign {
+    inner: &'static dyn AlignAlgorithm,
+    on_frame: FrameHook,
+}
+
+impl AlignAlgorithm for HeldAlign {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+
+    fn params(&self) -> &[ParamDesc] {
+        self.inner.params()
+    }
+
+    fn align_frame(
+        &self,
+        ctx: &AlignContext<'_>,
+        frame: usize,
+        cfg: &ParamValues,
+    ) -> Result<AlignOutcome, AlgorithmError> {
+        (self.on_frame)(frame, ctx.align_backend().is_some())?;
+        self.inner.align_frame(ctx, frame, cfg)
+    }
+
+    fn prepare_run(
+        &self,
+        ctx: &AlignContext<'_>,
+        cfg: &ParamValues,
+    ) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, AlgorithmError> {
+        self.inner.prepare_run(ctx, cfg)
+    }
+}
+
+/// The frame of six that the driver composes last, or `None` when the fuse
+/// cannot start before the driver returns (`chain` with the `last` reference
+/// composes frame 0 last).
+fn last_composed(policy: &str, reference: &str) -> Option<usize> {
+    match (policy, reference) {
+        ("chain", "last") => None,
+        (_, "last") => Some(4),
+        _ => Some(5),
+    }
+}
+
+#[test]
+fn overlapped_alignment_matches_sequential_fuse() {
+    // Every method runs under another id: `depth-map`'s own path aligns first.
+    for method in ["laplacian", "depth-map", "weighted-average"] {
+        for policy in ["anchor", "chain"] {
+            for reference in ["first", "middle", "last"] {
+                let what = format!("{method}/{policy}/{reference}");
+                let label = format!("overlap_match_{method}_{policy}_{reference}");
+                let probe = ReadProbe::leak(method);
+                let early = Arc::new(AtomicBool::new(false));
+                let held = last_composed(policy, reference);
+                let aligner = OverlapAlign {
+                    on_frame: held.map(|frame| hold_until_read(probe, frame, Arc::clone(&early))),
+                    ..Default::default()
+                }
+                .leak();
+                let mut request = overlap_request(&label, method, (policy, reference), aligner);
+                request.algorithm = probe;
+                let overlapped = run_held(&request, &NoopObserver, JobControl::new())
+                    .unwrap_or_else(|err| panic!("{what}: {err}"));
+                assert_eq!(overlapped.report.align_source, "computed", "{what}");
+                assert_eq!(
+                    early.load(Ordering::SeqCst),
+                    held.is_some(),
+                    "{what}: a tile read frames before the last transform existed"
+                );
+                let overlapped_reads = probe.take();
+                let sequential = run_held(&request, &NoopObserver, JobControl::new())
+                    .unwrap_or_else(|err| panic!("{what}: {err}"));
+                assert_eq!(sequential.report.align_source, "cached", "{what}");
+                assert!(overlapped.report.tiles > 1, "{what}: several tiles");
+                assert_same_output(&overlapped, &sequential, &what);
+                assert_same_reads(&overlapped_reads, &probe.take(), &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn fuse_starts_before_the_last_transform_exists() {
+    // The frame composed last, and whether the fuse can start before it.
+    for (policy, reference, held, overlaps) in [
+        ("chain", "middle", 5, true),
+        ("chain", "first", 5, true),
+        ("anchor", "middle", 5, true),
+        ("chain", "last", 0, false),
+    ] {
+        // The device variant runs under another id: the listed device paths
+        // align first.
+        for (method, device) in [
+            ("laplacian", false),
+            ("weighted-average", false),
+            ("weighted-average", true),
+        ] {
+            let what = format!("{method}/{policy}/{reference}/device {device}");
+            let control = JobControl::new();
+            let backend = SlotBackend::leak();
+            let jobs_seen = Arc::new(AtomicUsize::new(0));
+            let hook: FrameHook = {
+                let (control, jobs_seen) = (Arc::clone(&control), Arc::clone(&jobs_seen));
+                Box::new(move |frame, _| {
+                    jobs_seen.fetch_max(control.progress().unit_total, Ordering::SeqCst);
+                    if overlaps && frame == held {
+                        wait_until("the fuse job and a read of frame 0", || {
+                            control.progress().unit_total > 0 && (!device || backend.has_read(0))
+                        })?;
+                        jobs_seen.fetch_max(control.progress().unit_total, Ordering::SeqCst);
+                    }
+                    Ok(())
+                })
+            };
+            let algorithm = OverlapAlign {
+                on_frame: Some(hook),
+                ..Default::default()
+            }
+            .leak();
+            let mut request = overlap_request(
+                &format!("overlap_starts_{method}_{policy}_{reference}_{device}"),
+                method,
+                (policy, reference),
+                algorithm,
+            );
+            if device {
+                request.algorithm = unlisted(method);
+                request.backend = Some(backend);
+            }
+            let run = run_held(&request, &NoopObserver, Arc::clone(&control))
+                .unwrap_or_else(|err| panic!("{what}: {err}"));
+            if overlaps {
+                assert!(jobs_seen.load(Ordering::SeqCst) > 0, "{what}: job running");
+            } else {
+                assert_eq!(
+                    jobs_seen.load(Ordering::SeqCst),
+                    0,
+                    "{what}: no fuse job before the driver returns"
+                );
+            }
+            // What a tile read through the slots is the final transform.
+            let finals = transforms_of(&run);
+            for (_, frame, got) in backend.reads.lock().unwrap().iter() {
+                let got = got.as_ref().expect("no tile was released");
+                assert_transforms_bit_eq(&[*got], &[finals[*frame]], &what);
+            }
+
+            let calls = algorithm.calls.load(Ordering::SeqCst);
+            run_held(&request, &NoopObserver, JobControl::new())
+                .unwrap_or_else(|err| panic!("{what}: {err}"));
+            assert_eq!(
+                algorithm.calls.load(Ordering::SeqCst),
+                calls,
+                "{what}: a warm cache aligns nothing"
+            );
+        }
+    }
+}
+
+/// The paths the pipeline lists (the device paths of `laplacian`,
+/// `weighted-average` and `depth-map`, the host path of `depth-map`) align
+/// first: no fuse job runs before the driver returns, and the output equals
+/// the cached run's.
+#[test]
+fn listed_paths_align_before_they_fuse() {
+    for (method, device) in [
+        ("laplacian", true),
+        ("weighted-average", true),
+        ("depth-map", true),
+        ("depth-map", false),
+    ] {
+        let what = format!("{method}/device {device}");
+        let control = JobControl::new();
+        let backend = SlotBackend::leak();
+        let jobs_seen = Arc::new(AtomicUsize::new(0));
+        let hook: FrameHook = {
+            let (control, jobs_seen) = (Arc::clone(&control), Arc::clone(&jobs_seen));
+            Box::new(move |frame, _| {
+                // The last-composed frame waits a second for a fuse job: one
+                // that starts early shows in the count, none ends the wait.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while frame == 5 && control.progress().unit_total == 0 && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                jobs_seen.fetch_max(control.progress().unit_total, Ordering::SeqCst);
+                Ok(())
+            })
+        };
+        let algorithm = OverlapAlign {
+            on_frame: Some(hook),
+            ..Default::default()
+        }
+        .leak();
+        let mut request = overlap_request(
+            &format!("overlap_listed_{method}_{device}"),
+            method,
+            ("chain", "middle"),
+            algorithm,
+        );
+        if device {
+            request.backend = Some(backend);
+        }
+        let run = run_held(&request, &NoopObserver, Arc::clone(&control))
+            .unwrap_or_else(|err| panic!("{what}: {err}"));
+        assert_eq!(run.report.align_source, "computed", "{what}");
+        assert_eq!(
+            jobs_seen.load(Ordering::SeqCst),
+            0,
+            "{what}: no fuse job before the driver returns"
+        );
+        // A device tile read the finished alignment.
+        let finals = transforms_of(&run);
+        let reads = backend.reads.lock().unwrap();
+        assert_eq!(reads.is_empty(), !device, "{what}: tiles on the device");
+        for (_, frame, got) in reads.iter() {
+            let got = got.as_ref().expect("no tile was released");
+            assert_transforms_bit_eq(&[*got], &[finals[*frame]], &what);
+        }
+        drop(reads);
+        let cached = run_held(&request, &NoopObserver, JobControl::new())
+            .unwrap_or_else(|err| panic!("{what}: {err}"));
+        assert_same_output(&run, &cached, &what);
+    }
+}
+
+/// A resume aligns first, also when its resume state holds no alignment and it
+/// computes one: no fuse job runs before the driver returns.
+#[test]
+fn a_resume_that_computes_its_alignment_fuses_after_it() {
+    let mut request = overlap_request(
+        "overlap_resume",
+        "weighted-average",
+        ("chain", "middle"),
+        OverlapAlign::default().leak(),
+    );
+    request.poll = Duration::from_millis(1);
+    // One tile, then a cancel, leaves the resume state of the interrupted run.
+    let control = JobControl::new();
+    control.set_unit_limit(1);
+    let outcome = focusforge_core::pipeline::run(
+        &request,
+        &CancelAfterFirstUnit(Arc::clone(&control)),
+        control,
+        None,
+    )
+    .expect("a cancel is not an error");
+    assert!(
+        matches!(outcome, FuseOutcome::Cancelled { units_done: 1, .. }),
+        "one unit done at the cancel"
+    );
+    // The state no longer holds the alignment, so the resume computes it.
+    let recorded: Vec<_> = files_under(&request.scratch_root)
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "alignment.json")
+        })
+        .collect();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "the interrupted run recorded its alignment"
+    );
+    std::fs::remove_file(&recorded[0]).expect("the recorded alignment is removable");
+
+    let control = JobControl::new();
+    let jobs_seen = Arc::new(AtomicUsize::new(0));
+    let hook: FrameHook = {
+        let (control, jobs_seen) = (Arc::clone(&control), Arc::clone(&jobs_seen));
+        Box::new(move |frame, _| {
+            // The last-composed frame waits a second for a fuse job: one that
+            // starts early shows in the count, none ends the wait.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while frame == 5 && control.progress().unit_total == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            jobs_seen.fetch_max(control.progress().unit_total, Ordering::SeqCst);
+            Ok(())
+        })
+    };
+    request
+        .align
+        .as_mut()
+        .expect("an aligned request")
+        .algorithm = OverlapAlign {
+        on_frame: Some(hook),
+        ..Default::default()
+    }
+    .leak();
+    request.resume = true;
+    let run = run_held(&request, &NoopObserver, control).expect("the resumed run completes");
+    assert_eq!(run.report.align_source, "computed");
+    assert_eq!(
+        jobs_seen.load(Ordering::SeqCst),
+        0,
+        "no fuse job before the driver returns"
+    );
+}
+
+#[test]
+fn overlapped_alignment_failure_writes_nothing() {
+    type Case = (&'static str, fn() -> OverlapAlign, bool);
+    let cases: [Case; 2] = [
+        (
+            "diverged",
+            || OverlapAlign {
+                diverging: Some(5),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "empty interior",
+            || OverlapAlign {
+                shifted: Some(5),
+                ..Default::default()
+            },
+            true,
+        ),
+    ];
+    for (case, aligner, crop) in cases {
+        let build = |label: &str| {
+            let mut request = overlap_request(
+                &format!("overlap_fail_{label}_{}", case.replace(' ', "_")),
+                "weighted-average",
+                ("chain", "middle"),
+                aligner().leak(),
+            );
+            request.crop = crop;
+            request
+        };
+        let overlapped = build("overlapped");
+        let message = run_held(&overlapped, &NoopObserver, JobControl::new())
+            .err()
+            .unwrap_or_else(|| panic!("{case}: the run must fail"));
+        assert!(
+            matches!(message, PipelineError::Align(_)),
+            "{case}: {message:?}"
+        );
+        // A budget no align worker fits beside a tile aligns first.
+        let mut sequential = build("sequential");
+        sequential.max_host_memory = Some(1);
+        let expected = run_held(&sequential, &NoopObserver, JobControl::new())
+            .err()
+            .unwrap_or_else(|| panic!("{case}: the sequential run must fail"));
+        assert_eq!(message.to_string(), expected.to_string(), "{case}");
+        if crop {
+            assert!(
+                message.to_string().contains("leaves no interior"),
+                "{case}: {message}"
+            );
+        }
+        let FuseOutput::Hold(out) = &overlapped.output else {
+            unreachable!("overlap_request holds its output");
+        };
+        assert_eq!(files_under(&overlapped.scratch_root), Vec::<PathBuf>::new());
+        assert_eq!(files_under(out), Vec::<PathBuf>::new(), "{case}: output");
+    }
+}
+
+struct Notices(Mutex<Vec<String>>);
+impl StageObserver for Notices {
+    fn notice(&self, message: &str) {
+        self.0.lock().unwrap().push(message.to_string());
+    }
+}
+
+#[test]
+fn align_device_loss_during_overlap_refuses_mixed_transforms() {
+    static ACCELERATOR: StubAccelerator = StubAccelerator;
+    // The lost frame, on the lower leg, the upper leg, and under anchor.
+    for (policy, lost) in [("chain", 1usize), ("chain", 5), ("anchor", 4)] {
+        let what = format!("{policy}/frame {lost}");
+        let backend = SlotBackend::leak();
+        let hook: FrameHook = Box::new(move |frame, accelerated| {
+            if accelerated && frame == lost {
+                // Frames before it have been read from the lost run.
+                if lost > 3 {
+                    wait_until("a read of the frame before the lost one", || {
+                        backend.has_read(lost - 1)
+                    })?;
+                }
+                return Err(AlgorithmError::BackendLost {
+                    detail: "stub loss".to_string(),
+                });
+            }
+            Ok(())
+        });
+        let algorithm = OverlapAlign {
+            accelerator_offset: 0.0625,
+            on_frame: Some(hook),
+            ..Default::default()
+        }
+        .leak();
+        let mut request = overlap_request(
+            &format!("overlap_loss_{policy}_{lost}"),
+            "weighted-average",
+            (policy, "middle"),
+            algorithm,
+        );
+        request.align_backend = Some(&ACCELERATOR);
+        request.algorithm = unlisted("weighted-average");
+        request.backend = Some(backend);
+        let notices = Notices(Mutex::new(Vec::new()));
+        let rerun = run_held(&request, &notices, JobControl::new())
+            .unwrap_or_else(|err| panic!("{what}: {err}"));
+        assert!(
+            notices
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == &format!("the accelerator failed: stub loss{ALIGN_RERUN_NOTICE}")),
+            "{what}: {:?}",
+            notices.0.lock().unwrap()
+        );
+
+        let mut cpu = overlap_request(
+            &format!("overlap_loss_cpu_{policy}_{lost}"),
+            "weighted-average",
+            (policy, "middle"),
+            OverlapAlign::default().leak(),
+        );
+        cpu.align_backend = None;
+        let cpu = run_held(&cpu, &NoopObserver, JobControl::new()).expect("the CPU run");
+        assert_same_output(&rerun, &cpu, &what);
+
+        // No tile read a frame's transform from both runs.
+        let finals = transforms_of(&rerun);
+        let reads = backend.reads.lock().unwrap();
+        let mut from_cpu = std::collections::BTreeMap::<usize, Vec<bool>>::new();
+        for (call, frame, got) in reads.iter() {
+            if let Ok(got) = got
+                && *frame != 2
+            {
+                from_cpu
+                    .entry(*call)
+                    .or_default()
+                    .push(*got == finals[*frame]);
+            }
+        }
+        for (call, verdicts) in &from_cpu {
+            assert!(
+                verdicts.iter().all(|v| *v) || verdicts.iter().all(|v| !*v),
+                "{what}: tile call {call} read both runs: {verdicts:?}"
+            );
+        }
+        let released: Vec<_> = reads
+            .iter()
+            .filter_map(|(call, frame, got)| got.as_ref().err().map(|e| (*call, *frame, e)))
+            .collect();
+        assert!(!released.is_empty(), "{what}: a waiting tile was released");
+        for (_, _, err) in &released {
+            assert!(!err.to_lowercase().contains("cancel"), "{what}: {err}");
+        }
+        if lost > 3 {
+            assert!(
+                released.iter().any(|(call, frame, _)| *frame == lost
+                    && reads
+                        .iter()
+                        .any(|(c, f, got)| c == call && *f == lost - 1 && got.is_ok())),
+                "{what}: the tile that read frame {} was released at frame {lost}: {released:?}",
+                lost - 1
+            );
+        }
+    }
+}
+
+/// Counts the entries into `paused` and checks the hold.
+struct HoldOnce {
+    entries: AtomicUsize,
+    calls: Arc<AtomicUsize>,
+}
+
+impl StageObserver for HoldOnce {
+    fn paused(&self, control: &JobControl) {
+        self.entries.fetch_add(1, Ordering::SeqCst);
+        let before = (
+            self.calls.load(Ordering::SeqCst),
+            control.progress().units_done,
+        );
+        assert_eq!(control.progress().stage, JobStage::Align, "held in Align");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            (
+                self.calls.load(Ordering::SeqCst),
+                control.progress().units_done
+            ),
+            before,
+            "no registration starts and no tile completes during the hold"
+        );
+        control.clear();
+    }
+}
+
+/// Over six frames anchored on the middle one (index 2) the chain visits
+/// 1, 0, 3, 4, 5: five hops, the last of which registers frame 5.
+const HOPS: usize = 5;
+const LAST_HOP: usize = 5;
+
+#[test]
+fn cancel_and_pause_during_overlapped_alignment() {
+    // Cancel in the last hop, once the fuse job runs and every other hop has
+    // passed its boundary check.
+    let control = JobControl::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook: FrameHook = {
+        let (control, calls) = (Arc::clone(&control), Arc::clone(&calls));
+        Box::new(move |frame, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if frame == LAST_HOP {
+                wait_until("the fuse job", || control.progress().unit_total > 0)?;
+                wait_until("every hop", || calls.load(Ordering::SeqCst) == HOPS)?;
+                control.cancel();
+            }
+            Ok(())
+        })
+    };
+    let request = overlap_request(
+        "overlap_cancel",
+        "weighted-average",
+        ("chain", "middle"),
+        OverlapAlign {
+            on_frame: Some(hook),
+            ..Default::default()
+        }
+        .leak(),
+    );
+    let cache = StageCache::open(&request.scratch_root).expect("stage cache must open");
+    let outcome = focusforge_core::pipeline::run(&request, &NoopObserver, control, Some(&cache))
+        .expect("a cancel is not an error");
+    assert!(
+        matches!(
+            outcome,
+            FuseOutcome::Cancelled {
+                units_done: 0,
+                unit_total: 0
+            }
+        ),
+        "a cancel during the overlap"
+    );
+    let FuseOutput::Hold(out) = &request.output else {
+        unreachable!("overlap_request holds its output");
+    };
+    assert_eq!(files_under(&request.scratch_root), Vec::<PathBuf>::new());
+    assert_eq!(files_under(out), Vec::<PathBuf>::new());
+
+    // Pause in the last hop under the same conditions; the hold is served once.
+    let control = JobControl::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook: FrameHook = {
+        let (control, calls) = (Arc::clone(&control), Arc::clone(&calls));
+        Box::new(move |frame, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if frame == LAST_HOP {
+                wait_until("the fuse job", || control.progress().unit_total > 0)?;
+                wait_until("every hop", || calls.load(Ordering::SeqCst) == HOPS)?;
+                control.pause();
+            }
+            Ok(())
+        })
+    };
+    let request = overlap_request(
+        "overlap_pause",
+        "weighted-average",
+        ("chain", "middle"),
+        OverlapAlign {
+            on_frame: Some(hook),
+            ..Default::default()
+        }
+        .leak(),
+    );
+    let observer = HoldOnce {
+        entries: AtomicUsize::new(0),
+        calls,
+    };
+    let paused = run_held(&request, &observer, control).expect("the paused run completes");
+    assert_eq!(observer.entries.load(Ordering::SeqCst), 1, "held once");
+    let whole = run_held(
+        &overlap_request(
+            "overlap_pause_whole",
+            "weighted-average",
+            ("chain", "middle"),
+            OverlapAlign::default().leak(),
+        ),
+        &NoopObserver,
+        JobControl::new(),
+    )
+    .expect("the uninterrupted run");
+    assert_same_output(&paused, &whole, "paused and resumed");
+}
+
+/// Makes both threads reach one pause: whichever enters `paused` first holds
+/// until a second entry shows, or for 200 ms, which the other thread, already
+/// at its end-of-segment hold, has more than enough to reach.
+struct PauseOnBothThreads {
+    entries: AtomicUsize,
+}
+
+impl StageObserver for PauseOnBothThreads {
+    fn paused(&self, control: &JobControl) {
+        if self.entries.fetch_add(1, Ordering::SeqCst) == 0 {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while self.entries.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        control.clear();
+    }
+}
+
+#[test]
+fn a_pause_both_the_aligner_and_the_fuse_job_reach_is_served_once() {
+    // Paused before the run, no tile is in flight and the first alignment
+    // boundary is a hold: the fuse job's tiles stop at admission, so its
+    // segment ends paused while the aligner holds.
+    let request = overlap_request(
+        "overlap_pause_both",
+        "weighted-average",
+        ("chain", "middle"),
+        OverlapAlign::default().leak(),
+    );
+    let control = JobControl::new();
+    control.pause();
+    let observer = PauseOnBothThreads {
+        entries: AtomicUsize::new(0),
+    };
+    let paused = run_held(&request, &observer, control).expect("the paused run completes");
+    assert_eq!(
+        observer.entries.load(Ordering::SeqCst),
+        1,
+        "one pause, held once, though both threads reached it"
+    );
+    let whole = run_held(
+        &overlap_request(
+            "overlap_pause_both_whole",
+            "weighted-average",
+            ("chain", "middle"),
+            OverlapAlign::default().leak(),
+        ),
+        &NoopObserver,
+        JobControl::new(),
+    )
+    .expect("the uninterrupted run");
+    assert_same_output(&paused, &whole, "paused before the run and resumed");
+}
+
+/// Counts the ticks that arrive while its own `paused` hold is in effect.
+struct TicksDuringHold {
+    holding: AtomicBool,
+    entries: AtomicUsize,
+    ticks_in_hold: AtomicUsize,
+}
+
+impl StageObserver for TicksDuringHold {
+    fn tick(&self, _progress: &JobProgress) {
+        if self.holding.load(Ordering::SeqCst) {
+            self.ticks_in_hold.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn paused(&self, control: &JobControl) {
+        self.entries.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(control.progress().stage, JobStage::Align, "held in Align");
+        self.holding.store(true, Ordering::SeqCst);
+        // Dozens of the 5 ms poll of any ticker still running.
+        std::thread::sleep(Duration::from_millis(200));
+        self.holding.store(false, Ordering::SeqCst);
+        control.clear();
+    }
+}
+
+#[test]
+fn a_pause_held_during_the_overlap_ticks_nothing_from_the_fuse_job() {
+    // One tile is in flight, waiting for a transform, when the pause lands, so
+    // the job's segment stays open through the whole hold. More frames than
+    // align workers leave hops unstarted when it does: the first boundary
+    // after the pause is the hold.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let control = JobControl::new();
+    let backend = SlotBackend::leak();
+    let requested = AtomicBool::new(false);
+    let hook: FrameHook = {
+        let control = Arc::clone(&control);
+        Box::new(move |_, _| {
+            wait_until("a tile in flight", || backend.has_read(0))?;
+            if !requested.swap(true, Ordering::SeqCst) {
+                control.pause();
+            }
+            Ok(())
+        })
+    };
+    let mut request = overlap_request(
+        "overlap_pause_ticks",
+        "weighted-average",
+        ("chain", "first"),
+        OverlapAlign {
+            on_frame: Some(hook),
+            ..Default::default()
+        }
+        .leak(),
+    );
+    request.frames = mantis_64_frames(workers + 10);
+    request.tile_size = Some(448);
+    // The listed device paths align first, so the job would not overlap.
+    request.algorithm = unlisted("weighted-average");
+    request.backend = Some(backend);
+    let observer = TicksDuringHold {
+        holding: AtomicBool::new(false),
+        entries: AtomicUsize::new(0),
+        ticks_in_hold: AtomicUsize::new(0),
+    };
+    run_held(&request, &observer, control).expect("the paused run completes");
+    assert_eq!(observer.entries.load(Ordering::SeqCst), 1, "held once");
+    assert_eq!(
+        observer.ticks_in_hold.load(Ordering::SeqCst),
+        0,
+        "the align stage's hold shows no progress from the fuse job"
+    );
+}
+
+#[test]
+fn overlapped_alignment_matches_sequential_on_real_frames() {
+    let mut request = base_request(
+        "overlap_real",
+        mantis_frames(8)[3..=6].to_vec(),
+        ParamValues::new(),
+    );
+    request.output = FuseOutput::Hold(scratch("overlap_real_hold"));
+    request.tile_size = Some(448);
+    // Chain with the middle reference composes the last frame last: it is
+    // held until a tile has read the frame before it.
+    let probe = ReadProbe::leak("laplacian");
+    request.algorithm = probe;
+    let early = Arc::new(AtomicBool::new(false));
+    let aligner: &'static HeldAlign = Box::leak(Box::new(HeldAlign {
+        inner: registry::find_align("pyramidal-ecc").expect("pyramidal-ecc"),
+        on_frame: hold_until_read(probe, 3, Arc::clone(&early)),
+    }));
+    let mut align = ParamValues::new();
+    align.insert(
+        "reference-policy".to_string(),
+        ParamValue::Enum("chain".to_string()),
+    );
+    align.insert(
+        "reference-frame".to_string(),
+        ParamValue::Enum("middle".to_string()),
+    );
+    request.align = Some(AlignRequest {
+        algorithm: aligner,
+        explicit: align,
+        lax: true,
+    });
+    let overlapped = run_held(&request, &NoopObserver, JobControl::new()).expect("computed run");
+    assert_eq!(overlapped.report.align_source, "computed");
+    assert!(
+        early.load(Ordering::SeqCst),
+        "a tile read frames before the last transform existed"
+    );
+    let overlapped_reads = probe.take();
+    let sequential = run_held(&request, &NoopObserver, JobControl::new()).expect("cached run");
+    assert_eq!(sequential.report.align_source, "cached");
+    assert!(overlapped.report.tiles > 1, "several tiles");
+    assert_same_output(&overlapped, &sequential, "real frames");
+    assert_same_reads(&overlapped_reads, &probe.take(), "real frames");
+}
+
+/// Answers the pipeline's device question with a fixed verdict, notes the
+/// plans it was asked about and counts the tiles it is handed.
+struct VerdictBackend {
+    inner: CappedBackend,
+    device: bool,
+    /// Answers every tile with `HostRequired`, so the host finishes it and the
+    /// stub needs no fuse of its own (it cannot fuse a warped tile).
+    refuse: bool,
+    /// The key the verdict asks the run's device rate to be handed back under.
+    run_key: Option<String>,
+    fused: AtomicUsize,
+    asked: Mutex<Vec<(u32, u32, usize)>>,
+    rates: Mutex<Vec<(String, RunRate)>>,
+    /// Refuses the device's second tile for lack of memory.
+    out_of_memory: Option<OutOfMemory>,
+    calls: AtomicUsize,
+    reductions: Mutex<Vec<(usize, usize)>>,
+}
+
+#[derive(Clone, Copy)]
+enum OutOfMemory {
+    /// The refused tile succeeds after the tiles in flight fell from 4 to 2.
+    Recovers,
+    /// Tiles in flight fall from 4 to 2 to 1; that tile and every later one is
+    /// refused.
+    Floors,
+    /// The limit is already 1, so no reduction exists to report: that tile and
+    /// every later one is refused.
+    AlreadyAtOne,
+}
+
+impl TileBackend for VerdictBackend {
+    fn info(&self) -> BackendInfo {
+        self.inner.info()
+    }
+
+    fn device_verdict(
+        &self,
+        query: &focusforge_core::gpu::DeviceQuery<'_>,
+    ) -> Option<focusforge_core::gpu::DeviceVerdict> {
+        self.asked.lock().unwrap().push((
+            query.device_tile_size,
+            query.host_tile_size,
+            query.threads,
+        ));
+        Some(focusforge_core::gpu::DeviceVerdict {
+            device: self.device,
+            reason: "the fake verdict".to_string(),
+            run_key: self.run_key.clone(),
+        })
+    }
+
+    fn run_rate(&self, key: &str, rate: &RunRate) {
+        self.rates.lock().unwrap().push((key.to_string(), *rate));
+    }
+
+    fn take_in_flight_reductions(&self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut *self.reductions.lock().unwrap())
+    }
+
+    fn tile_budget_shortfall(
+        &self,
+        width: u32,
+        height: u32,
+        samples_per_pixel: u32,
+        method: FuseMethod,
+        transforms: &[Transform],
+        sample_format: SampleFormat,
+    ) -> Option<String> {
+        self.inner.tile_budget_shortfall(
+            width,
+            height,
+            samples_per_pixel,
+            method,
+            transforms,
+            sample_format,
+        )
+    }
+
+    fn warp_tile(
+        &self,
+        _reader: &dyn TileReader,
+        _frame_index: usize,
+        _frame: (u32, u32),
+        _samples_per_pixel: u32,
+        _dst: Rect,
+        _transform: &Transform,
+    ) -> Result<WarpedTile, AlignError> {
+        unimplemented!("the pipeline fuses through warp_fuse_tile")
+    }
+
+    fn warp_fuse_tile(
+        &self,
+        reader: &dyn TileReader,
+        frame: (u32, u32),
+        transforms: &TransformSlots,
+        rect: Rect,
+        cone: Rect,
+        samples_per_pixel: u32,
+        method: FuseMethod,
+    ) -> Result<TileOutput, AlgorithmError> {
+        self.fused.fetch_add(1, Ordering::SeqCst);
+        if let Some(mode) = self.out_of_memory {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 1 {
+                let mut reductions = self.reductions.lock().unwrap();
+                match mode {
+                    OutOfMemory::Recovers => reductions.push((4, 2)),
+                    OutOfMemory::Floors => reductions.extend([(4, 2), (2, 1)]),
+                    OutOfMemory::AlreadyAtOne => {}
+                }
+            }
+            if call >= 1 && !matches!(mode, OutOfMemory::Recovers) {
+                return Err(AlgorithmError::DeviceOutOfMemory {
+                    detail: "refused by the stub".to_string(),
+                });
+            }
+        }
+        if self.refuse {
+            return Err(AlgorithmError::HostRequired {
+                reason: "the stub fuses nothing".to_string(),
+            });
+        }
+        self.inner.warp_fuse_tile(
+            reader,
+            frame,
+            transforms,
+            rect,
+            cone,
+            samples_per_pixel,
+            method,
+        )
+    }
+}
+
+fn verdict_backend(device: bool, refuse: bool) -> &'static VerdictBackend {
+    rate_backend(device, refuse, None, None)
+}
+
+/// A [`VerdictBackend`] that also hands back its run's rate under
+/// `run_key` and reports `shortfall` as its tile budget's.
+fn rate_backend(
+    device: bool,
+    refuse: bool,
+    shortfall: Option<&str>,
+    run_key: Option<&str>,
+) -> &'static VerdictBackend {
+    verdict_stub(device, refuse, shortfall, run_key, None)
+}
+
+fn verdict_stub(
+    device: bool,
+    refuse: bool,
+    shortfall: Option<&str>,
+    run_key: Option<&str>,
+    out_of_memory: Option<OutOfMemory>,
+) -> &'static VerdictBackend {
+    Box::leak(Box::new(VerdictBackend {
+        inner: CappedBackend {
+            cap: u32::MAX,
+            shortfall: shortfall.map(str::to_string),
+            asked: Mutex::new(Vec::new()),
+            budget_params: Mutex::new(Vec::new()),
+            fuse_params: Mutex::new(Vec::new()),
+            lost: false,
+        },
+        device,
+        refuse,
+        run_key: run_key.map(str::to_string),
+        fused: AtomicUsize::new(0),
+        asked: Mutex::new(Vec::new()),
+        rates: Mutex::new(Vec::new()),
+        out_of_memory,
+        calls: AtomicUsize::new(0),
+        reductions: Mutex::new(Vec::new()),
+    }))
+}
+
+/// Offers every ECC level, declines it and counts the offers.
+#[derive(Default)]
+struct CountingAlign {
+    offered: AtomicUsize,
+}
+
+impl AlignBackend for CountingAlign {
+    fn min_ecc_region_px(&self) -> u64 {
+        0
+    }
+
+    fn open_ecc(
+        &self,
+        _request: &focusforge_core::gpu::EccSessionRequest<'_>,
+    ) -> Result<Option<Box<dyn focusforge_core::gpu::EccMomentSession>>, AlgorithmError> {
+        self.offered.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct ChoiceObserver {
+    lines: Mutex<Vec<String>>,
+}
+
+impl StageObserver for ChoiceObserver {
+    fn device_choice(&self, _device: bool, line: &str) {
+        self.lines.lock().unwrap().push(line.to_string());
+    }
+}
+
+fn verdict_run(
+    label: &str,
+    aligner: Option<&str>,
+    backend: Option<&'static dyn TileBackend>,
+    align_backend: Option<&'static CountingAlign>,
+) -> (Box<FuseReport>, Vec<String>) {
+    let mut explicit = ParamValues::new();
+    explicit.insert("levels".to_string(), ParamValue::Int(2));
+    let mut request = base_request(label, mantis_frames(3), explicit);
+    request.tile_size = Some(256);
+    request.cache = false;
+    request.backend = backend;
+    request.align_backend = align_backend.map(|b| b as &'static dyn AlignBackend);
+    request.align = aligner.map(|id| AlignRequest {
+        algorithm: registry::find_align(id).expect("aligner registered"),
+        explicit: ParamValues::new(),
+        lax: true,
+    });
+    let observer = ChoiceObserver::default();
+    let FuseOutcome::Completed(report) =
+        focusforge_core::pipeline::run(&request, &observer, JobControl::new(), None)
+            .expect("the run completes")
+    else {
+        panic!("expected a completed run");
+    };
+    let lines = observer.lines.into_inner().unwrap();
+    (report, lines)
+}
+
+#[test]
+fn a_host_verdict_keeps_the_device_unused() {
+    let control: &'static CountingAlign = Box::leak(Box::default());
+    verdict_run(
+        "verdict_control",
+        Some("pyramidal-ecc"),
+        None,
+        Some(control),
+    );
+    assert!(
+        control.offered.load(Ordering::SeqCst) > 0,
+        "the counting backend is offered levels when nothing drops it"
+    );
+
+    for aligner in [None, Some("pyramidal-ecc")] {
+        let label = format!("verdict_host_{}", aligner.is_some());
+        let backend = verdict_backend(false, false);
+        let align: &'static CountingAlign = Box::leak(Box::default());
+        let (report, lines) = verdict_run(&label, aligner, Some(backend), Some(align));
+        assert_eq!(backend.fused.load(Ordering::SeqCst), 0, "{label}: no tile");
+        assert_eq!(report.device_tiles, 0, "{label}");
+        assert_eq!(align.offered.load(Ordering::SeqCst), 0, "{label}: align");
+        assert!(!report.align_backend_used, "{label}");
+        assert_eq!(report.device_choice.as_deref(), Some("the fake verdict"));
+        assert_eq!(lines, ["the fake verdict"], "{label}: observer");
+        let asked = backend.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1, "{label}: asked once");
+        assert!(asked[0].2 > 0, "{label}: the pool's threads are reported");
+    }
+
+    // The stub fuses identity transforms only: the unaligned device run fuses
+    // on it, the aligned one is handed its tiles and refuses them.
+    {
+        let label = "verdict_device";
+        let backend = verdict_backend(true, false);
+        let (report, lines) = verdict_run(label, None, Some(backend), None);
+        let fused = backend.fused.load(Ordering::SeqCst);
+        assert!(fused > 0, "{label}: fused on the backend");
+        assert_eq!(report.device_tiles, fused, "{label}");
+        assert_eq!(report.device_choice.as_deref(), Some("the fake verdict"));
+        assert_eq!(lines, ["the fake verdict"], "{label}: observer");
+    }
+    {
+        let label = "verdict_device_aligned";
+        let backend = verdict_backend(true, true);
+        let (report, lines) = verdict_run(label, Some("dummy-align"), Some(backend), None);
+        assert!(
+            backend.fused.load(Ordering::SeqCst) > 0,
+            "{label}: the backend is handed the aligned tiles"
+        );
+        assert_eq!(report.device_choice.as_deref(), Some("the fake verdict"));
+        assert_eq!(lines, ["the fake verdict"], "{label}: observer");
+    }
+}
+
+#[test]
+fn out_of_memory_reports_the_lowering_and_the_host_finish() {
+    let run = |label: &str, backend: Option<&'static VerdictBackend>| {
+        let mut explicit = ParamValues::new();
+        explicit.insert("levels".to_string(), ParamValue::Int(2));
+        let mut request = base_request(label, mantis_frames(3), explicit);
+        request.output = FuseOutput::Hold(scratch(&format!("{label}_hold")));
+        request.tile_size = Some(256);
+        request.cache = false;
+        request.backend = backend.map(|b| b as &'static dyn TileBackend);
+        let observer = NoticeObserver::default();
+        let FuseOutcome::Completed(report) =
+            focusforge_core::pipeline::run(&request, &observer, JobControl::new(), None)
+                .expect("the run completes")
+        else {
+            panic!("expected a completed run");
+        };
+        (held_run_of(report), observer.notices.into_inner().unwrap())
+    };
+    let with = |mode: OutOfMemory| verdict_stub(true, false, None, Some("run key"), Some(mode));
+    let (plain, _) = run("oom_plain", None);
+
+    let recovering = with(OutOfMemory::Recovers);
+    let (recovered, notices) = run("oom_recovers", Some(recovering));
+    let tiles = recovered.report.tiles;
+    assert!(tiles > 2, "ragged tiles: {tiles}");
+    assert_eq!(recovered.report.device_tiles, tiles);
+    assert!(recovered.report.gpu_fallback.is_none());
+    assert_eq!(
+        notices,
+        [
+            "GPU ran out of device memory in fuse; tiles in flight 4 → 2; every tile fused on the device"
+        ]
+    );
+    assert!(
+        recovering.rates.lock().unwrap().is_empty(),
+        "no rate reported"
+    );
+    assert!(recovered.composite == plain.composite, "composite");
+
+    let flooring = with(OutOfMemory::Floors);
+    let (finished, notices) = run("oom_floors", Some(flooring));
+    let tiles = finished.report.tiles;
+    let reported = finished
+        .report
+        .gpu_fallback
+        .as_deref()
+        .expect("the host finish is reported");
+    for part in [
+        "GPU ran out of device memory in fuse at tile index".to_string(),
+        "(refused by the stub)".to_string(),
+        "tiles in flight 4 → 2 → 1".to_string(),
+        format!("the host fused {} of {tiles} tiles", tiles - 1),
+    ] {
+        assert!(reported.contains(&part), "{part:?} not in {reported:?}");
+    }
+    assert_eq!(notices, [reported], "the line is also the one notice");
+    assert_eq!(finished.report.device_tiles, 1);
+    assert!(
+        flooring.rates.lock().unwrap().is_empty(),
+        "no rate reported"
+    );
+    assert!(
+        finished.composite == plain.composite,
+        "composite on the host"
+    );
+    assert!(finished.zmap == plain.zmap, "Z-Map on the host");
+
+    // A count cap of one leaves nothing to lower: the host finish is still
+    // reported once, without a tiles-in-flight clause.
+    let alone = with(OutOfMemory::AlreadyAtOne);
+    let (finished, notices) = run("oom_already_at_one", Some(alone));
+    let tiles = finished.report.tiles;
+    let reported = finished
+        .report
+        .gpu_fallback
+        .as_deref()
+        .expect("the host finish is reported without a reduction");
+    assert!(
+        reported.contains("GPU ran out of device memory in fuse at tile index"),
+        "{reported:?}"
+    );
+    let tail = format!(
+        "(refused by the stub); the host fused {} of {tiles} tiles",
+        tiles - 1
+    );
+    assert!(
+        reported.ends_with(&tail),
+        "{tail:?} not the end of {reported:?}"
+    );
+    assert!(
+        !reported.contains("tiles in flight"),
+        "no clause for a lowering that did not happen: {reported:?}"
+    );
+    assert_eq!(notices, [reported], "the line is also the one notice");
+    assert_eq!(finished.report.device_tiles, 1);
+    assert!(
+        finished.composite == plain.composite,
+        "composite on the host"
+    );
+    assert!(finished.zmap == plain.zmap, "Z-Map on the host");
+}
+
+#[test]
+fn a_finished_run_reports_its_rate_once_on_the_path_it_chose() {
+    let request = |label: &str,
+                   frames: usize,
+                   tile: u32,
+                   aligner: Option<&str>,
+                   backend: &'static VerdictBackend| {
+        let mut explicit = ParamValues::new();
+        explicit.insert("levels".to_string(), ParamValue::Int(2));
+        let mut request = base_request(label, mantis_frames(frames), explicit);
+        request.output = FuseOutput::Hold(scratch(&format!("{label}_hold")));
+        request.tile_size = Some(tile);
+        request.cache = false;
+        request.backend = Some(backend);
+        request.align = aligner.map(|id| AlignRequest {
+            algorithm: registry::find_align(id).expect("aligner registered"),
+            explicit: ParamValues::new(),
+            lax: true,
+        });
+        request
+    };
+    let finished = |request: &FuseRequest| {
+        let cache = StageCache::open(&request.scratch_root).expect("stage cache must open");
+        let outcome =
+            focusforge_core::pipeline::run(request, &NoopObserver, JobControl::new(), Some(&cache))
+                .expect("the run completes");
+        let FuseOutcome::Completed(report) = outcome else {
+            panic!("expected a completed run");
+        };
+        report
+    };
+    let rates = |backend: &VerdictBackend| backend.rates.lock().unwrap().clone();
+    let mut levels = ParamValues::new();
+    levels.insert("levels".to_string(), ParamValue::Int(2));
+    let support = registry::find_stack("laplacian")
+        .expect("laplacian must be registered")
+        .tile_support(&levels);
+
+    // An unaligned run, whole on the side its verdict chose, below the 512 px
+    // crop, at two frame counts and two tile sizes.
+    for device in [true, false] {
+        for (frames, tile) in [(3, 256), (5, 192), (3, 192), (5, 256)] {
+            let label = format!("rate_{device}_{frames}_{tile}");
+            let backend = rate_backend(device, false, None, Some("run key"));
+            let report = finished(&request(&label, frames, tile, None, backend));
+            assert!(report.tiles > 1, "{label}: {} tiles", report.tiles);
+            assert_eq!(report.frame_count, frames, "{label}");
+            assert_eq!(
+                report.device_tiles,
+                if device { report.tiles } else { 0 },
+                "{label}: fused wholly on its side"
+            );
+            let plan = focusforge_core::tile::TilePlan::new(
+                report.width,
+                report.height,
+                report.tile_size,
+                support,
+            )
+            .expect("the run's plan");
+            let read_pixels: u64 = plan
+                .tiles()
+                .iter()
+                .map(|tile| u64::from(tile.read().width) * u64::from(tile.read().height))
+                .sum();
+            let fuse = report.stages.fuse.expect("a fuse stage");
+            let handed = rates(backend);
+            assert_eq!(handed.len(), 1, "{label}: exactly one rate: {handed:?}");
+            let (key, rate) = &handed[0];
+            assert_eq!(key, "run key", "{label}");
+            assert_eq!(rate.device, device, "{label}");
+            let close = |got: f64, expected: f64| (got - expected).abs() <= expected * 1e-9;
+            let tiles = read_pixels as f64 / 1e6 / fuse;
+            assert!(close(rate.mpx_per_s, tiles), "{label}: {rate:?} {tiles}");
+            let frame_pixels =
+                (frames as u64 * u64::from(report.width) * u64::from(report.height)) as f64;
+            let pixel_frames = frame_pixels / 1e6 / fuse;
+            assert!(
+                close(rate.pixel_frames_per_s, pixel_frames),
+                "{label}: {rate:?} {pixel_frames}"
+            );
+        }
+    }
+
+    // No rate, whatever else the run does.
+    let none = |label: &str, backend: &'static VerdictBackend, aligner: Option<&str>| {
+        finished(&request(label, 3, 256, aligner, backend));
+        assert_eq!(rates(backend), [], "{label}");
+    };
+    // The host finishes every tile the backend refuses.
+    none(
+        "rate_refused",
+        rate_backend(true, true, None, Some("k")),
+        Some("dummy-align"),
+    );
+    // The tile budget falls short once the run plans its tiles.
+    none(
+        "rate_shortfall",
+        rate_backend(true, false, Some("over budget"), Some("k")),
+        None,
+    );
+    // A verdict that asks for nothing back, on either side.
+    none("rate_no_key", rate_backend(true, false, None, None), None);
+    none(
+        "rate_host_no_key",
+        rate_backend(false, false, None, None),
+        None,
+    );
+    // A host verdict whose alignment overlaps the fuse, and the same run once
+    // its alignment comes from the stage cache.
+    none(
+        "rate_overlapped",
+        rate_backend(false, false, None, Some("k")),
+        Some("pyramidal-ecc"),
+    );
+    let backend = rate_backend(false, false, None, Some("k"));
+    let mut cached = request("rate_cached", 3, 256, Some("pyramidal-ecc"), backend);
+    cached.cache = true;
+    finished(&cached);
+    assert_eq!(rates(backend), [], "the run that computes the alignment");
+    let report = finished(&cached);
+    assert_eq!(report.align_source, "cached");
+    assert_eq!(rates(backend).len(), 1, "the run that reads it");
+
+    // A cancelled run, and the resumed run that finishes it.
+    let backend = rate_backend(true, false, None, Some("k"));
+    let mut interrupted = request("rate_interrupted", 3, 256, None, backend);
+    interrupted.max_host_memory = Some(1);
+    interrupted.poll = Duration::from_millis(1);
+    let control = JobControl::new();
+    let outcome = focusforge_core::pipeline::run(
+        &interrupted,
+        &CancelAfterFirstUnit(Arc::clone(&control)),
+        control,
+        None,
+    )
+    .expect("a cancel is not an error");
+    assert!(
+        matches!(outcome, FuseOutcome::Cancelled { .. }),
+        "cancelled"
+    );
+    assert_eq!(rates(backend), [], "a cancelled run");
+    interrupted.resume = true;
+    let report = finished(&interrupted);
+    assert!(report.resumed_units > 0, "the run resumes");
+    assert_eq!(rates(backend), [], "a resumed run");
+}
+
+/// Featureless smoothing has no device kernel: a Laplacian or depth-map run
+/// with it on keeps to the host before the device verdict is asked, and
+/// reports why; with it off the verdict is asked.
+#[test]
+fn featureless_smoothing_keeps_the_run_on_the_host_before_the_verdict() {
+    for id in ["laplacian", "depth-map"] {
+        for smoothing in [None, Some(0.5)] {
+            let label = format!("featureless_{id}_{}", smoothing.is_some());
+            let mut explicit = ParamValues::new();
+            if id == "laplacian" {
+                explicit.insert("levels".to_string(), ParamValue::Int(2));
+            }
+            if let Some(t) = smoothing {
+                explicit.insert("featureless-smoothing".to_string(), ParamValue::Float(t));
+            }
+            let mut request = base_request(&label, mantis_frames(3), explicit);
+            request.algorithm = registry::find_stack(id).expect("the algorithm is registered");
+            request.tile_size = Some(256);
+            request.cache = false;
+            let backend = verdict_backend(false, false);
+            request.backend = Some(backend);
+            let FuseOutcome::Completed(report) =
+                focusforge_core::pipeline::run(&request, &NoopObserver, JobControl::new(), None)
+                    .unwrap_or_else(|err| panic!("{label}: {err}"))
+            else {
+                panic!("{label}: expected a completed run");
+            };
+            assert_eq!(backend.fused.load(Ordering::SeqCst), 0, "{label}: no tile");
+            assert_eq!(report.device_tiles, 0, "{label}");
+            let asked = backend.asked.lock().unwrap().len();
+            match smoothing {
+                None => {
+                    assert_eq!(asked, 1, "{label}: the verdict is asked");
+                    assert_eq!(report.gpu_fallback, None, "{label}");
+                }
+                Some(_) => {
+                    assert_eq!(asked, 0, "{label}: the verdict is never asked");
+                    assert_eq!(
+                        report.gpu_fallback.as_deref(),
+                        Some("featureless smoothing has no GPU kernel; continuing on the CPU path"),
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
 }

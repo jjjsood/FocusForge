@@ -22,11 +22,15 @@ export component FFDialog inherits FFModalPanel {
     in property <string> info: "";
     // Whether a rule separates the body from the info line.
     in property <bool> divider: true;
-    in property <string> cancel-label: "Cancel";
+    in property <string> cancel-label: @tr("Dialog, button" => "Cancel");
+    in property <string> cancel-tooltip: @tr("Dialog, cancel tooltip" => "Leave this dialog and change nothing");
     in property <string> secondary-label: "";
+    in property <string> secondary-tooltip: "";
     in property <string> tertiary-label: "";
+    in property <string> tertiary-tooltip: "";
     in property <length> secondary-width: 160px;
-    in property <string> confirm-label: "Confirm";
+    in property <string> confirm-label: @tr("Dialog, button" => "Confirm");
+    in property <string> confirm-tooltip: @tr("Dialog, confirm tooltip" => "Carry out what this dialog asks");
     in property <string> confirm-kind: "primary";
     // False leaves the top-right close control out.
     in property <bool> closable: true;
@@ -40,7 +44,12 @@ export component FFDialog inherits FFModalPanel {
     close-requested => { root.cancelled(); }
     tone-rule: root.tone == "warning" ? "warning" : root.tone == "caution" ? "caution" : "none";
 
-    VerticalLayout {
+    // The footer's width and the content's height fix the least panel; the
+    // width comes first, as wrapped text takes its height from it.
+    min-panel-width: footer.preferred-width + 2 * Theme.space-4;
+    min-panel-height: column.preferred-height;
+
+    column := VerticalLayout {
         padding: Theme.space-4;
         spacing: Theme.space-3;
 
@@ -128,13 +137,17 @@ export component FFDialog inherits FFModalPanel {
             }
         }
 
-        FFDialogFooter {
+        footer := FFDialogFooter {
             dimmed: root.close-dimmed;
             cancel-label: root.cancel-label;
+            cancel-tooltip: root.cancel-tooltip;
             secondary-label: root.secondary-label;
+            secondary-tooltip: root.secondary-tooltip;
             tertiary-label: root.tertiary-label;
+            tertiary-tooltip: root.tertiary-tooltip;
             secondary-width: root.secondary-width;
             confirm-label: root.confirm-label;
+            confirm-tooltip: root.confirm-tooltip;
             confirm-kind: root.confirm-kind;
             cancelled => { root.cancelled(); }
             secondary-pressed => { root.secondary-pressed(); }

@@ -6,7 +6,7 @@ A journey is one whole user path through the FocusForge window, written as 20 to
 
 ```
 # Fuse a stack for the first time
-Start: --open fixtures/mantis-64/frames
+Start: --language en --open fixtures/mantis-64/frames
 ## Fuse and keep
 1. Click **Fuse stack** (`FFToolbar::fuse-button`).
    Expect: (within 60 s) a dialog titled "Keep this fused result?" shows two buttons, "Discard" and "Keep".
@@ -16,7 +16,7 @@ Start: --open fixtures/mantis-64/frames
 ```
 
 - `# Title` names the path; the file is `NN-<flow>.md`.
-- `Start:` holds the arguments for `focusforge-gui`. Inputs come from `fixtures/` only.
+- `Start:` holds the arguments for `focusforge-gui`. It always names the window language (`--language en` unless the journey is about another one), so the `Expect:` texts hold on any system language. Inputs come from `fixtures/` only.
 - `## Section` lines group steps. Steps are numbered across the whole file; each is one action with the visible label and the element name in backticks (`Component::id`): `Click`, `Drag` (press on the element, move to a window point, release), `Hover` (put the pointer on the element, no click), `Type "text" into` a field (click the field, then type the text), `Alt+click` (click with Alt held) or `Press <Key>` (a key such as Escape, Return, Down, Left or Right, sent to the control that holds the keyboard focus; the name may be left out).
 - An id followed by a number (`FFSlider::drag-area` 1, also written "instance 1" or "match 1") is that element of the id in the window's tree order, counted from 0.
 - Each step has one indented `Expect:` line naming something visible: text, enabled or greyed, present or gone, a count. `(within N s)` allows a wait. `Expect: Must not: …` marks a step that checks a refusal. `Expect: Check at end of section.` skips the check for a setup step; the section's last step carries it.

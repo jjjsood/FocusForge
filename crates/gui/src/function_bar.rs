@@ -5,10 +5,12 @@
 
 use crate::function_registry::{Availability, ChipFace, EditorFunction, FunctionGroup, FunctionId};
 use crate::input_map::{InputTable, key_caps};
+use crate::param_texts;
 use crate::settings_panel::{
     ParamDesc, ParamKind, ParamValue, ParamValues, RowKind, field_row_for, slider_fraction,
     step_decimals,
 };
+use crate::texts::{Text, TextKey};
 
 /// The dot's diameter range in px, from the smallest to the largest brush.
 const DOT_MIN: f32 = 2.0;
@@ -18,13 +20,17 @@ const DOT_MAX: f32 = 14.0;
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChipModel {
     pub id: FunctionId,
-    pub label: &'static str,
+    pub label: TextKey,
     /// The glyph's name, for a function drawn with an icon.
     pub icon: Option<&'static str>,
     /// The dot's diameter in px, for a function drawn with a size dot.
     pub dot_diameter: Option<f32>,
+    /// The size dot's colour; `None` draws it in the chip's own ink.
+    pub dot_color: Option<[u8; 3]>,
     /// The quieter text beside the label.
     pub value_text: Option<String>,
+    /// The (setting, variant) `value_text` names, when it is a choice.
+    pub value_choice: Option<(&'static str, String)>,
     pub active: bool,
     pub muted: bool,
     pub open: bool,
@@ -36,12 +42,12 @@ pub struct ChipModel {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchRow {
     pub id: FunctionId,
-    pub label: &'static str,
+    pub label: TextKey,
     pub icon: Option<&'static str>,
     pub dot_diameter: Option<f32>,
     pub key_caps: Vec<String>,
     /// Why the function is unavailable, when it is.
-    pub reason: Option<&'static str>,
+    pub reason: Option<TextKey>,
     pub muted: bool,
     pub pinned: bool,
     /// Whether the row's pin button can be pressed: a pinned row can always
@@ -70,8 +76,10 @@ pub fn pin_enabled<T: Copy + PartialEq>(pins: &[T], id: T) -> bool {
 }
 
 /// The search list's footer: the pin count.
-pub fn pin_footer(count: usize) -> String {
-    format!("{count} of {PIN_LIMIT} pinned")
+pub fn pin_footer(count: usize) -> Text {
+    Text::new(TextKey::FunctionSearchPinned)
+        .value(PIN_LIMIT.to_string())
+        .count(count)
 }
 
 /// Whether the bar holds a temporary chip beside a full set of pins, the
@@ -83,7 +91,7 @@ pub fn full_bar(pinned: usize, temporary: bool) -> bool {
 /// The search rows of one registry group, under its heading.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchGroup {
-    pub label: &'static str,
+    pub label: TextKey,
     pub rows: Vec<SearchRow>,
 }
 
@@ -93,13 +101,18 @@ fn matches_query(label: &str, query: &str) -> bool {
     label.to_lowercase().contains(&query.trim().to_lowercase())
 }
 
-/// The rows whose label matches `query`, grouped in order of each group's
-/// first row; a group with no matching row is left out.
-pub fn search_groups(rows: Vec<(FunctionGroup, SearchRow)>, query: &str) -> Vec<SearchGroup> {
+/// The rows whose shown name, which `words` gives per id, matches `query`,
+/// grouped in order of each group's first row; a group with no matching row is
+/// left out.
+pub fn search_groups<'a>(
+    rows: Vec<(FunctionGroup, SearchRow)>,
+    query: &str,
+    words: impl Fn(FunctionId) -> &'a str,
+) -> Vec<SearchGroup> {
     let mut groups: Vec<(FunctionGroup, SearchGroup)> = Vec::new();
     for (group, row) in rows
         .into_iter()
-        .filter(|(_, row)| matches_query(row.label, query))
+        .filter(|(_, row)| matches_query(words(row.id), query))
     {
         match groups.iter_mut().find(|(g, _)| *g == group) {
             Some((_, found)) => found.rows.push(row),
@@ -124,13 +137,15 @@ pub struct FlyoutRow {
     pub kind: &'static str,
     pub id: String,
     pub label: String,
+    /// The setting's help sentence, the caption's tooltip.
+    pub help: String,
     /// A slider's readout, an enum's selected label; empty for a switch.
     pub value_text: String,
     /// A slider's thumb position, `0.0..=1.0`.
     pub fraction: f32,
     pub choices: Vec<String>,
     pub choice_ids: Vec<String>,
-    /// An enum's selected label.
+    /// An enum's selected variant id.
     pub selected: String,
     /// A switch's state.
     pub on: bool,
@@ -140,11 +155,13 @@ pub struct FlyoutRow {
 /// One function's flyout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlyoutModel {
-    pub title: &'static str,
+    /// The schema the rows' texts are looked up in ([`crate::param_texts`]).
+    pub schema: String,
+    pub title: TextKey,
     pub key_caps: Vec<String>,
-    pub how_to: Option<&'static str>,
+    pub how_to: Option<TextKey>,
     /// The reason a function is unavailable.
-    pub notice: Option<&'static str>,
+    pub notice: Option<TextKey>,
     pub rows: Vec<FlyoutRow>,
     /// Every row is dimmed and refuses edits.
     pub locked: bool,
@@ -161,7 +178,8 @@ fn flyout_row(
     locked: bool,
 ) -> FlyoutRow {
     let value = value_of(desc, values);
-    let row = field_row_for(&entry.id.to_string(), desc, value, false, None);
+    let id = entry.id.to_string();
+    let row = field_row_for(&param_texts::function(&id), &id, desc, value, false, None);
     let unit = entry.unit(&desc.id);
     let (kind, value_text) = match row.kind {
         RowKind::LogFloat => (
@@ -182,12 +200,13 @@ fn flyout_row(
         kind,
         id: row.id,
         label: row.label,
+        help: row.help,
         value_text,
         fraction: row.fraction,
         choices: row.choices,
         choice_ids: row.choice_ids,
         selected: if kind == "enum" {
-            row.value_text
+            row.selected.clone()
         } else {
             String::new()
         },
@@ -226,10 +245,15 @@ pub fn chip_model(
         }),
         ChipFace::Icon(_) => None,
     };
-    let value_text = entry.value_setting.and_then(|setting| {
+    let shown = entry.value_setting.and_then(|setting| {
         let desc = set.iter().find(|d| d.id == setting)?;
-        Some(flyout_row(entry, desc, values, muted).value_text)
+        Some((setting, flyout_row(entry, desc, values, muted)))
     });
+    let value_choice = shown
+        .as_ref()
+        .filter(|(_, row)| row.kind == "enum")
+        .map(|(setting, row)| (*setting, row.selected.clone()));
+    let value_text = shown.map(|(_, row)| row.value_text);
     ChipModel {
         id: entry.id,
         label: entry.label,
@@ -238,7 +262,9 @@ pub fn chip_model(
             ChipFace::SizeDot { .. } => None,
         },
         dot_diameter,
+        dot_color: None,
         value_text,
+        value_choice,
         active: !muted && entry.id == selected,
         muted,
         open,
@@ -261,6 +287,7 @@ pub fn flyout_model(
     };
     let locked = notice.is_some();
     FlyoutModel {
+        schema: param_texts::function(&entry.id.to_string()),
         title: entry.label,
         key_caps: entry.key(table).map(|t| key_caps(&t)).unwrap_or_default(),
         how_to: entry.how_to,
@@ -300,64 +327,84 @@ mod tests {
         FunctionId::ALL.into_iter().map(row).collect()
     }
 
+    /// Words unlike the English labels, as another language shows them.
+    fn words(id: FunctionId) -> &'static str {
+        match id {
+            FunctionId::Brush => "Pinsel",
+            FunctionId::Pipette => "Farbw\u{e4}hler",
+        }
+    }
+
     fn found(query: &str) -> Vec<FunctionId> {
-        search_groups(registry_rows(), query)
+        search_groups(registry_rows(), query, words)
             .into_iter()
             .flat_map(|g| g.rows)
             .map(|r| r.id)
             .collect()
     }
 
+    // tier: synthetic; layer: GUI controller
     #[test]
-    fn function_search_filter_matches_a_case_insensitive_substring_of_the_label() {
-        for query in ["pi", "PIP", "Pipette", "ette"] {
+    fn function_search_filter_matches_a_case_insensitive_substring_of_the_shown_words() {
+        for query in ["farb", "FARB", "Farbw\u{e4}hler", "W\u{c4}HLER"] {
             assert_eq!(found(query), [FunctionId::Pipette], "query {query:?}");
         }
-        assert_eq!(found("b"), [FunctionId::BRUSH]);
-        assert!(matches_query("Pipette", "PIPETTE"));
-        assert!(!matches_query("Pipette", "pipettes"));
+        assert_eq!(found("pins"), [FunctionId::BRUSH]);
+        for english in ["pipette", "brush", "preview", "fuse"] {
+            assert!(found(english).is_empty(), "query {english:?}");
+        }
         assert!(found("zzz").is_empty(), "no match, no group");
-        assert!(found("preview").is_empty() && found("fuse").is_empty());
     }
 
     #[test]
     fn function_search_filter_ignores_surrounding_whitespace() {
-        assert_eq!(found(" pipette "), [FunctionId::Pipette]);
-        assert_eq!(found("\tpi\n"), [FunctionId::Pipette]);
-        assert!(found("pi pette").is_empty(), "an inner space is searched");
+        assert_eq!(found(" pinsel "), [FunctionId::BRUSH]);
+        assert_eq!(found("\tfarb\n"), [FunctionId::Pipette]);
+        assert!(found("pin sel").is_empty(), "an inner space is searched");
         for blank in ["", " ", " \t\n"] {
             assert_eq!(found(blank), FunctionId::ALL, "query {blank:?} lists all");
         }
     }
 
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn function_search_filter_matches_a_row_without_words_only_when_blank() {
+        let unworded = |query| search_groups(registry_rows(), query, |_| "");
+        assert!(unworded("p").is_empty());
+        assert_eq!(unworded(" ")[0].rows.len(), FunctionId::ALL.len());
+    }
+
     #[test]
     fn function_search_filter_groups_by_first_appearance_and_drops_empty_groups() {
-        let groups = search_groups(registry_rows(), "");
+        let groups = search_groups(registry_rows(), "", words);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].label, FunctionGroup::Retouch.label());
         let ids: Vec<_> = groups[0].rows.iter().map(|r| r.id).collect();
         assert_eq!(ids, FunctionId::ALL, "registry order inside the group");
 
         let reversed: Vec<_> = registry_rows().into_iter().rev().collect();
-        let groups = search_groups(reversed, "");
+        let groups = search_groups(reversed, "", words);
         let ids: Vec<_> = groups[0].rows.iter().map(|r| r.id).collect();
         assert_eq!(ids, [FunctionId::Pipette, FunctionId::BRUSH], "input order");
     }
 
     #[test]
     fn function_search_filter_survives_unusual_queries() {
-        for query in ["İ", "ß", "😀", "e\u{301}", "\u{0}"] {
+        for query in ["\u{130}", "\u{df}", "\u{1f600}", "e\u{301}", "\u{0}"] {
             assert!(found(query).is_empty(), "query {query:?}");
         }
-        let long = "pipette".repeat(10_000 / 7 + 1);
+        let long = "pinsel".repeat(10_000 / 6 + 1);
         assert!(found(&long).is_empty());
-        assert!(!matches_query("İstanbul", "x"));
-        assert!(matches_query("ß", "ß"));
+        assert!(!matches_query("\u{130}stanbul", "x"));
+        assert!(matches_query("\u{df}", "\u{df}"));
     }
 
     #[test]
     fn function_search_filter_labels_the_group() {
-        assert_eq!(FunctionGroup::Retouch.label(), "Retouch");
+        assert_eq!(
+            FunctionGroup::Retouch.label(),
+            TextKey::FunctionHeadingRetouch
+        );
     }
 
     /// Every pin set of zero to three ids drawn from `ids`, in every order.
@@ -436,7 +483,12 @@ mod tests {
     #[test]
     fn pin_rules_footer_counts_the_pins() {
         for count in 0..=PIN_LIMIT {
-            assert_eq!(pin_footer(count), format!("{count} of 3 pinned"));
+            assert_eq!(
+                pin_footer(count),
+                Text::new(TextKey::FunctionSearchPinned)
+                    .value("3")
+                    .count(count)
+            );
         }
     }
 

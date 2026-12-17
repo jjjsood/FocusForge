@@ -16,6 +16,16 @@ slow-timeout = { period = "60s", terminate-after = 15 }
 filter = 'binary_id(focusforge-cli::it) & test(/^stack_cli::/)'
 slow-timeout = { period = "60s", terminate-after = 30 }
 
+# The twelve text-fit walks open every window in one language: the six
+# `texts_fit_in_*` take about 40 to 50 s each, the six
+# `dialogs_and_overlays_fit_in_*` about 20 s. They start first (priority). On
+# windows-2022, 5-16x slower, one walk takes 3-11 minutes against the 15-minute
+# kill above, so they get 30 minutes like `stack_cli`.
+[[profile.default.overrides]]
+filter = 'binary_id(focusforge-gui::it) & test(/^window_language::(texts_fit_in_|dialogs_and_overlays_fit_in_)/)'
+priority = 50
+slow-timeout = { period = "60s", terminate-after = 30 }
+
 # The peak-memory binaries read their peaks from a counting allocator, and a
 # loaded host lowers the readings (a laplacian tile: 664-768 kB idle, 537-554 kB
 # with every core busy). Each of their tests runs with nothing beside it, and
