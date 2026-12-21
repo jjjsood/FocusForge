@@ -15539,6 +15539,69 @@ fn checkpoint_source_view_frame_pane_shows_the_checkpoint_render() {
     assert!(matches!(c.frame_pane(), Some(FramePane::Frame(..))));
 }
 
+/// Three 64 x 48 JPEG frames in a fresh directory `name`.
+fn jpeg_frames(name: &str) -> Vec<PathBuf> {
+    let dir = common::tree(name);
+    (0..3u8)
+        .map(|index| {
+            let pixels: Vec<u8> = (0..64 * 48 * 3)
+                .map(|i| (i % 251) as u8 ^ (index * 40))
+                .collect();
+            let mut bytes = Vec::new();
+            jpeg_encoder::Encoder::new(&mut bytes, 90)
+                .encode(&pixels, 64, 48, jpeg_encoder::ColorType::Rgb)
+                .expect("frame encodes");
+            let path = dir.join(format!("{index:02}.jpg"));
+            fs::write(&path, bytes).expect("frame file");
+            path
+        })
+        .collect()
+}
+
+#[test]
+fn checkpoint_source_view_shows_a_result_of_every_frame_format() {
+    let raw = common::raw_files("csv_formats_raw_frames");
+    let tiff = (0..3).map(|i| common::fixture_frame("mantis-64", i));
+    let stacks = [
+        ("tiff", tiff.collect()),
+        ("raw", raw.sources.clone()),
+        ("jpeg", jpeg_frames("csv_formats_jpeg_frames")),
+    ];
+    for (format, sources) in stacks {
+        let mut c = scratch_controller(&format!("csv_formats_{format}"));
+        assert!(matches!(
+            common::open_and_settle(&mut c, &sources),
+            OpenOutcome::Opened(_)
+        ));
+        c.set_align_algorithm("dummy-align");
+        common::fuse(&mut c);
+        common::fuse(&mut c);
+        common::open_session(&mut c);
+        let keys = checkpoint_keys(&c);
+        assert_eq!(keys.len(), 2, "{format}: both fuses are listed");
+        for key in keys {
+            c.select_image_row(checkpoint_row(&c, &key));
+            common::settle_session(&mut c);
+            let pane = c.frame_pane();
+            assert!(
+                matches!(pane, Some(FramePane::Checkpoint(_))),
+                "{format}: {key} is a result and shows at once: {pane:?}"
+            );
+            let mut canvas = focusforge_gui::bridge::Canvas::default();
+            canvas.show_frame_pane(pane, &key);
+            assert!(
+                canvas.frame_refusal().is_empty(),
+                "{format}: the left pane shows {key}"
+            );
+            let samples = left_pane_tile(&c, Rect::new(0, 0, 16, 16));
+            assert!(
+                samples.iter().any(|&sample| sample != 0),
+                "{format}: {key} reads as a picture"
+            );
+        }
+    }
+}
+
 /// The Results row of the editor list holding `key`.
 fn results_row(c: &AppController, key: &str) -> focusforge_gui::images::ImageRow {
     c.images_panel().rows[checkpoint_row(c, key)].clone()
@@ -17178,21 +17241,7 @@ fn raw_store_without_disk_space_falls_back_to_develop() {
 fn a_jpeg_tab_starts_no_developed_fill() {
     use focusforge_core::pipeline::VolumeSpace;
 
-    let dir = common::tree("jpeg_no_fill_frames");
-    let sources: Vec<PathBuf> = (0..3u8)
-        .map(|index| {
-            let pixels: Vec<u8> = (0..64 * 48 * 3)
-                .map(|i| (i % 251) as u8 ^ (index * 40))
-                .collect();
-            let mut bytes = Vec::new();
-            jpeg_encoder::Encoder::new(&mut bytes, 90)
-                .encode(&pixels, 64, 48, jpeg_encoder::ColorType::Rgb)
-                .expect("frame encodes");
-            let path = dir.join(format!("{index:02}.jpg"));
-            fs::write(&path, bytes).expect("frame file");
-            path
-        })
-        .collect();
+    let sources = jpeg_frames("jpeg_no_fill_frames");
     let mut c = scratch_controller("jpeg_no_fill");
     assert!(matches!(
         common::open_and_settle(&mut c, &sources),

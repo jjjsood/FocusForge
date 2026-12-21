@@ -282,7 +282,8 @@ impl FrameSource {
     /// the list served by the shared reader takes its size and sample count
     /// from that reader and is checked for existence alone; a file that no
     /// longer parses is refused by the pane read. Any other frame has its
-    /// header read on every call.
+    /// header read on every call; a file outside the list may also be a
+    /// staged composite ([`TiffStack::open_staged`]).
     /// Nothing is left open on failure.
     pub fn set(
         &mut self,
@@ -318,9 +319,18 @@ impl FrameSource {
                         std::slice::from_ref(&path.to_path_buf()),
                         budget,
                         Some(self.precision),
-                    )?
+                    )
                 };
-                let single: Arc<dyn FrameReader> = Arc::from(single.reader);
+                // A result's render is no listed frame, and a RAW fuse
+                // writes it as float samples, which only the staged open
+                // accepts.
+                let single: Arc<dyn FrameReader> = match single {
+                    Ok(single) => Arc::from(single.reader),
+                    Err(err) if listed.is_none() => {
+                        Arc::new(TiffStack::open_staged(path).map_err(|_| err)?)
+                    }
+                    Err(err) => return Err(err),
+                };
                 let _scope = measurement_scope("gui_frame_open_reader");
                 // Moved in, so an unused probe is dropped inside the span.
                 let single = single;

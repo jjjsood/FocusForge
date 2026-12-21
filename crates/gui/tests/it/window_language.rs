@@ -4136,7 +4136,11 @@ fn toolbar_states() -> Vec<State> {
             format!("capture toolbar {state}"),
             "AppWindow::toolbar",
             move |p| {
-                let reason = p.app.global::<Shell>().get_start_capture_reason();
+                // Resume's reason, when it has one, takes the line before Start's.
+                let shell = p.app.global::<Shell>();
+                let reason = Some(shell.get_capture_resume_reason())
+                    .filter(|resume| !resume.is_empty())
+                    .unwrap_or_else(|| shell.get_start_capture_reason());
                 p.found(&format!("FFToolbar::{id}")) && (reason.is_empty() || p.draws(reason))
             },
             move |w| {
@@ -4144,6 +4148,7 @@ fn toolbar_states() -> Vec<State> {
                 let shell = w.app.global::<Shell>();
                 shell.set_toolbar_run_state(state.into());
                 let reason = reason.map_or_else(String::new, |key| say(w, Text::new(key)));
+                shell.set_capture_resume_reason(reason.clone().into());
                 shell.set_start_capture_reason(reason.into());
             },
         ));

@@ -5706,6 +5706,22 @@ fn checkpoint_source_view_unreadable_scratch_render_is_refused_as_a_checkpoint()
     );
 }
 
+#[test]
+fn checkpoint_source_view_opens_a_float_composite() {
+    use focusforge_gui::FramePane;
+
+    let dir = common::tree("csv_float_composite");
+    let composite = dir.join("composite.tif");
+    let samples = vec![0.25f32; (common::RAW_W * common::RAW_H * 3) as usize];
+    common::write_float_composite(&composite, &samples);
+    let mut canvas = focusforge_gui::bridge::Canvas::default();
+    canvas.show_frame_pane(Some(FramePane::Checkpoint(composite)), "Focus map");
+    assert!(
+        canvas.frame_refusal().is_empty(),
+        "a RAW fuse's composite is float and shows as any result does"
+    );
+}
+
 /// One repaint's view of the composite ring: whether a preview layer is on the
 /// cursor, and whether the Composite's retained samples at the press point
 /// differ from the pre-stroke ones.

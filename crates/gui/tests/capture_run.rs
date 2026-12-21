@@ -82,6 +82,7 @@ impl Run {
     ) -> Self {
         let mut controller = controller(Some(config.path().to_path_buf()));
         controller.set_scratch_root_for_test(config.path().join("scratch"));
+        controller.set_output_folder_for_test(config.path().join("pictures"));
         let w = common::headless(controller);
         let folder = config.path().join("run");
         act_open(&w, |c| {
@@ -2067,7 +2068,11 @@ fn capture_run_view_images_and_last_run() {
     assert!(run.w.shows(&title) && run.w.shows(&names[0]));
 
     // The reopened tab's output folder holds no unfinished run, so the toolbar
-    // offers no Resume and the card names none.
+    // offers no Resume and the card names none. A reopened tab starts on the
+    // default folder, which on a machine in use holds runs of its own, so the
+    // test opens it on an empty one.
+    let empty = run.config.path().join("empty");
+    act_open(&run.w, |c| c.set_output_folder_for_test(empty));
     run.reopen_tab();
     let unoffered = RunCard {
         lines: Vec::new(),

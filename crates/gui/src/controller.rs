@@ -3630,6 +3630,9 @@ pub struct AppController {
     /// live under whatever directory the test handed in, so a test run never
     /// depends on -- or collides with -- a shared directory.
     scratch_root_for_test: Option<PathBuf>,
+    /// Test-only override for the folder a Live stack tab opens on, in place of
+    /// the user's pictures folder, which may hold runs of its own.
+    output_folder_for_test: Option<PathBuf>,
     /// The scratch root start-up settled on ([`AppController::install_working_folder`]).
     scratch_root_installed: Option<PathBuf>,
     /// Test-only answer to the free-space query that precedes a developed-frame
@@ -3927,6 +3930,12 @@ impl AppController {
     /// active tab can edit, so editor-mode input reaches a tab that cannot.
     pub fn set_mode_for_test(&mut self, mode: ShellMode) {
         self.state.mode = mode;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    /// Test-only: opens every new Live stack tab on `folder`.
+    pub fn set_output_folder_for_test(&mut self, folder: PathBuf) {
+        self.output_folder_for_test = Some(folder);
     }
 
     #[cfg(feature = "test-hooks")]
@@ -9202,9 +9211,13 @@ impl AppController {
     /// "Take live stack": opens the Live stack tab after the last project tab
     /// unless it is open already, and selects it.
     pub fn take_live_stack(&mut self) {
-        self.state
-            .live_stack
-            .get_or_insert_with(|| LiveStack::new(live_stack::default_output_folder()));
+        self.state.live_stack.get_or_insert_with(|| {
+            LiveStack::new(
+                self.output_folder_for_test
+                    .clone()
+                    .unwrap_or_else(live_stack::default_output_folder),
+            )
+        });
         self.refresh_capture_folder();
         self.set_active_tab(None);
         self.state.live_stack_selected = true;

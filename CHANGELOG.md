@@ -6,6 +6,10 @@ Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 
 ## [Unreleased]
 
+### Fixed
+
+- In the editor, clicking a result of a RAW stack under Sources shows it in the left pane, so you can paint from it; it used to show "Cannot show this checkpoint".
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
