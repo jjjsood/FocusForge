@@ -167,6 +167,8 @@ export component AppWindow inherits FFKeyRoot {
     // pressed/released key's unicode, the three bools its modifiers.
     callback canvas-key-pressed(string, bool, bool, bool);
     callback canvas-key-released(string, bool, bool, bool);
+    out property <length> canvas-x: canvas-ground.x;
+    out property <length> canvas-y: canvas-ground.y;
     out property <length> canvas-pane-left-x: canvas.pane-left-x;
     out property <length> canvas-pane-right-x: canvas.pane-right-x;
     out property <length> canvas-pane-left-y: canvas.pane-left-y;

@@ -17,7 +17,7 @@ export component FFCanvas inherits Rectangle {
     // Whether editor mode is active -- the right pane's accent border and
     // the brush cursor both show only then.
     in property <bool> editor-mode: false;
-    out property <bool> pane-hovered: hit-area.has-hover
+    out property <bool> pane-hovered: (hit-area.has-hover || pinch.active)
         && ((pane-left.visible && hit-area.mouse-x >= pane-left.x
                 && hit-area.mouse-x <= pane-left.x + pane-left.width
                 && hit-area.mouse-y >= pane-left.y
@@ -72,6 +72,25 @@ export component FFCanvas inherits Rectangle {
                 event.modifiers.alt);
         }
         moved => { Shell.canvas-dragged(self.mouse-x, self.mouse-y); }
+    }
+
+    // Takes the pinches `pinch` refuses: a `TouchArea` they reached would
+    // count them as a hover that never ends.
+    ScaleRotateGestureHandler {
+        width: 100%;
+        height: 100%;
+    }
+
+    pinch := ScaleRotateGestureHandler {
+        width: 100%;
+        height: 100%;
+        // A running pinch takes the hover from the hit area; `active` keeps
+        // the handler enabled through it.
+        enabled: hit-area.has-hover || self.active;
+        started => { Shell.canvas-pinched(0, self.scale, self.center.x, self.center.y); }
+        updated => { Shell.canvas-pinched(2, self.scale, self.center.x, self.center.y); }
+        ended => { Shell.canvas-pinched(1, self.scale, self.center.x, self.center.y); }
+        cancelled => { Shell.canvas-pinched(1, self.scale, self.center.x, self.center.y); }
     }
 
     pane-left := FFPane {

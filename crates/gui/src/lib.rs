@@ -103,6 +103,11 @@ pub mod gpu_canvas;
 /// `winit`. `pub` so `src/main.rs` can install it on an `AppWindow`.
 pub mod bridge;
 
+/// Trackpad pinches under X11, read on a second X server connection. `pub`
+/// so `bridge::x11_pinched` can name its [`x11_pinch::Pinch`].
+#[cfg(target_os = "linux")]
+pub mod x11_pinch;
+
 /// Writes a `Window::take_snapshot()` buffer to a PNG file, for
 /// `--screenshot`.
 pub mod screenshot;

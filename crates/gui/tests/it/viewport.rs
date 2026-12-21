@@ -10,9 +10,10 @@ use slint::ComponentHandle as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use focusforge_gui::AppController;
-use focusforge_gui::input_map::{Button, Modifiers, PointerKind};
-use focusforge_gui::viewport::{ImageSize, PaneRect, backdrop_draw, fit, fit_two, stops};
+use focusforge_gui::canvas::PaneSource;
+use focusforge_gui::input_map::{Action, ActionEvent, Button, Modifiers, PointerKind};
+use focusforge_gui::viewport::{ImageSize, PaneDraw, PaneRect, backdrop_draw, fit, fit_two, stops};
+use focusforge_gui::{AppController, ShellEvent, ShellMode};
 
 const NONE: Modifiers = Modifiers::NONE;
 
@@ -975,6 +976,203 @@ fn rendering_switches_at_one_to_one() {
 }
 
 // ---------------------------------------------------------------------
+// Trackpad scroll pans; the wheel keeps its bindings.
+// ---------------------------------------------------------------------
+
+/// An editor over a finished 64 px stack, its panes of unequal size.
+fn editor_with_unequal_panes(name: &str) -> AppController {
+    let mut controller = common::editor_controller(name);
+    controller.set_pane_geometry(
+        PaneRect {
+            x: 0.0,
+            y: 0.0,
+            width: 40.0,
+            height: 30.0,
+            scale_factor: 1.0,
+        },
+        PaneRect {
+            x: 100.0,
+            y: 0.0,
+            width: 50.0,
+            height: 36.0,
+            scale_factor: 1.0,
+        },
+    );
+    controller
+}
+
+/// [`editor_with_unequal_panes`] zoomed until the image overflows both.
+fn zoomed_editor(name: &str) -> AppController {
+    let mut controller = editor_with_unequal_panes(name);
+    for _ in 0..5 {
+        controller.zoom_in();
+    }
+    controller
+}
+
+/// Where the image's own origin lands in its pane, in logical pixels.
+fn origin(draw: PaneDraw) -> (f32, f32) {
+    let scale = draw.dst.2 / draw.src.2 as f32;
+    (
+        draw.dst.0 - draw.src.0 as f32 * scale,
+        draw.dst.1 - draw.src.1 as f32 * scale,
+    )
+}
+
+/// The input events among `events`, draining it.
+fn inputs(events: &std::sync::Mutex<Vec<ShellEvent>>) -> Vec<ActionEvent> {
+    events
+        .lock()
+        .unwrap()
+        .drain(..)
+        .filter_map(|event| match event {
+            ShellEvent::Input(input) => Some(input),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn trackpad_scroll_pans_the_view_by_the_delta() {
+    let mut c = zoomed_editor("trackpad_pan");
+    let events = common::record_events(&mut c);
+    let brush = c.brush_toolbar_view().size;
+    let readout = c.zoom_readout();
+
+    // `None` is the main window at that cursor; `Some` a comparison window.
+    let targets = [
+        (None, (20.0, 15.0)),
+        (None, (120.0, 18.0)),
+        (Some(PaneSource::Composite), (25.0, 18.0)),
+        (Some(PaneSource::Frame), (20.0, 15.0)),
+    ];
+    for (pane, (x, y)) in targets {
+        for (dx, dy) in [(7.0, 0.0), (0.0, -5.5), (-6.25, 4.5)] {
+            let label = format!("{pane:?} at {x},{y} by {dx},{dy}");
+            let before = [c.frame_draw().unwrap(), c.plane_draw().unwrap()].map(origin);
+
+            c.set_scroll_from_trackpad(true);
+            match pane {
+                Some(pane) => c.wheel_for_pane(pane, dx, dy, x, y, NONE),
+                None => c.wheel(dx, dy, x, y, NONE),
+            }
+
+            let after = [c.frame_draw().unwrap(), c.plane_draw().unwrap()].map(origin);
+            for (a, b) in after.into_iter().zip(before) {
+                assert!(
+                    (a.0 - b.0 - dx).abs() < 1e-3 && (a.1 - b.1 - dy).abs() < 1e-3,
+                    "{label}: moved from {b:?} to {a:?}"
+                );
+            }
+            assert_eq!(
+                inputs(&events),
+                [ActionEvent::Update {
+                    action: Action::Pan,
+                    dx,
+                    dy
+                }],
+                "{label}"
+            );
+            assert_eq!(c.zoom_readout(), readout, "{label}");
+            assert_eq!(c.brush_toolbar_view().size, brush, "{label}");
+        }
+    }
+}
+
+/// Resting fingers send a zero delta, which must not end a fitted view.
+#[test]
+fn trackpad_scroll_with_no_movement_leaves_a_fitted_view_fitted() {
+    let mut rested = editor_with_unequal_panes("trackpad_rest");
+    let mut untouched = editor_with_unequal_panes("trackpad_rest_control");
+    let events = common::record_events(&mut rested);
+
+    rested.set_scroll_from_trackpad(true);
+    rested.wheel(0.0, 0.0, 20.0, 15.0, NONE);
+    assert_eq!(inputs(&events), []);
+
+    for c in [&mut rested, &mut untouched] {
+        c.set_pane_geometry(pane(200.0, 160.0), pane(200.0, 160.0));
+    }
+    assert_eq!(rested.zoom_readout(), untouched.zoom_readout());
+}
+
+#[test]
+fn trackpad_scroll_with_a_modifier_keeps_the_wheel_binding() {
+    let ctrl = Modifiers { ctrl: true, ..NONE };
+    let shift = Modifiers {
+        shift: true,
+        ..NONE
+    };
+    let alt = Modifiers { alt: true, ..NONE };
+    for mode in [ShellMode::Stacking, ShellMode::Editor] {
+        let mut c = AppController::new_with_mode_for_test(mode);
+        let events = common::record_events(&mut c);
+        for mods in [ctrl, shift, alt] {
+            for (dx, dy) in [(0.0, 60.0), (60.0, 0.0)] {
+                c.wheel(dx, dy, 0.0, 0.0, mods);
+                let wheel = inputs(&events);
+                c.set_scroll_from_trackpad(true);
+                c.wheel(dx, dy, 0.0, 0.0, mods);
+                assert_eq!(inputs(&events), wheel, "{mode:?} {mods:?} by {dx},{dy}");
+                // The comparison says nothing unless the wheel fires: a vertical
+                // delta does with Ctrl and with Shift.
+                if dy != 0.0 && !mods.alt {
+                    assert!(!wheel.is_empty(), "{mode:?} {mods:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scroll_without_a_source_is_a_wheel() {
+    let mut c = zoomed_editor("scroll_without_source");
+    let events = common::record_events(&mut c);
+    let wheel = ActionEvent::Fired {
+        action: Action::ZoomAtCursor,
+        steps: -60.0,
+    };
+
+    c.wheel(0.0, -60.0, 20.0, 15.0, NONE);
+    assert_eq!(
+        inputs(&events),
+        std::slice::from_ref(&wheel),
+        "on a fresh controller"
+    );
+
+    c.set_scroll_from_trackpad(true);
+    c.wheel(3.0, 4.0, 20.0, 15.0, NONE);
+    inputs(&events);
+    c.wheel(0.0, -60.0, 20.0, 15.0, NONE);
+    assert_eq!(inputs(&events), [wheel], "after a trackpad scroll");
+}
+
+#[test]
+fn trackpad_scroll_is_blocked_under_a_modal() {
+    let mut c = zoomed_editor("trackpad_blocked");
+    let events = common::record_events(&mut c);
+    let before = c.frame_draw().unwrap();
+
+    c.open_settings();
+    assert!(c.canvas_blocked());
+    c.set_scroll_from_trackpad(true);
+    c.wheel(7.0, -5.0, 20.0, 15.0, NONE);
+    assert_eq!(inputs(&events), []);
+    assert_eq!(c.frame_draw().unwrap(), before);
+
+    // The blocked scroll's source does not carry over to the next one.
+    c.close_settings();
+    c.wheel(0.0, -60.0, 20.0, 15.0, NONE);
+    assert_eq!(
+        inputs(&events),
+        [ActionEvent::Fired {
+            action: Action::ZoomAtCursor,
+            steps: -60.0
+        }]
+    );
+}
+
+// ---------------------------------------------------------------------
 // Wheel input repaints through the pointer gate, in an installed window.
 // ---------------------------------------------------------------------
 
@@ -1446,4 +1644,349 @@ fn guarded_refuses_a_physical_step_past_the_texture_limit() {
     let physical = viewport.draw(img, pane_at(400.0, 400.0, 2.0)).unwrap();
     assert_eq!((physical.step.get(), physical.extent()), (1, (1000, 1000)));
     assert!(physical.guarded(img, 600).is_none());
+}
+
+// ---------------------------------------------------------------------
+// Stepless zoom: a pinch sets any scale between the ladder's two ends.
+// ---------------------------------------------------------------------
+
+#[test]
+fn pinch_zoom_keeps_anchor() {
+    let images = [image(1000, 1000), image(8192, 5464), image(1200, 3000)];
+    let pairs = [
+        (pane(400.0, 800.0), pane(900.0, 500.0)),
+        (pane(566.0, 748.0), pane(566.0, 748.0)),
+        (pane(640.0, 480.0), pane(300.0, 200.0)),
+    ];
+    let mut unclamped = 0;
+    let mut round_trips = 0;
+    for image in images {
+        for (left, right) in pairs {
+            let ladder = focusforge_gui::viewport::stops_two(image, left, right);
+            let (first, last) = (ladder[0], ladder[ladder.len() - 1]);
+            for (gesture, other) in [(left, right), (right, left)] {
+                let anchors = [
+                    (gesture.width * 0.5, gesture.height * 0.5),
+                    (gesture.width * 0.31, gesture.height * 0.77),
+                    (gesture.width, 0.0),
+                ];
+                for anchor in anchors {
+                    for start in [first * 1.3, 0.8, 1.7] {
+                        for factor in [1.07, 0.93, 1.6, 0.4, 12.0, 0.01] {
+                            let label = format!(
+                                "{image:?} {gesture:?}/{other:?} at {anchor:?}: {start} x {factor}"
+                            );
+                            let mut viewport = fit_two(image, left, right);
+                            let middle = (gesture.width / 2.0, gesture.height / 2.0);
+                            viewport.zoom_to(start, middle, image, gesture, other);
+                            viewport.pan_by_two(-13.0, 7.0, image, left, right);
+                            let start = viewport.scale();
+                            let source = viewport.to_source_in(anchor, gesture);
+
+                            viewport.zoom_to(start * factor, anchor, image, gesture, other);
+
+                            let scale = (start * factor).clamp(first, last);
+                            assert!(
+                                (viewport.scale() - scale).abs() < 1e-9,
+                                "{label}: scale {} instead of {scale}",
+                                viewport.scale()
+                            );
+                            let axis =
+                                |source: f64, anchor: f32, own: f32, smaller: f32, size: u32| {
+                                    let wanted =
+                                        source - (f64::from(anchor) - f64::from(own) / 2.0) / scale;
+                                    let visible = f64::from(smaller) / scale;
+                                    let size = f64::from(size);
+                                    let held = if visible >= size {
+                                        size / 2.0
+                                    } else {
+                                        wanted.clamp(visible / 2.0, size - visible / 2.0)
+                                    };
+                                    (held, held == wanted)
+                                };
+                            let x = axis(
+                                source.0,
+                                anchor.0,
+                                gesture.width,
+                                left.width.min(right.width),
+                                image.width,
+                            );
+                            let y = axis(
+                                source.1,
+                                anchor.1,
+                                gesture.height,
+                                left.height.min(right.height),
+                                image.height,
+                            );
+                            let centre = viewport.to_source_in(middle, gesture);
+                            assert!(
+                                (centre.0 - x.0).abs() < 1e-6 && (centre.1 - y.0).abs() < 1e-6,
+                                "{label}: centre {centre:?} instead of {x:?}, {y:?}"
+                            );
+                            let after = viewport.to_source_in(anchor, gesture);
+                            if x.1 {
+                                unclamped += 1;
+                                assert!((after.0 - source.0).abs() < 1e-6, "{label}: x drifts");
+                            }
+                            if y.1 {
+                                assert!((after.1 - source.1).abs() < 1e-6, "{label}: y drifts");
+                            }
+
+                            if scale == start * factor {
+                                round_trips += 1;
+                                let out = viewport.scale() / factor;
+                                viewport.zoom_to(out, anchor, image, gesture, other);
+                                assert!(
+                                    (viewport.scale() - start).abs() < 1e-9,
+                                    "{label}: back out to {}",
+                                    viewport.scale()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(unclamped > 100, "{unclamped} cases left the anchor free");
+    assert!(round_trips > 100, "{round_trips} round trips");
+}
+
+#[test]
+fn pinch_zoom_clamps_degenerate_factors() {
+    let image = image(3000, 2000);
+    let (left, right) = (pane(400.0, 800.0), pane(900.0, 500.0));
+    let ladder = focusforge_gui::viewport::stops_two(image, left, right);
+    let (first, last) = (ladder[0], ladder[ladder.len() - 1]);
+    let corner = (right.width, right.height);
+    let fitted = fit_two(image, left, right);
+
+    for (factor, expected) in [
+        (0.0, first),
+        (-1.0, first),
+        (f64::NEG_INFINITY, first),
+        (1e-30, first),
+        (f64::INFINITY, last),
+        (1e30, last),
+    ] {
+        for steps in [0, 3] {
+            let mut viewport = fitted;
+            viewport.zoom_steps_in(steps, corner, image, right, left);
+            assert!(
+                viewport.zoom_to(viewport.scale() * factor, corner, image, right, left),
+                "{factor} after {steps} steps: the view changes"
+            );
+            assert_eq!(viewport.scale(), expected, "{factor} after {steps} steps");
+            let centre = viewport.to_source_in((right.width / 2.0, right.height / 2.0), right);
+            for (centre, smaller, size) in [(centre.0, 400.0, 3000.0), (centre.1, 500.0, 2000.0)] {
+                let half = smaller / viewport.scale() / 2.0;
+                let (low, high) = if half * 2.0 >= size {
+                    (size / 2.0, size / 2.0)
+                } else {
+                    (half, size - half)
+                };
+                assert!(
+                    centre >= low - 1e-6 && centre <= high + 1e-6,
+                    "{factor} after {steps} steps: centre {centre} outside {low}..{high}"
+                );
+            }
+        }
+    }
+
+    for factor in [f64::NAN, 1.0] {
+        let mut viewport = fitted;
+        assert!(!viewport.zoom_to(viewport.scale() * factor, corner, image, right, left));
+        assert_eq!(viewport, fitted, "{factor} leaves a fitted view alone");
+        viewport.resize_two(image, pane(800.0, 800.0), pane(900.0, 900.0));
+        assert_eq!(
+            viewport,
+            fit_two(image, pane(800.0, 800.0), pane(900.0, 900.0)),
+            "{factor}: the fitted view still refits"
+        );
+    }
+
+    // A scale a resize left below the ladder stays on a factor of 1.
+    let mut low = fitted;
+    low.zoom_steps_in(-1, corner, image, right, left);
+    low.resize_two(image, pane(1600.0, 1600.0), pane(1600.0, 1600.0));
+    let before = low;
+    assert!(!low.zoom_to(low.scale(), corner, image, right, left));
+    assert_eq!(low, before);
+
+    // An image whose fit is the last stop: zooming further in keeps the fit.
+    let tiny = self::image(40, 40);
+    let fitted = fit_two(tiny, left, right);
+    let mut viewport = fitted;
+    assert!(!viewport.zoom_to(fitted.scale() * 2.0, corner, tiny, right, left));
+    assert_eq!(viewport, fitted);
+}
+
+#[test]
+fn step_from_between_stops_reaches_adjacent_stop() {
+    let (left, right) = (pane(400.0, 800.0), pane(900.0, 500.0));
+    let anchor = (200.0, 400.0);
+    // Fit 0.4 and fit about 0.048.
+    for image in [image(1000, 1000), image(8192, 5464)] {
+        let ladder = focusforge_gui::viewport::stops_two(image, left, right);
+        let top = ladder.len() - 1;
+        // Steps of 1 to 3 from `scale`. `below` and `above` are the stops on
+        // either side of it, the same stop twice when it is on one.
+        let steps = |scale: f64, below: usize, above: usize, label: &str| {
+            let mut start = fit_two(image, left, right);
+            start.zoom_to(scale, anchor, image, left, right);
+            assert_eq!(start.scale(), scale, "{image:?} {label}: start");
+            for n in 1..=3usize {
+                for (delta, stop) in [
+                    (n as i32, (below + n).min(top)),
+                    (-(n as i32), above.saturating_sub(n)),
+                ] {
+                    let mut viewport = start;
+                    viewport.zoom_steps_in(delta, anchor, image, left, right);
+                    assert_eq!(
+                        viewport.scale(),
+                        ladder[stop],
+                        "{image:?} {label}: {delta} steps from {scale}"
+                    );
+                }
+            }
+        };
+        for i in 0..top {
+            let (low, high) = (ladder[i], ladder[i + 1]);
+            steps(low + (high - low) * 0.001, i, i + 1, "just above a stop");
+            steps(high - (high - low) * 0.001, i, i + 1, "just below a stop");
+        }
+        for (i, &stop) in ladder.iter().enumerate() {
+            if i < top {
+                steps(stop + 1e-12, i, i, "a float error above a stop");
+            }
+            if i > 0 {
+                steps(stop - 1e-12, i, i, "a float error below a stop");
+            }
+        }
+    }
+}
+
+/// The logical px per source px the two panes are drawn at.
+fn drawn_scale(c: &AppController) -> f32 {
+    let draw = c.frame_draw().unwrap();
+    draw.dst.2 / draw.src.2 as f32
+}
+
+#[test]
+fn pinch_entry_scales_from_gesture_start() {
+    let mut c = editor_with_unequal_panes("pinch_entry");
+    // `None` is the main window at that canvas position, `Some` a comparison
+    // window at that pane-local one; then the pane-local anchor and its pane.
+    let targets = [
+        (None, (12.0, 9.0), (12.0, 9.0), PaneSource::Frame),
+        (None, (118.0, 22.0), (18.0, 22.0), PaneSource::Composite),
+        (
+            Some(PaneSource::Composite),
+            (18.0, 22.0),
+            (18.0, 22.0),
+            PaneSource::Composite,
+        ),
+        (
+            Some(PaneSource::Frame),
+            (12.0, 9.0),
+            (12.0, 9.0),
+            PaneSource::Frame,
+        ),
+    ];
+    for (pane, (x, y), anchor, side) in targets {
+        for first in [1.0f32, 1.5] {
+            let label = format!("{pane:?} at {x},{y}, first factor {first}");
+            c.fit();
+            for _ in 0..5 {
+                c.zoom_in();
+            }
+            let pinch = |c: &mut AppController, kind, factor: f32| match pane {
+                Some(pane) => c.pinch_for_pane(pane, kind, factor, x, y),
+                None => c.pinch(kind, factor, x, y),
+            };
+            let under_anchor = |c: &AppController| {
+                let draw = match side {
+                    PaneSource::Frame => c.frame_draw(),
+                    PaneSource::Composite => c.plane_draw(),
+                }
+                .unwrap();
+                let origin = origin(draw);
+                let scale = draw.dst.2 / draw.src.2 as f32;
+                ((anchor.0 - origin.0) / scale, (anchor.1 - origin.1) / scale)
+            };
+            let assert_scale = |c: &AppController, scale: f32, step: &str| {
+                let drawn = drawn_scale(c);
+                assert!(
+                    (drawn - scale).abs() < 1e-4,
+                    "{label}, {step}: {drawn} instead of {scale}"
+                );
+            };
+            let start = drawn_scale(&c);
+            let held = under_anchor(&c);
+
+            assert!(!pinch(&mut c, PointerKind::Down, first), "{label}");
+            assert_scale(&c, start, "start");
+            for factor in [1.2, 1.5, 0.9] {
+                assert!(pinch(&mut c, PointerKind::Move, first * factor), "{label}");
+                assert_scale(&c, start * factor, "update");
+                let now = under_anchor(&c);
+                assert!(
+                    (now.0 - held.0).abs() < 1e-3 && (now.1 - held.1).abs() < 1e-3,
+                    "{label}: the anchor moved from {held:?} to {now:?}"
+                );
+            }
+            assert!(!pinch(&mut c, PointerKind::Up, first), "{label}");
+            assert_scale(&c, start * 0.9, "end");
+            assert!(!pinch(&mut c, PointerKind::Move, 3.0), "{label}");
+            assert_scale(&c, start * 0.9, "update after the end");
+
+            pinch(&mut c, PointerKind::Down, first);
+            pinch(&mut c, PointerKind::Move, first * 1.1);
+            assert_scale(&c, start * 0.9 * 1.1, "the next pinch");
+            pinch(&mut c, PointerKind::Up, first * 1.1);
+
+            let left = drawn_scale(&c);
+            c.open_settings();
+            assert!(!pinch(&mut c, PointerKind::Down, first), "{label}");
+            assert!(!pinch(&mut c, PointerKind::Move, first * 1.3), "{label}");
+            c.close_settings();
+            assert!(!pinch(&mut c, PointerKind::Move, first * 1.3), "{label}");
+            assert_scale(&c, left, "started under a dialog");
+
+            pinch(&mut c, PointerKind::Down, first);
+            c.open_settings();
+            assert!(!pinch(&mut c, PointerKind::Move, first * 1.3), "{label}");
+            assert!(!pinch(&mut c, PointerKind::Up, first * 1.3), "{label}");
+            c.close_settings();
+            assert!(!pinch(&mut c, PointerKind::Move, first * 1.3), "{label}");
+            assert_scale(&c, left, "a dialog opened mid-gesture");
+        }
+    }
+}
+
+#[test]
+fn pinch_holds_background_work_like_the_wheel() {
+    use focusforge_gui::job::INTERACTION_QUIET;
+    use std::time::Instant;
+
+    let mut c = zoomed_editor("pinch_holds");
+    let held = |c: &AppController, at: Instant| c.previews_held_at_for_test(at);
+
+    c.open_settings();
+    c.pinch(PointerKind::Down, 1.0, 20.0, 15.0);
+    assert_eq!(held(&c, Instant::now()), Some(false), "under a dialog");
+    c.close_settings();
+
+    for kind in [PointerKind::Down, PointerKind::Move] {
+        let begun = Instant::now();
+        c.pinch(kind, 1.0, 20.0, 15.0);
+        let pinched = Instant::now();
+        let inside = begun + INTERACTION_QUIET - std::time::Duration::from_micros(1);
+        assert_eq!(held(&c, inside), Some(true), "{kind:?}");
+        assert_eq!(
+            held(&c, pinched + INTERACTION_QUIET),
+            Some(false),
+            "{kind:?}: the hold ends by itself"
+        );
+    }
 }

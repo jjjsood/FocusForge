@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,6 +18,8 @@ use slint::ComponentHandle;
 use slint::Model as _;
 use slint::winit_030::{CustomApplicationHandler, EventResult, WinitWindowAccessor, winit};
 use winit::event_loop::ActiveEventLoop;
+#[cfg(target_os = "linux")]
+use winit::platform::x11::ActiveEventLoopExtX11;
 use winit::window::WindowId;
 
 use crate::analytics::{AnalyticsView, RowValue};
@@ -59,6 +62,8 @@ use crate::rig::{Column, Control, RigEditor, split_unit};
 use crate::settings_panel::{HeadingState, PanelModel, RowKind, SettingsRow};
 use crate::texts::{self, Text, TextKey};
 use crate::viewport::{PaneDraw, PaneRect};
+#[cfg(target_os = "linux")]
+use crate::x11_pinch::{self, Pinch};
 use focusforge_ui::{
     AboutState, AnalyticsRowView, AppWindow, CalculatorFieldView,
     CheckpointEntryView as GeneratedCheckpointEntry, CheckpointStickyView, ExportRowView,
@@ -942,6 +947,69 @@ fn cursor_hovered(app: &AppWindow) -> bool {
                 .as_ref()
                 .is_some_and(|window| window.get_pane_hovered())
         })
+}
+
+/// Feeds one pinch read from the X server into the view it lies over, in
+/// `target`'s window.
+#[cfg(target_os = "linux")]
+pub fn x11_pinched(app: &AppWindow, target: WindowTarget, pinch: Pinch) {
+    let comparison = match target {
+        WindowTarget::Main => None,
+        WindowTarget::Comparison => {
+            let Some(open) = COMPARISON_WINDOW.with(|slot| slot.borrow().clone()) else {
+                return;
+            };
+            Some(open)
+        }
+    };
+    let (hovered, window, origin) = match &comparison {
+        None => (
+            app.get_canvas_pane_hovered(),
+            app.window(),
+            (app.get_canvas_x(), app.get_canvas_y()),
+        ),
+        Some(open) => (
+            open.get_pane_hovered(),
+            open.window(),
+            (open.get_pane_x(), open.get_pane_y()),
+        ),
+    };
+    // The reverse of `pointer_kind`. A gesture starts only over the image: a
+    // start elsewhere goes in as an end, so no start left by a gesture whose
+    // end never arrived takes its updates. Updates and ends need no check.
+    let kind = match pinch.kind {
+        PointerKind::Down if hovered => 0,
+        PointerKind::Down | PointerKind::Up => 1,
+        PointerKind::Move => 2,
+    };
+    let scale_factor = window.scale_factor();
+    let x = pinch.x / scale_factor - origin.0;
+    let y = pinch.y / scale_factor - origin.1;
+    match &comparison {
+        None => app
+            .global::<Shell>()
+            .invoke_canvas_pinched(kind, pinch.scale, x, y),
+        Some(open) => open.invoke_pane_pinched(kind, pinch.scale, x, y),
+    }
+}
+
+/// Delivers the waiting pinches, each to the open window it names.
+#[cfg(target_os = "linux")]
+fn deliver_x11_pinches(app: &AppWindow, waiting: &x11_pinch::Waiting) {
+    for pinch in x11_pinch::take(waiting) {
+        let named = |window: &slint::Window| {
+            window.with_winit_window(|native| u64::from(native.id())) == Some(pinch.window.into())
+        };
+        let comparison = COMPARISON_WINDOW.with(|slot| slot.borrow().clone());
+        let target = if named(app.window()) {
+            WindowTarget::Main
+        } else if comparison.is_some_and(|open| named(open.window())) {
+            WindowTarget::Comparison
+        } else {
+            continue;
+        };
+        x11_pinched(app, target, pinch);
+    }
 }
 
 fn show_comparison_pane(
@@ -2094,6 +2162,15 @@ fn install_comparison_input(
                 let mods = modifiers(controller, ctrl, shift, alt);
                 controller.wheel_for_pane(pane, delta_x, delta_y, x, y, mods);
                 true
+            });
+        }
+    });
+    window.on_pane_pinched({
+        let ctx = ctx.clone();
+        let gate = gate.clone();
+        move |kind, factor, x, y| {
+            ctx.dispatch_coalesced(&gate, |controller| {
+                controller.pinch_for_pane(pane, pointer_kind(kind), factor, x, y)
             });
         }
     });
@@ -5073,6 +5150,86 @@ pub fn window_stop_key(
     )
 }
 
+/// One scroll or pinch event as winit delivered it.
+#[derive(Debug, PartialEq)]
+struct InputRecord {
+    /// `scroll` or `pinch`.
+    kind: &'static str,
+    /// `line` or `pixel`; scroll only.
+    form: Option<&'static str>,
+    x: Option<f64>,
+    y: Option<f64>,
+    /// The magnification change; pinch only.
+    delta: Option<f64>,
+    phase: winit::event::TouchPhase,
+    window: String,
+    device: String,
+    /// Monotonic time since the log was switched on.
+    elapsed_ms: f64,
+}
+
+/// The start of the event log's clock when `value`, the content of
+/// `FOCUSFORGE_INPUT_LOG`, switches it on: only `1` does.
+fn input_log_start(value: Option<&OsStr>) -> Option<Instant> {
+    value.filter(|v| *v == "1").map(|_| Instant::now())
+}
+
+/// Whether a scroll with this delta comes from a trackpad. Only macOS tells the
+/// two apart by the delta's form; elsewhere every scroll is the wheel.
+fn is_trackpad_scroll(delta: &winit::event::MouseScrollDelta, macos: bool) -> bool {
+    macos && matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))
+}
+
+/// The record of `event`; `None` while the log is off (`started` is `None`)
+/// and for every event that is neither a scroll nor a pinch.
+fn input_record(
+    started: Option<Instant>,
+    window: WindowId,
+    event: &winit::event::WindowEvent,
+) -> Option<InputRecord> {
+    use winit::event::{MouseScrollDelta, WindowEvent};
+
+    let started = started?;
+    let (kind, form, x, y, delta, phase, device_id) = match event {
+        WindowEvent::MouseWheel {
+            device_id,
+            delta,
+            phase,
+        } => {
+            let (form, x, y) = match delta {
+                MouseScrollDelta::LineDelta(x, y) => ("line", f64::from(*x), f64::from(*y)),
+                MouseScrollDelta::PixelDelta(position) => ("pixel", position.x, position.y),
+            };
+            (
+                "scroll",
+                Some(form),
+                Some(x),
+                Some(y),
+                None,
+                phase,
+                device_id,
+            )
+        }
+        WindowEvent::PinchGesture {
+            device_id,
+            delta,
+            phase,
+        } => ("pinch", None, None, None, Some(*delta), phase, device_id),
+        _ => return None,
+    };
+    Some(InputRecord {
+        kind,
+        form,
+        x,
+        y,
+        delta,
+        phase: *phase,
+        window: format!("{window:?}"),
+        device: format!("{device_id:?}"),
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 /// Winit-level drop observer, installed via
 /// `BackendSelector::with_winit_custom_application_handler` -- the only
 /// route to a file-manager drop. Buffers every `WindowEvent::DroppedFile`
@@ -5085,6 +5242,9 @@ pub fn window_stop_key(
 /// Every window's key presses go to [`window_stop_key`] before Slint sees
 /// them: Slint hands no handler a key while no element holds focus. A press
 /// that stops a move goes no further.
+///
+/// With `FOCUSFORGE_INPUT_LOG=1` it also writes every window's scroll and pinch
+/// events to the log, as winit delivers them.
 pub struct DropHandler {
     controller: Arc<Mutex<AppController>>,
     canvas: Rc<RefCell<Canvas>>,
@@ -5098,6 +5258,12 @@ pub struct DropHandler {
     last_pointer_stamp: Option<Instant>,
     /// The modifiers held, as winit last reported them.
     modifiers: winit::keyboard::ModifiersState,
+    /// Since when scroll and pinch events are logged; `None` while off.
+    input_log: Option<Instant>,
+    /// The connection pinches are read on, opened when the pointer first
+    /// enters a window under X11; `Some(None)` when the display gives none.
+    #[cfg(target_os = "linux")]
+    pinches: std::cell::OnceCell<Option<Arc<x11rb::rust_connection::RustConnection>>>,
 }
 
 impl DropHandler {
@@ -5121,6 +5287,33 @@ impl DropHandler {
             toast_timer,
             last_pointer_stamp: None,
             modifiers: Default::default(),
+            input_log: input_log_start(std::env::var_os("FOCUSFORGE_INPUT_LOG").as_deref()),
+            #[cfg(target_os = "linux")]
+            pinches: Default::default(),
+        }
+    }
+
+    /// Asks the X server for the pinches over the window `window_id` names.
+    /// Without them there is no pinch and nothing else changes.
+    #[cfg(target_os = "linux")]
+    fn select_pinches(&self, window_id: WindowId) {
+        let Some(app) = self.app_handle.borrow().clone() else {
+            return;
+        };
+        let connection = self.pinches.get_or_init(|| {
+            x11_pinch::listen(None, move |waiting| {
+                let waiting = waiting.clone();
+                // Fails only once the event loop is gone.
+                app.upgrade_in_event_loop(move |app| deliver_x11_pinches(&app, &waiting))
+                    .ok();
+            })
+            .inspect_err(|reason| tracing::debug!("no trackpad pinch: {reason}"))
+            .ok()
+        });
+        if let Some(connection) = connection {
+            let window = u32::try_from(u64::from(window_id)).expect("an X11 window id is 32 bits");
+            // Fails only on a lost connection, which the reader reports.
+            x11_pinch::select(connection, window).ok();
         }
     }
 }
@@ -5135,13 +5328,34 @@ fn screen_long_edge(window: &winit::window::Window) -> Option<u32> {
 impl CustomApplicationHandler for DropHandler {
     fn window_event(
         &mut self,
-        _event_loop: &ActiveEventLoop,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] event_loop: &ActiveEventLoop,
         window_id: WindowId,
         winit_window: Option<&winit::window::Window>,
         _slint_window: Option<&slint::Window>,
         event: &winit::event::WindowEvent,
     ) -> EventResult {
         use winit::event::WindowEvent;
+        if let Some(record) = input_record(self.input_log, window_id, event) {
+            tracing::info!(
+                target: "focusforge_gui::input_log",
+                kind = record.kind,
+                form = record.form,
+                x = record.x,
+                y = record.y,
+                delta = record.delta,
+                phase = ?record.phase,
+                window = %record.window,
+                device = %record.device,
+                elapsed_ms = record.elapsed_ms,
+                "input event"
+            );
+        }
+        // A pinch needs the pointer over its window, so entering one is
+        // early enough to ask for them.
+        #[cfg(target_os = "linux")]
+        if matches!(event, WindowEvent::CursorEntered { .. }) && event_loop.is_x11() {
+            self.select_pinches(window_id);
+        }
         let focused = match event {
             WindowEvent::Resized(_)
             | WindowEvent::ScaleFactorChanged { .. }
@@ -5156,14 +5370,27 @@ impl CustomApplicationHandler for DropHandler {
                 self.pending.push(path.clone());
                 None
             }
-            WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. } => {
+            WindowEvent::CursorMoved { .. } => {
                 stamp_pointer(&mut self.last_pointer_stamp, Instant::now(), true);
+                None
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                stamp_pointer(&mut self.last_pointer_stamp, Instant::now(), true);
+                // Slint hands `delta` on without its form, so the source is
+                // told to the controller before Slint dispatches it.
+                self.controller
+                    .lock()
+                    .unwrap()
+                    .set_scroll_from_trackpad(is_trackpad_scroll(delta, cfg!(target_os = "macos")));
                 None
             }
             WindowEvent::CursorEntered { .. } | WindowEvent::MouseInput { .. } => {
                 stamp_pointer(&mut self.last_pointer_stamp, Instant::now(), false);
                 None
             }
+            // Slint's gesture handler ends a running pinch with a rotation's
+            // end, and nothing here rotates.
+            WindowEvent::RotationGesture { .. } => return EventResult::PreventDefault,
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
                 None
@@ -5913,6 +6140,15 @@ pub fn install(
                 let mods = modifiers(controller, ctrl, shift, alt);
                 controller.wheel(delta_x, delta_y, x, y, mods);
                 true
+            });
+        }
+    });
+    shell.on_canvas_pinched({
+        let ctx = ctx.clone();
+        let gate = pointer_repaint.clone();
+        move |kind, factor, x, y| {
+            ctx.dispatch_coalesced(&gate, |controller| {
+                controller.pinch(pointer_kind(kind), factor, x, y)
             });
         }
     });
@@ -8119,6 +8355,147 @@ mod tests {
         InputSurface, finish_input_batches, record_coalesced_input, record_destroyed_window,
         record_input, take_published_input,
     };
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn scroll_event_log_records_each_scroll_and_pinch_as_delivered() {
+        use super::winit::dpi::PhysicalPosition;
+        use super::winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent};
+        let started = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(250))
+            .unwrap();
+        let window = super::WindowId::from(7);
+        let device_id = DeviceId::dummy();
+        let record = |event: WindowEvent| super::input_record(Some(started), window, &event);
+
+        for (delta, phase, form, x, y) in [
+            (
+                MouseScrollDelta::LineDelta(0.0, 1.0),
+                TouchPhase::Moved,
+                "line",
+                0.0,
+                1.0,
+            ),
+            (
+                MouseScrollDelta::LineDelta(0.1, -0.3),
+                TouchPhase::Started,
+                "line",
+                f64::from(0.1_f32),
+                f64::from(-0.3_f32),
+            ),
+            (
+                MouseScrollDelta::LineDelta(0.0, 0.0),
+                TouchPhase::Ended,
+                "line",
+                0.0,
+                0.0,
+            ),
+            (
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(-2.25, 40.125)),
+                TouchPhase::Cancelled,
+                "pixel",
+                -2.25,
+                40.125,
+            ),
+        ] {
+            let got = record(WindowEvent::MouseWheel {
+                device_id,
+                delta,
+                phase,
+            })
+            .expect("a scroll is recorded");
+            assert!(got.elapsed_ms >= 250.0, "{}", got.elapsed_ms);
+            assert_eq!(
+                got,
+                super::InputRecord {
+                    kind: "scroll",
+                    form: Some(form),
+                    x: Some(x),
+                    y: Some(y),
+                    delta: None,
+                    phase,
+                    window: format!("{window:?}"),
+                    device: format!("{device_id:?}"),
+                    elapsed_ms: got.elapsed_ms,
+                }
+            );
+        }
+
+        let got = record(WindowEvent::PinchGesture {
+            device_id,
+            delta: -0.015625,
+            phase: TouchPhase::Moved,
+        })
+        .expect("a pinch is recorded");
+        assert_eq!(
+            got,
+            super::InputRecord {
+                kind: "pinch",
+                form: None,
+                x: None,
+                y: None,
+                delta: Some(-0.015625),
+                phase: TouchPhase::Moved,
+                window: format!("{window:?}"),
+                device: format!("{device_id:?}"),
+                elapsed_ms: got.elapsed_ms,
+            }
+        );
+
+        let cursor = WindowEvent::CursorMoved {
+            device_id,
+            position: PhysicalPosition::new(3.0, 4.0),
+        };
+        assert_eq!(record(cursor), None);
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn scroll_event_log_switch_is_on_for_the_value_1_only() {
+        use super::winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent};
+        let scroll = WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: TouchPhase::Moved,
+        };
+        for (value, on) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("true"), false),
+            (Some("1"), true),
+        ] {
+            let started = super::input_log_start(value.map(std::ffi::OsStr::new));
+            assert_eq!(started.is_some(), on, "{value:?}");
+            let record = super::input_record(started, super::WindowId::from(7), &scroll);
+            assert_eq!(record.is_some(), on, "{value:?}");
+        }
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn scroll_source_is_a_trackpad_only_for_a_pixel_delta_on_macos() {
+        use super::winit::dpi::PhysicalPosition;
+        use super::winit::event::MouseScrollDelta::{LineDelta, PixelDelta};
+        let pixel = |x, y| PixelDelta(PhysicalPosition::new(x, y));
+        for (delta, on_macos) in [
+            (pixel(0.0, 40.0), true),
+            (pixel(-2.25, 0.514), true),
+            (pixel(0.0, 0.0), true),
+            (LineDelta(0.0, 1.0), false),
+            (LineDelta(0.125, -0.514), false),
+        ] {
+            assert_eq!(
+                super::is_trackpad_scroll(&delta, true),
+                on_macos,
+                "{delta:?} on macOS"
+            );
+            assert!(
+                !super::is_trackpad_scroll(&delta, false),
+                "{delta:?} off macOS"
+            );
+        }
+    }
 
     #[test]
     fn window_stop_key_reads_the_key_text_slint_gives() {

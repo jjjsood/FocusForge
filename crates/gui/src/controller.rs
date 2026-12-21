@@ -798,6 +798,11 @@ struct InputState {
     /// `Alt` as the last hover move reported it -- shows the pipette cursor
     /// while held; it arms nothing.
     alt_held: bool,
+    /// The scroll being dispatched comes from a trackpad; the next wheel
+    /// entry consumes it.
+    scroll_from_trackpad: bool,
+    /// The scale the running pinch started from, divided by its first factor.
+    pinch_start: Option<f64>,
     drag: Option<DragState>,
     last_pointer: (f32, f32),
     /// Set only by an independent window entry point, whose local origin can
@@ -6606,6 +6611,14 @@ impl AppController {
     /// Applies `event` ([`Self::apply_action`]) and raises
     /// [`ShellEvent::Input`].
     fn emit_action(&mut self, event: ActionEvent) {
+        self.note_canvas_action();
+        self.apply_action(&event);
+        self.emit(ShellEvent::Input(event));
+    }
+
+    /// Records a canvas action now, so background work yields to the input:
+    /// the thumbnail and analytics holds and the live run's admission cap.
+    fn note_canvas_action(&mut self) {
         let acted = Instant::now();
         self.job.last_canvas_action = Some(acted);
         if let Some(previews) = &self.previews {
@@ -6615,8 +6628,6 @@ impl AppController {
         if let Some(control) = &self.job.control {
             control.set_admission_cap(Some(job::interactive_cap()));
         }
-        self.apply_action(&event);
-        self.emit(ShellEvent::Input(event));
     }
 
     /// The viewport half of dispatch: `ZoomAtCursor`
@@ -6773,17 +6784,8 @@ impl AppController {
     /// One ladder step per accumulated 60 px, about the last known cursor
     /// position.
     fn zoom_wheel(&mut self, steps: f32) {
-        let Some((left, right)) = self.state.panes else {
+        let Some((anchor, gesture_pane, other_pane)) = self.zoom_anchor() else {
             return;
-        };
-        let (pane, anchor) = self.anchor_pane();
-        let gesture_pane = match pane {
-            PaneSource::Frame => left,
-            PaneSource::Composite => right,
-        };
-        let other_pane = match pane {
-            PaneSource::Frame => right,
-            PaneSource::Composite => left,
         };
         let detents = self.wheel_detents(Action::ZoomAtCursor, steps);
         let dir = detents.signum();
@@ -7989,6 +7991,16 @@ impl AppController {
         )
     }
 
+    /// [`Self::anchor_pane`]'s point, the rect of its pane and the other
+    /// pane's; `None` until the panes have a geometry.
+    fn zoom_anchor(&self) -> Option<((f32, f32), PaneRect, PaneRect)> {
+        let (left, right) = self.state.panes?;
+        Some(match self.anchor_pane() {
+            (PaneSource::Frame, anchor) => (anchor, left, right),
+            (PaneSource::Composite, anchor) => (anchor, right, left),
+        })
+    }
+
     /// The pane whose rect contains `(x, y)`, left first; `None` over the
     /// gutter, the divider, outside both, or with no panes installed.
     fn pane_at(&self, x: f32, y: f32) -> Option<PaneRect> {
@@ -8236,7 +8248,15 @@ impl AppController {
             .map(|control| control.admission_cap())
     }
 
-    /// The one wheel entry point. Axis normalisation first: an unmodified
+    /// Says whether the next wheel input comes from a trackpad. Input nobody
+    /// marks is the wheel's.
+    pub fn set_scroll_from_trackpad(&mut self, trackpad: bool) {
+        self.state.input.scroll_from_trackpad = trackpad;
+    }
+
+    /// The one wheel entry point. Unmodified trackpad scroll
+    /// ([`Self::set_scroll_from_trackpad`]) pans by the delta. For everything
+    /// else, axis normalisation first: an unmodified
     /// `delta_x`-dominant event resolves to the same row as
     /// `shift + delta_y`, because platforms commonly deliver a shifted
     /// wheel as a horizontal delta with the modifier consumed.
@@ -8268,14 +8288,28 @@ impl AppController {
         y: f32,
         mods: Modifiers,
     ) {
-        // Every wheel-triggered action -- zoom, pan, anything else a table
-        // row binds to `Trigger::Wheel` -- stays off while the canvas is
-        // blocked.
+        // Taken first, so a blocked scroll leaves nothing behind for the next.
+        let trackpad = std::mem::take(&mut self.state.input.scroll_from_trackpad);
+        // Trackpad pan and every wheel-triggered action -- zoom, pan, anything
+        // else a table row binds to `Trigger::Wheel` -- stay off while the
+        // canvas is blocked.
         if self.canvas_blocked() {
             return;
         }
         self.state.input.last_pointer = (x, y);
         self.state.input.explicit_pane = pane;
+        if trackpad && !(mods.ctrl || mods.shift || mods.alt) {
+            // Resting fingers send a zero delta, and even an empty pan would
+            // end a fitted view.
+            if delta_x != 0.0 || delta_y != 0.0 {
+                self.emit_action(ActionEvent::Update {
+                    action: Action::Pan,
+                    dx: delta_x,
+                    dy: delta_y,
+                });
+            }
+            return;
+        }
         let (trigger, steps) = if delta_x.abs() > delta_y.abs() && !mods.shift {
             (Trigger::Wheel(mods.with_shift()), delta_x)
         } else {
@@ -8284,6 +8318,63 @@ impl AppController {
         if let Some(action) = self.state.input.table.action(&trigger, self.state.mode) {
             self.emit_action(ActionEvent::Fired { action, steps });
         }
+    }
+
+    /// A pinch over the main window's canvas at canvas position `x`/`y`,
+    /// `factor` being the gesture's cumulative one. `Down` starts it, `Move`
+    /// zooms about `(x, y)` to the scale at the start times `factor` over the
+    /// first one, `Up` ends or cancels it. The caller decides whether the
+    /// pointer is over the image. Returns whether the view changed.
+    pub fn pinch(&mut self, kind: PointerKind, factor: f32, x: f32, y: f32) -> bool {
+        self.pinch_for(None, kind, factor, x, y)
+    }
+
+    /// [`Self::pinch`] from a pane with its own local coordinate origin.
+    pub fn pinch_for_pane(
+        &mut self,
+        pane: PaneSource,
+        kind: PointerKind,
+        factor: f32,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        self.pinch_for(Some(pane), kind, factor, x, y)
+    }
+
+    fn pinch_for(
+        &mut self,
+        pane: Option<PaneSource>,
+        kind: PointerKind,
+        factor: f32,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if kind == PointerKind::Up {
+            self.state.input.pinch_start = None;
+            return false;
+        }
+        if self.canvas_blocked() {
+            return false;
+        }
+        self.note_canvas_action();
+        self.state.input.last_pointer = (x, y);
+        self.state.input.explicit_pane = pane;
+        let Some((anchor, gesture_pane, other_pane)) = self.zoom_anchor() else {
+            return false;
+        };
+        let start = self.state.input.pinch_start;
+        let Some((image, Some(viewport))) = self.viewed_mut() else {
+            return false;
+        };
+        let factor = f64::from(factor);
+        if kind == PointerKind::Down {
+            let start = viewport.scale() / factor;
+            self.state.input.pinch_start = Some(start);
+            return false;
+        }
+        start.is_some_and(|start| {
+            viewport.zoom_to(start * factor, anchor, image, gesture_pane, other_pane)
+        })
     }
 
     /// The one pointer-down/up entry point (also the Cancel path -- a
