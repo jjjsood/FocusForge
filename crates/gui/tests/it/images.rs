@@ -8053,6 +8053,7 @@ fn editor_groups_read_label_and_count() {
     assert_eq!(first_band_y(&app), 155.0, "first result band");
     assert_eq!(labelled(&app, "Base"), 1);
 
+    common::open_session(&mut controller.lock().unwrap());
     common::retouch(&mut controller.lock().unwrap(), &[1]);
     i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
     focusforge_gui::bridge::push_images_panel(&app, &controller.lock().unwrap());
