@@ -147,24 +147,6 @@ fn origin_for(centre: (f64, f64), pane: PaneRect, scale: f64) -> (f64, f64) {
     )
 }
 
-/// The ladder index whose value is closest to `scale` -- exact when `scale`
-/// was itself set from `stops(..)` (always true except right after a
-/// non-sticky [`Viewport::resize`], where only the ladder's two pane-derived
-/// entries can have moved).
-fn ladder_index(ladder: &[f64], scale: f64) -> usize {
-    ladder
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            (**a - scale)
-                .abs()
-                .partial_cmp(&(**b - scale).abs())
-                .expect("scale is never NaN")
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(0)
-}
-
 /// The visible source rect (whole pixels) and its projection into pane-local
 /// logical px, for `crate::gpu_canvas`'s re-upload and `crates/ui/ui/shell/canvas.slint`'s
 /// `FFPane` placement properties.
@@ -323,7 +305,8 @@ impl Viewport {
     }
 
     /// The anchor-exact wheel zoom from `gesture_pane`: `delta` ladder
-    /// positions from the current one (saturating at both ends), `anchor`
+    /// stops past the current scale in `delta`'s direction (saturating at
+    /// both ends; a scale within 1e-9 of a stop is on it), `anchor`
     /// (pane-local) held fixed in source space across the change while both
     /// pane bounds constrain the resulting shared centre.
     pub fn zoom_steps_in(
@@ -338,15 +321,62 @@ impl Viewport {
         if ladder.is_empty() {
             return;
         }
-        let idx = ladder_index(&ladder, self.scale);
-        let new_idx = (idx as i32 + delta).clamp(0, ladder.len() as i32 - 1) as usize;
-        let new_scale = ladder[new_idx];
+        let top = ladder.len() - 1;
+        // Counted from the first stop past the current scale, so a step from
+        // between two stops does not skip one.
+        let further = (delta.unsigned_abs() as usize).saturating_sub(1);
+        let new_idx = match delta.signum() {
+            1 => {
+                let next = ladder.iter().position(|&s| s > self.scale + 1e-9);
+                (next.unwrap_or(top) + further).min(top)
+            }
+            -1 => {
+                let next = ladder.iter().rposition(|&s| s < self.scale - 1e-9);
+                next.unwrap_or(0).saturating_sub(further)
+            }
+            _ => return,
+        };
+        self.scale_about(ladder[new_idx], anchor, image, gesture_pane, other_pane);
+    }
 
+    /// A stepless zoom to `scale`, held between the ladder's first and last
+    /// stop, about `anchor` as [`Self::zoom_steps_in`] holds it. Returns
+    /// whether the view changed: a NaN `scale`, or the current one, leaves
+    /// the view as it is, a sticky fit included.
+    pub fn zoom_to(
+        &mut self,
+        scale: f64,
+        anchor: (f32, f32),
+        image: ImageSize,
+        gesture_pane: PaneRect,
+        other_pane: PaneRect,
+    ) -> bool {
+        let ladder = stops_two(image, gesture_pane, other_pane);
+        let held = scale.clamp(ladder[0], ladder[ladder.len() - 1]);
+        // The unclamped `scale` counts too: a resize can leave the current
+        // one outside the ladder.
+        if scale.is_nan() || scale == self.scale || held == self.scale {
+            return false;
+        }
+        self.scale_about(held, anchor, image, gesture_pane, other_pane);
+        true
+    }
+
+    /// Sets `scale` with `anchor` (pane-local in `gesture_pane`) fixed in
+    /// source space, then holds the centre inside both panes' bounds.
+    fn scale_about(
+        &mut self,
+        scale: f64,
+        anchor: (f32, f32),
+        image: ImageSize,
+        gesture_pane: PaneRect,
+        other_pane: PaneRect,
+    ) {
         let src = self.to_source_in(anchor, gesture_pane);
-        self.scale = new_scale;
+        self.scale = scale;
         self.centre = (
-            src.0 - (anchor.0 as f64 - gesture_pane.width as f64 / 2.0) / new_scale,
-            src.1 - (anchor.1 as f64 - gesture_pane.height as f64 / 2.0) / new_scale,
+            src.0 - (anchor.0 as f64 - gesture_pane.width as f64 / 2.0) / scale,
+            src.1 - (anchor.1 as f64 - gesture_pane.height as f64 / 2.0) / scale,
         );
         self.at_fit = false;
         self.clamp_two(image, gesture_pane, other_pane);

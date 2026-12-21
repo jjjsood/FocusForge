@@ -14067,3 +14067,410 @@ mod keyboard_reach {
         assert!(leaks.is_empty(), "Tab reaches: {leaks:#?}");
     }
 }
+
+/// One pinch event at `position`, after the pointer move macOS reports with
+/// each.
+fn pinch_event(
+    window: &slint::Window,
+    position: slint::LogicalPosition,
+    delta: f32,
+    phase: i_slint_core::input::TouchPhase,
+) {
+    use slint::platform::WindowEvent;
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::internal(
+        i_slint_core::input::BackendMouseEvent::PinchGesture {
+            position: i_slint_core::lengths::LogicalPoint::new(position.x, position.y),
+            delta,
+            phase,
+        },
+    ));
+    slint::platform::update_timers_and_animations();
+}
+
+/// A whole pinch of two updates by `delta` each, ended or cancelled by `end`.
+fn pinch(
+    window: &slint::Window,
+    position: slint::LogicalPosition,
+    delta: f32,
+    end: i_slint_core::input::TouchPhase,
+) {
+    use i_slint_core::input::TouchPhase;
+    pinch_event(window, position, 0.0, TouchPhase::Started);
+    for _ in 0..2 {
+        pinch_event(window, position, delta, TouchPhase::Moved);
+    }
+    pinch_event(window, position, 0.0, end);
+}
+
+/// The zoom readout as a percentage.
+fn zoom_percent(rig: &BarRig) -> f64 {
+    let readout = rig.controller.lock().unwrap().zoom_readout();
+    readout
+        .trim_end_matches('%')
+        .parse()
+        .expect("the readout is a percentage")
+}
+
+/// A pinch zooms from either pane of the editor canvas and from a comparison
+/// window holding either pane, by the gesture's cumulative factor, and the
+/// pane stays hovered through it.
+#[test]
+fn pinch_zooms_the_canvas_and_the_comparison_windows() {
+    use i_slint_core::input::TouchPhase;
+    let (rig, right) = canvas_rig(common::editor_controller("pinch_views"), 1440);
+    let (x, y, w, h) = rect(&rig.app, "FFCanvas::pane-left");
+    let left = slint::LogicalPosition::new(x + w * 0.5, y + h * 0.5);
+
+    // Out from the fit, then back in by less than the way out.
+    let check = |window: &slint::Window,
+                 position: slint::LogicalPosition,
+                 hovered: &dyn Fn() -> bool,
+                 label: &str| {
+        rig.controller.lock().unwrap().fit();
+        let fitted = zoom_percent(&rig);
+        let close = |expected: f64, step: &str| {
+            let now = zoom_percent(&rig);
+            assert!(
+                (now - expected).abs() < 0.2,
+                "{label}, {step}: {now}% instead of {expected}%"
+            );
+        };
+        pinch_event(window, position, 0.0, TouchPhase::Started);
+        assert!(hovered(), "{label}: hovered at the start");
+        for factor in [0.9, 0.81] {
+            pinch_event(window, position, -0.1, TouchPhase::Moved);
+            assert!(hovered(), "{label}: hovered during the pinch");
+            close(fitted * factor, "pinching out");
+        }
+        pinch_event(window, position, 0.0, TouchPhase::Ended);
+        assert!(hovered(), "{label}: hovered after the end");
+        close(fitted * 0.81, "the end");
+
+        pinch(window, position, 0.05, TouchPhase::Cancelled);
+        assert!(hovered(), "{label}: hovered after a cancel");
+        close(fitted * 0.81 * 1.1025, "a second pinch, cancelled");
+    };
+
+    for (label, position) in [("frame pane", left), ("composite pane", right)] {
+        let cursor = || {
+            let shell = rig.app.global::<Shell>();
+            rig.app.get_canvas_pane_hovered() && shell.get_cursor_visible()
+        };
+        check(rig.app.window(), position, &cursor, label);
+    }
+
+    for label in ["detached composite", "detached frame"] {
+        let shell = rig.app.global::<Shell>();
+        if label == "detached composite" {
+            shell.invoke_composite_undock_requested();
+        } else {
+            shell.invoke_frame_undock_requested();
+        }
+        slint::platform::update_timers_and_animations();
+        let detached = focusforge_gui::bridge::comparison_window().expect("the pane is detached");
+        detached
+            .window()
+            .set_size(slint::PhysicalSize::new(820, 600));
+        slint::platform::update_timers_and_animations();
+        let position = slint::LogicalPosition::new(
+            detached.get_pane_x() + detached.get_pane_width() * 0.5,
+            detached.get_pane_y() + detached.get_pane_height() * 0.5,
+        );
+        check(
+            detached.window(),
+            position,
+            &|| detached.get_pane_hovered(),
+            label,
+        );
+        // A pinch over the pane's own control leaves no hover behind it.
+        let button = ElementQuery::from_root(&*detached)
+            .match_id("FFPane::pane-undock")
+            .find_first()
+            .expect("the pane draws its dock-back control");
+        let (at, size) = (button.absolute_position(), button.size());
+        pinch(
+            detached.window(),
+            slint::LogicalPosition::new(at.x + size.width * 0.5, at.y + size.height * 0.5),
+            -0.05,
+            TouchPhase::Ended,
+        );
+        detached
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(100.0, 5.0),
+            });
+        slint::platform::update_timers_and_animations();
+        assert!(
+            !detached.get_pane_hovered(),
+            "{label}: hovered off the pane"
+        );
+        detached.invoke_dock_requested();
+        slint::platform::update_timers_and_animations();
+    }
+}
+
+/// A pinch over the `Images` list or a cover over the canvas, and a rotation
+/// over the image, leave the view as it is.
+#[test]
+fn pinch_off_the_image_and_rotation_change_nothing() {
+    use i_slint_core::input::{BackendMouseEvent, TouchPhase};
+    use slint::platform::{Key, WindowEvent};
+    let (rig, right) = canvas_rig(common::searchable_editor_controller("pinch_covers"), 1440);
+    let shell = rig.app.global::<Shell>();
+    let window = rig.app.window();
+    let zooms = |label: &str| {
+        rig.controller.lock().unwrap().fit();
+        let fitted = zoom_percent(&rig);
+        pinch(window, right, -0.1, TouchPhase::Ended);
+        assert!(zoom_percent(&rig) < fitted, "{label}: the image pinches");
+    };
+    let unchanged = |position: slint::LogicalPosition, label: &str| {
+        let before = zoom_percent(&rig);
+        for delta in [-0.1, 0.1] {
+            pinch(window, position, delta, TouchPhase::Ended);
+            assert_eq!(zoom_percent(&rig), before, "{label}");
+            assert!(!rig.app.get_canvas_pane_hovered(), "{label}: hovered");
+        }
+    };
+
+    zooms("before any cover");
+
+    let (x, y, w, h) = rect(&rig.app, "FFImagesPanel::list");
+    let list = slint::LogicalPosition::new(x + w * 0.5, y + h * 0.5);
+    unchanged(list, "over the Images list");
+
+    zooms("after the list");
+    shell.set_calculator_open(true);
+    common::settle_slide();
+    assert!(!rig.controller.lock().unwrap().canvas_blocked());
+    unchanged(right, "over the calculator");
+    shell.set_calculator_open(false);
+    common::settle_slide();
+
+    zooms("after the calculator");
+    open_search(&rig);
+    common::settle_slide();
+    assert!(!rig.controller.lock().unwrap().canvas_blocked());
+    unchanged(right, "over the function search");
+    tap(&rig, Key::Escape);
+    common::settle_slide();
+
+    zooms("after the function search");
+    let before = zoom_percent(&rig);
+    for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
+        window.dispatch_event(WindowEvent::PointerMoved { position: right });
+        window.dispatch_event(WindowEvent::internal(BackendMouseEvent::RotationGesture {
+            position: i_slint_core::lengths::LogicalPoint::new(right.x, right.y),
+            delta: 30.0,
+            phase,
+        }));
+        slint::platform::update_timers_and_animations();
+    }
+    assert_eq!(zoom_percent(&rig), before, "a rotation");
+}
+
+/// One pinch as read from the X server over `target`'s window: the position
+/// in the window's physical pixels and the gesture's cumulative factor.
+#[cfg(target_os = "linux")]
+fn x11_pinch_event(
+    rig: &BarRig,
+    target: focusforge_gui::WindowTarget,
+    window: &slint::Window,
+    position: slint::LogicalPosition,
+    kind: focusforge_gui::input_map::PointerKind,
+    scale: f32,
+) {
+    let factor = window.scale_factor();
+    let pinch = focusforge_gui::x11_pinch::Pinch {
+        window: 0,
+        kind,
+        scale,
+        x: position.x * factor,
+        y: position.y * factor,
+    };
+    focusforge_gui::bridge::x11_pinched(&rig.app, target, pinch);
+    slint::platform::update_timers_and_animations();
+}
+
+/// Sets `window` to `width` by `height` logical px at `factor` device px each.
+#[cfg(target_os = "linux")]
+fn set_scaled_size(window: &slint::Window, factor: f32, width: f32, height: f32) {
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+        scale_factor: factor,
+    });
+    window.set_size(slint::LogicalSize::new(width, height));
+    slint::platform::update_timers_and_animations();
+}
+
+/// An editor over two synthetic frames larger than a pane, so a zoomed view
+/// overflows it on both axes and the centre clamp leaves the anchor alone.
+#[cfg(target_os = "linux")]
+fn large_editor_controller(name: &str) -> AppController {
+    let root = common::tree(&format!("{name}_frames"));
+    for frame in ["00.tif", "01.tif"] {
+        common::write_rgba8_frame(&root.join(frame), 600, 800);
+    }
+    let mut controller = common::scratch_controller(name);
+    common::open_and_settle(&mut controller, std::slice::from_ref(&root));
+    controller.set_align_algorithm("dummy-align");
+    assert!(controller.start_fuse());
+    common::settle_all(&mut controller);
+    assert!(controller.set_mode(focusforge_gui::ShellMode::Editor));
+    controller
+}
+
+/// A pinch read from the X server zooms the shared view by its factor about
+/// the source point under the pointer, from the editor canvas over either pane
+/// and from a comparison window holding either pane, at any scale factor.
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_pinch_zooms_about_the_pointer() {
+    use focusforge_gui::WindowTarget;
+    use focusforge_gui::input_map::PointerKind::{Down, Move, Up};
+    use slint::platform::WindowEvent;
+
+    for factor in [1.0f32, 1.5] {
+        let (rig, _) = canvas_rig(large_editor_controller("x11_pinch_views"), 1440);
+        set_scaled_size(rig.app.window(), factor, 1440.0, 900.0);
+        rig.app.global::<Shell>().invoke_canvas_resized();
+
+        // `origin` is the pane's top left corner in `window`.
+        let check = |target: WindowTarget,
+                     window: &slint::Window,
+                     origin: (f32, f32),
+                     size: (f32, f32),
+                     composite: bool| {
+            let label = format!("{target:?}, composite {composite}, scale factor {factor}");
+            let local = (size.0 * 0.4, size.1 * 0.45);
+            let position = slint::LogicalPosition::new(origin.0 + local.0, origin.1 + local.1);
+            {
+                let mut controller = rig.controller.lock().unwrap();
+                controller.fit();
+                for _ in 0..3 {
+                    controller.zoom_in();
+                }
+            }
+            let under_pointer = || {
+                let controller = rig.controller.lock().unwrap();
+                let draw = if composite {
+                    controller.plane_draw()
+                } else {
+                    controller.frame_draw()
+                }
+                .expect("the pane draws");
+                let scale = draw.dst.2 / draw.src.2 as f32;
+                (
+                    (local.0 - draw.dst.0) / scale + draw.src.0 as f32,
+                    (local.1 - draw.dst.1) / scale + draw.src.1 as f32,
+                )
+            };
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            slint::platform::update_timers_and_animations();
+            let (start, held) = (zoom_percent(&rig), under_pointer());
+            x11_pinch_event(&rig, target, window, position, Down, 1.0);
+            for (kind, scale) in [(Move, 1.2), (Move, 1.5), (Move, 0.9), (Up, 0.9)] {
+                x11_pinch_event(&rig, target, window, position, kind, scale);
+                let (now, point) = (zoom_percent(&rig), under_pointer());
+                let expected = start * f64::from(scale);
+                assert!(
+                    (now - expected).abs() < expected * 1e-2,
+                    "{label}: {now}% instead of {expected}%"
+                );
+                assert!(
+                    (point.0 - held.0).abs() < 0.05 && (point.1 - held.1).abs() < 0.05,
+                    "{label}: the point under the pointer went from {held:?} to {point:?}"
+                );
+            }
+        };
+
+        for (pane, composite) in [
+            ("FFCanvas::pane-left", false),
+            ("FFCanvas::pane-right", true),
+        ] {
+            let (x, y, w, h) = rect(&rig.app, pane);
+            check(
+                WindowTarget::Main,
+                rig.app.window(),
+                (x, y),
+                (w, h),
+                composite,
+            );
+        }
+
+        for composite in [true, false] {
+            let shell = rig.app.global::<Shell>();
+            if composite {
+                shell.invoke_composite_undock_requested();
+            } else {
+                shell.invoke_frame_undock_requested();
+            }
+            slint::platform::update_timers_and_animations();
+            let detached =
+                focusforge_gui::bridge::comparison_window().expect("the pane is detached");
+            set_scaled_size(detached.window(), factor, 820.0, 600.0);
+            check(
+                WindowTarget::Comparison,
+                detached.window(),
+                (detached.get_pane_x(), detached.get_pane_y()),
+                (detached.get_pane_width(), detached.get_pane_height()),
+                composite,
+            );
+            detached.invoke_dock_requested();
+            slint::platform::update_timers_and_animations();
+        }
+    }
+}
+
+/// A pinch that starts over the `Images` list or the open calculator changes
+/// nothing, also when its updates come with the pointer back on the image.
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_pinch_off_the_image_changes_nothing() {
+    use focusforge_gui::WindowTarget::Main;
+    use focusforge_gui::input_map::PointerKind::{Down, Move, Up};
+    use slint::platform::WindowEvent;
+
+    let (rig, right) = canvas_rig(common::editor_controller("x11_pinch_covers"), 1440);
+    let window = rig.app.window();
+    let move_to = |position| {
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        slint::platform::update_timers_and_animations();
+    };
+    let pinch_from = |start: slint::LogicalPosition| {
+        move_to(start);
+        x11_pinch_event(&rig, Main, window, start, Down, 1.0);
+        x11_pinch_event(&rig, Main, window, start, Move, 0.8);
+        move_to(right);
+        x11_pinch_event(&rig, Main, window, right, Move, 0.6);
+        x11_pinch_event(&rig, Main, window, right, Up, 0.6);
+    };
+    let zooms = |label: &str| {
+        rig.controller.lock().unwrap().fit();
+        let fitted = zoom_percent(&rig);
+        pinch_from(right);
+        assert!(zoom_percent(&rig) < fitted, "{label}: the image pinches");
+    };
+    let unchanged = |position, label: &str| {
+        rig.controller.lock().unwrap().fit();
+        let before = zoom_percent(&rig);
+        pinch_from(position);
+        assert_eq!(zoom_percent(&rig), before, "{label}");
+    };
+
+    zooms("before any cover");
+    let (x, y, w, h) = rect(&rig.app, "FFImagesPanel::list");
+    let list = slint::LogicalPosition::new(x + w * 0.5, y + h * 0.5);
+    unchanged(list, "over the Images list");
+
+    // A window closed mid-pinch takes the gesture's end with it.
+    zooms("after the list");
+    move_to(right);
+    x11_pinch_event(&rig, Main, window, right, Down, 1.0);
+    unchanged(list, "after a gesture that lost its end");
+
+    zooms("after the lost end");
+    rig.app.global::<Shell>().set_calculator_open(true);
+    common::settle_slide();
+    unchanged(right, "over the calculator");
+}

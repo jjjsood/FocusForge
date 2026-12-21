@@ -64,6 +64,11 @@ sys-locale = "0.3"
 # Only through `test-hooks`: the headless backend of the in-process tests.
 i-slint-backend-testing = { version = "~1.19", optional = true }
 
+# Trackpad pinch gestures, which the window system's event loop does not
+# deliver under X11.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13.2", default-features = false, features = ["xinput"] }
+
 # Attaching the starting terminal's console for `--help` and argument errors,
 # since the Windows build is a windowed binary, and keeping the event loop's
 # own message window alive when a close request is sent to it.
@@ -88,6 +93,8 @@ focusforge-core = { path = "../core", features = ["test-algorithms"] }
 focusforge-ui = { path = "../ui", features = ["element-debug-info"] }
 focusforge-ui-comparison = { path = "../ui-comparison", features = ["element-debug-info"] }
 i-slint-backend-testing = "~1.19"
+# Sending a pinch into a window: the public event type carries none.
+i-slint-core = { version = "~1.19", default-features = false }
 # Writing JPEG frames for the open and import tests.
 jpeg-encoder = "0.7.1"
 serde_json = "1"

@@ -6,6 +6,13 @@ Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 
 ## [Unreleased]
 
+### Added
+
+- On macOS and on Linux under X11 (XWayland included), pinching over an image zooms it without steps toward the pointer, in the editor and in comparison windows. The next wheel step or zoom button goes to the next fixed stop.
+
+### Changed
+
+- On macOS, a two-finger scroll over an image pans it in any direction instead of zooming or changing the brush size. With Shift, ⌘ or Option held it does what the mouse wheel does.
 ## [0.4.1] - 2026-12-21
 
 ### Fixed

@@ -1,0 +1,12 @@
+[package]
+name = "x11-gesture-probe"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+x11rb = { version = "0.13.2", features = ["xinput"] }
+
+# Not part of the product workspace.
+[workspace]
