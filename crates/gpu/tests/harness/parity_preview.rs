@@ -146,14 +146,16 @@ fn compare(
     let target = DisplayTexture::new(shared.device(), layout.width, layout.height);
     enable_trace_accounting();
     let before = timing_snapshot().expect("accounting is enabled");
-    renderer.render(
-        shared.device(),
-        shared.queue(),
-        &target,
-        &planned,
-        &result.grid(),
-        &source.grid(),
-    );
+    renderer
+        .render(
+            shared.device(),
+            shared.queue(),
+            &target,
+            &planned,
+            &result.grid(),
+            &source.grid(),
+        )
+        .expect("the draw succeeds");
     let after = timing_snapshot().expect("accounting is enabled");
     tally.render = (
         after.buffer_creations - before.buffer_creations,

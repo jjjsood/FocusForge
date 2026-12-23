@@ -34,7 +34,7 @@ pub fn upload_frame_f32(
         let _stage = gpu_tile_stage(TimingCounter::GpuTileReadNs);
         reader.read(ReadReq::plain(frame_index, rect), ReadBuf::F32(samples))?;
     }
-    Ok(upload_f32(shared.device(), shared.queue(), samples))
+    Ok(upload_f32(shared.device(), shared.queue(), samples)?)
 }
 
 /// Drives the whole tile through both stages in one call. Takes no budget:
@@ -61,11 +61,6 @@ pub fn upload_frame_f32(
 /// With `wait_previous_frame`, each frame's submit is followed by a wait on the
 /// frame before it, which holds a tile's host-side device allocations to one
 /// frame ahead.
-///
-/// The first `resident_frames` frames stay on the device after their first
-/// request, as the transfer produced them, and a second request for one
-/// (range projection's second pass) converts that buffer again with no read,
-/// upload or warp. Later frames are sourced anew on each request.
 #[allow(clippy::too_many_arguments)]
 pub fn warp_fuse_tile_gpu<O: FusedSample>(
     shared: &SharedDevice,
@@ -79,7 +74,6 @@ pub fn warp_fuse_tile_gpu<O: FusedSample>(
     samples_per_pixel: u32,
     method: FuseMethod,
     wait_previous_frame: bool,
-    resident_frames: usize,
 ) -> Result<TileOutput<O>, AlgorithmError> {
     let device = shared.device();
     let queue = shared.queue();
@@ -91,7 +85,7 @@ pub fn warp_fuse_tile_gpu<O: FusedSample>(
     let sample_count = rect.width as usize * rect.height as usize * samples_per_pixel as usize;
     let mut host_u16: Vec<u16> = Vec::new();
     let mut host_f32: Vec<f32> = Vec::new();
-    let mut sourced = |i: usize, batch: &mut TileBatch| -> Result<SourcedFrame, AlgorithmError> {
+    let mut source = |i: usize, batch: &mut TileBatch| -> Result<SourcedFrame, AlgorithmError> {
         let t = transforms.wait(i)?;
         let (buffer, covered) = if t == Transform::identity() {
             match format {
@@ -102,7 +96,7 @@ pub fn warp_fuse_tile_gpu<O: FusedSample>(
                         reader.read(ReadReq::plain(i, rect), ReadBuf::U16(&mut host_u16))?;
                     }
                     (
-                        upload_samples(device, queue, &host_u16, "focusforge-gpu-tile-upload"),
+                        upload_samples(device, queue, &host_u16, "focusforge-gpu-tile-upload")?,
                         None,
                     )
                 }
@@ -135,28 +129,6 @@ pub fn warp_fuse_tile_gpu<O: FusedSample>(
         };
         Ok((buffer, covered))
     };
-    let mut kept: Vec<Option<SourcedFrame>> = vec![None; resident_frames.min(frame_count)];
-    let mut source = |i: usize, batch: &mut TileBatch| -> Result<SourcedFrame, AlgorithmError> {
-        let (buffer, covered) = match kept.get_mut(i).and_then(Option::take) {
-            Some(held) => held,
-            None => {
-                let (buffer, covered) = sourced(i, batch)?;
-                if let Some(slot) = kept.get_mut(i) {
-                    // An upload is a fresh buffer; a warp destination is
-                    // pooled and rewritten by the next frame.
-                    let resident = if transforms.wait(i)? == Transform::identity() {
-                        buffer.clone()
-                    } else {
-                        batch.copy_to_new(&buffer, "focusforge-gpu-resident-frame")
-                    };
-                    *slot = Some((resident, covered.clone()));
-                }
-                (buffer, covered)
-            }
-        };
-        Ok((buffer, covered))
-    };
-
     match method {
         FuseMethod::Laplacian {
             levels,

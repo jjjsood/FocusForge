@@ -1725,3 +1725,20 @@ mod sheet {
         assert!(spinners() > 0, "the spinner stays drawn");
     }
 }
+
+/// Selected text takes the accent pair in every text input, never the
+/// toolkit's own colour.
+#[test]
+fn every_text_input_sets_the_accent_selection_colours() {
+    for path in common::find_slint_files(&common::ui_dir()) {
+        let source = common::strip_line_comments(&fs::read_to_string(&path).unwrap());
+        let count = |needle: &str| source.matches(needle).count();
+        let inputs = count("TextInput {");
+        for setting in [
+            "selection-background-color: Theme.accent-default;",
+            "selection-foreground-color: Theme.text-on-accent;",
+        ] {
+            assert_eq!(count(setting), inputs, "{}: {setting}", path.display());
+        }
+    }
+}

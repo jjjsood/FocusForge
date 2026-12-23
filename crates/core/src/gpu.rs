@@ -131,7 +131,7 @@ impl DeviceClaim {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FuseMethod {
     /// The `laplacian` algorithm's pyramid, `levels` deep, followed by range
-    /// projection at this opening radius when `range_projection` is `Some`.
+    /// projection at this smoothing radius when `range_projection` is `Some`.
     Laplacian {
         levels: u32,
         range_projection: Option<u32>,
@@ -242,9 +242,9 @@ pub trait TileBackend: Send + Sync {
     fn run_rate(&self, _key: &str, _rate: &RunRate) {}
 
     /// The largest side, in pixels, of a square read rect this backend accepts
-    /// at `samples_per_pixel` for fusion `method`; the tile planner never plans
-    /// a larger tile. Defaults to no limit.
-    fn max_tile_size(&self, _samples_per_pixel: u32, _method: FuseMethod) -> u32 {
+    /// at `samples_per_pixel` for fusion; the tile planner never plans a larger
+    /// tile. Defaults to no limit.
+    fn max_tile_size(&self, _samples_per_pixel: u32) -> u32 {
         u32::MAX
     }
 

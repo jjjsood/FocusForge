@@ -1696,6 +1696,8 @@ fn install_recent(
         .set_appearance_presentation(controller.source_presentation().slug().into());
     app.global::<Shell>()
         .set_appearance_reduce_motion(controller.reduce_motion());
+    app.global::<Shell>()
+        .set_trackpad_gestures(controller.trackpad_gestures());
     app.global::<Theme>()
         .set_reduce_motion(controller.reduce_motion());
     controller.install_recent(entries, config_dir);

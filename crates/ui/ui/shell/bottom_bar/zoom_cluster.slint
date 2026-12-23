@@ -12,7 +12,8 @@ import { Shell } from "../../shell_state.slint";
 
 // The zoom pill (zoom-out, readout, zoom-in on one rounded surface) and the
 // separate `Fit` pill after it, `bottom-bar-gap` apart. Both hug their
-// contents, so the cluster's width follows the readout's text.
+// contents; the readout keeps room for its widest value, so zooming never
+// moves the buttons.
 export component FFZoomCluster inherits Rectangle {
     // Whether a project is open, so the readout, the zoom buttons and `Fit`
     // grey out together instead of only the readout going blank -- there is
@@ -47,10 +48,18 @@ export component FFZoomCluster inherits Rectangle {
             triggered => { Shell.zoom-out-requested(); }
         }
 
+        // Never shown: its width is the room the readout always takes.
+        readout-room := Text {
+            visible: false;
+            text: "888.8%";
+            font-size: Theme.text-value.size;
+            font-weight: Theme.text-value.weight;
+        }
+
         zoom-readout := Text {
             x: zoom-out.x + zoom-out.width;
             y: 0px;
-            width: self.preferred-width + 2 * Theme.space-2;
+            width: max(self.preferred-width, readout-room.preferred-width) + 2 * Theme.space-2;
             height: zoom-group.height;
             // A project-less window has nothing to report a percentage
             // for -- an em dash rather than a blank space, matching the

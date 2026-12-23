@@ -23,7 +23,8 @@ fn readback_after_loss() {
         std::env::set_var("FF_FORCE_DEVICE_LOST_IN_READBACK", "1");
     }
     // 1000 bytes: not a multiple of any tile size.
-    let buffer = upload_f32(shared.device(), shared.queue(), &[1.0; 250]);
+    let buffer = upload_f32(shared.device(), shared.queue(), &[1.0; 250])
+        .expect("the upload fits the device");
 
     let outcome = download_buffer(shared.device(), shared.queue(), &buffer, 1000);
 

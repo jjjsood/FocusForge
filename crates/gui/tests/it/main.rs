@@ -13,6 +13,7 @@ mod checkpoint_export;
 mod checkpoint_panel;
 mod controller;
 mod diagnostics;
+mod dialog_focus;
 mod entry;
 mod function_chip;
 mod icons;

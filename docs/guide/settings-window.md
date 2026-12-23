@@ -16,7 +16,7 @@ Changes are saved at once; there is no OK button.
 1. Click **Settings**, the gear at the bottom of the narrow icon bar on the
    left edge of the window.
 2. Pick a section in the list on the left: **Performance**, **Appearance**,
-   **Storage**, **Shortcuts**, **Diagnostics** or **About**.
+   **Storage**, **Input**, **Diagnostics** or **About**.
 3. To close it, click **Close settings** (the × in its top-right corner) or
    press Esc.
 
@@ -177,10 +177,15 @@ See [Batch runs from the command line](../reference/batch-runs.md#the-stage-cach
 
 ## Shortcuts
 
-**Shortcuts** lists the keys and mouse gestures, grouped under **General**
+The **Input** section starts with the **Trackpad gestures (Beta)** switch, on
+by default. With it on, a two-finger scroll over an image pans it and a pinch
+zooms it, on a macOS trackpad, a Windows precision touchpad or under Linux X11.
+Switched off, a two-finger scroll acts as the mouse wheel.
+
+Below the switch, **Shortcuts** lists the keys and mouse gestures, grouped under **General**
 (both modes), **Stacking**, **Editor** and **Live**. The list scrolls.
 
-![The Shortcuts section: the line "Default shortcuts." above the General group, with rows such as New project, Open project, Zoom and Show source frame, their keys, and a lock on the rows that cannot be changed](../assets/manual/settings-window/settings-input-map.png)
+![The shortcut list: the line "Default shortcuts." above the General group, with rows such as New project, Open project, Zoom and Show source frame, their keys, and a lock on the rows that cannot be changed](../assets/manual/settings-window/settings-input-map.png)
 
 *The top of the Shortcuts list.*
 

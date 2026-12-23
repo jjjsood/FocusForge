@@ -190,7 +190,7 @@ fn capture_run_descends_from_a_negative_start() {
 
 #[test]
 fn capture_run_refuses_what_the_axis_cannot_run_before_any_move() {
-    let cases: [([&str; 3], &[&str], &str); 6] = [
+    let cases: [([&str; 3], &[&str], &str); 5] = [
         (["0", "1", "0"], &QUICK, "step must be positive"),
         (["0", "1", "-0.1"], &QUICK, "step must be positive"),
         (
@@ -199,11 +199,6 @@ fn capture_run_refuses_what_the_axis_cannot_run_before_any_move() {
             "below the axis's minimum step",
         ),
         (["0", "200", "50"], &QUICK, "outside the axis travel"),
-        (
-            ["-9.9", "-9", "0.3"],
-            &["--set", "prerun_mm=0.5", "--set", "settle_s=0"],
-            "prerun point",
-        ),
         (["0", "nan", "0.1"], &QUICK, "finite"),
     ];
     for (i, (range, rest, expected)) in cases.iter().enumerate() {

@@ -38,6 +38,15 @@ static COMPUTE_DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 /// [`COMPUTE_DEVICE_LOST`] so a reader of the flag finds it.
 static COMPUTE_LOSS_DETAIL: OnceLock<String> = OnceLock::new();
 
+/// `true` while the render device's allocations are being refused: set by the
+/// first out-of-memory refusal of an episode, cleared by the next scoped call
+/// that succeeds.
+static RENDER_REFUSING: AtomicBool = AtomicBool::new(false);
+
+/// Set with [`RENDER_REFUSING`] when an episode starts, cleared by
+/// [`take_out_of_memory_notice`].
+static OUT_OF_MEMORY_NOTICE: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     /// The label of the last kernel dispatched on this thread, reused in
     /// place so a dispatch costs no allocation.
@@ -174,6 +183,50 @@ fn validation_scope<T>(
     };
     log_validation_error(&kernel, &detail, device_lost);
     Err(GpuError::KernelValidation { kernel, detail })
+}
+
+/// Runs `f` on `device` inside an out-of-memory scope (outer) and a validation
+/// scope (inner), with device-loss containment inside; a value built under a
+/// caught error is discarded. `compute` names the headless compute device; any
+/// other `device` is the render device, whose refusals feed
+/// [`take_out_of_memory_notice`].
+pub(crate) fn scoped_device_call<T>(
+    device: &wgpu::Device,
+    compute: bool,
+    f: impl FnOnce() -> Result<T, GpuError>,
+) -> Result<T, GpuError> {
+    let refusal = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let inner = validation_scope(
+        device,
+        || crate::transfer::contain_device_loss(device, crate::transfer::operation_lost, f),
+        compute,
+    );
+    let refused = crate::device::block_on(refusal.pop());
+    let result = match refused {
+        Some(err) => Err(GpuError::DeviceOutOfMemory {
+            detail: err.to_string(),
+        }),
+        None => inner.and_then(|value| value).and_then(|value| value),
+    };
+    if !compute {
+        match &result {
+            Ok(_) => RENDER_REFUSING.store(false, Ordering::SeqCst),
+            Err(GpuError::DeviceOutOfMemory { .. }) => {
+                if !RENDER_REFUSING.swap(true, Ordering::SeqCst) {
+                    OUT_OF_MEMORY_NOTICE.store(true, Ordering::SeqCst);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    result
+}
+
+/// `true` once per episode of render-device out-of-memory refusals, then
+/// `false` until a scoped render-device call has succeeded and a later one is
+/// refused again. A validation error raises no notice.
+pub fn take_out_of_memory_notice() -> bool {
+    OUT_OF_MEMORY_NOTICE.swap(false, Ordering::SeqCst)
 }
 
 fn log_validation_error(kernel: &str, detail: &str, device_lost: bool) {

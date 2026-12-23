@@ -205,6 +205,7 @@ fn job_record(
         crop: None,
         equalization: None,
         defects: None,
+        range_projection_revision: None,
         raw_precision: Default::default(),
         composite_output: composite_path.to_path_buf(),
         zmap_output: zmap_path.map(|p| p.to_path_buf()),

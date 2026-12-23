@@ -227,8 +227,9 @@ pub fn copy_frame_from(set: &str, dest_dir: &Path, name: &str, source_index: usi
         .expect("fixture frame must copy");
 }
 
-/// Runs the calling test again alone in a child process -- timing
-/// accounting is process-global. `test` is the full libtest name,
+/// Runs the calling test again alone in a child process, for a test that
+/// reads or sets process-global state: the timing accounting, the GPU backend,
+/// the save folder. `test` is the full libtest name,
 /// `<module>::<test>`. Returns true in the parent, which is done.
 #[allow(dead_code)]
 pub fn ran_in_child(test: &str) -> bool {

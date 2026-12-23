@@ -28,12 +28,12 @@ use focusforge_core::tile::{
 };
 use focusforge_gpu::budget::{
     INTEGRATED_BUDGET_CAP_BYTES, device_bytes_per_tile, gate_bytes, max_tile_side, permit_bytes,
-    projects_range, range_projection_bytes, resident_frame_bytes,
+    range_projection_bytes,
 };
 use focusforge_gpu::device::SharedDevice;
 use focusforge_gpu::harness::{GpuBackend, gpu_backend, tile_bytes};
 
-use crate::common::{self, levels_only, non_identity_transforms};
+use crate::common::{self, non_identity_transforms};
 
 const LEVELS: u32 = 5;
 
@@ -235,8 +235,7 @@ fn wgpu_alloc_probe_settles_and_reports_provenance() {
 }
 
 /// A warped, non-square tile with range projection on peaks within the model
-/// bytes the projection's buffers raise, on the default budget and on one
-/// that holds every frame beside the tile.
+/// bytes the projection's buffers raise.
 #[test]
 fn range_projection_peak_within_model() {
     let Some(shared) = focusforge_gpu::device::shared_device_or_skip() else {
@@ -247,57 +246,41 @@ fn range_projection_peak_within_model() {
     let spp = stack.header(0).samples_per_pixel;
     let transforms = non_identity_transforms(stack.len());
     let rect = Rect::new(0, 0, 512, 384);
-    let tile = device_bytes_per_tile(512, 384, spp, LEVELS, true, SampleFormat::U16)
-        + range_projection_bytes(512, 384, true, stack.len());
-    let frame = resident_frame_bytes(512, 384, spp, SampleFormat::U16);
+    let predicted = device_bytes_per_tile(512, 384, spp, LEVELS, true, SampleFormat::U16)
+        + range_projection_bytes(512, 384, true);
     let method = FuseMethod::Laplacian {
         levels: LEVELS,
         range_projection: Some(4),
     };
-
-    // An integrated adapter's budget caps the tiles in flight, so the default
-    // budget's room beside a tile is a remainder; the explicit budget fixes it.
-    let roomy = GpuBackend::with_max_device_bytes(tile + stack.len() as u64 * frame)
-        .expect("gpu backend with room for every frame");
-    for (backend, all_frames) in [(gpu_backend().expect("gpu backend"), false), (&roomy, true)] {
-        let kept = backend.budget().resident_frames(tile, frame, stack.len());
-        if all_frames {
-            assert_eq!(kept, stack.len(), "room for every frame beside one tile");
+    let backend = gpu_backend().expect("gpu backend");
+    let (sample, output) = sample_allocator(shared, || {
+        backend
+            .warp_fuse_tile(
+                &stack,
+                (width, height),
+                &TransformSlots::from(transforms.as_slice()),
+                rect,
+                rect,
+                spp,
+                method,
+            )
+            .expect("warp_fuse_tile must succeed")
+    });
+    assert_eq!(output.zmap.len(), 512 * 384);
+    match sample {
+        Some(sample) => {
+            let delta = sample.peak.saturating_sub(sample.baseline);
+            println!("range projection on: allocator delta={delta} predicted={predicted}");
+            assert!(
+                delta <= predicted,
+                "{delta} B used against {predicted} B predicted"
+            );
         }
-        let predicted = tile + kept as u64 * frame;
-
-        let (sample, output) = sample_allocator(shared, || {
-            backend
-                .warp_fuse_tile(
-                    &stack,
-                    (width, height),
-                    &TransformSlots::from(transforms.as_slice()),
-                    rect,
-                    rect,
-                    spp,
-                    method,
-                )
-                .expect("warp_fuse_tile must succeed")
-        });
-        assert_eq!(output.zmap.len(), 512 * 384);
-        match sample {
-            Some(sample) => {
-                let delta = sample.peak.saturating_sub(sample.baseline);
-                println!(
-                    "range projection on, {kept} frames kept: allocator delta={delta} \
-                     predicted={predicted}"
-                );
-                assert!(
-                    delta <= predicted,
-                    "{delta} B used against {predicted} B predicted with {kept} frames kept"
-                );
-            }
-            None => println!(
-                "allocator report unavailable: Device::generate_allocator_report() returned \
-                 None on this backend (skip reason: the adapter uses the portability path, \
-                 not native Vulkan)"
-            ),
-        }
+        None => println!(
+            "allocator report unavailable: Device::generate_allocator_report() returned \
+             None on this backend (skip reason: the adapter uses the portability path, \
+             not native Vulkan)"
+        ),
     }
 }
 
@@ -532,7 +515,7 @@ fn a_rect_past_the_device_limit_is_refused_by_every_entry_point() {
     }
     let backend = gpu_backend().expect("gpu backend");
     let spp = 3;
-    let side = backend.max_tile_size(spp, levels_only(LEVELS)) + 1;
+    let side = backend.max_tile_size(spp) + 1;
     let rect = Rect::new(0, 0, side, side);
     let transforms = non_identity_transforms(2);
     let reads_before = focusforge_gpu::transfer::readback_count();
@@ -861,7 +844,6 @@ fn frame_wait_keeps_the_tile_samples() {
                     range_projection: None,
                 },
                 wait_previous_frame,
-                0,
             )
             .expect("warp_fuse_tile_gpu must succeed")
         };
@@ -934,7 +916,6 @@ fn planned_sides(
     let limits = wgpu::Limits::downlevel_defaults();
     let cap = max_tile_side(
         MATRIX_SPP,
-        projects_range(method),
         limits.max_storage_buffer_binding_size,
         limits.max_buffer_size,
     );
@@ -948,7 +929,6 @@ fn planned_sides(
     };
     // The planner's hint holds one transform when warped and none otherwise.
     let hint = [Transform::translation(1.0, 0.0)];
-    let hint_frames = usize::from(warped);
     let model = |side: u32| {
         tile_bytes(
             side.min(MATRIX_FRAME.0),
@@ -956,7 +936,6 @@ fn planned_sides(
             MATRIX_SPP,
             method,
             warped,
-            hint_frames,
             SampleFormat::U16,
         )
     };
@@ -984,21 +963,13 @@ fn planned_sides(
 }
 
 /// Whether `model` is within the upper bound of a cell that peaks at
-/// `allocated`: 1.25 x allocated, except two documented bounds. A tile under
-/// 4 MiB may sit 1 MiB above (the models' constant slack dominates it), and an
-/// unwarped range-projection tile on a discrete adapter may sit 1.28 x above
-/// (one 8 B/px buffer of the projection is freed before the readback peak
-/// there, which the per-frame wait does not prevent).
-fn within_upper_bound(model: u64, allocated: u64, projection_unwarped_on_discrete: bool) -> bool {
+/// `allocated`: 1.25 x allocated, except that a tile under 4 MiB may sit 1 MiB
+/// above (the models' constant slack dominates it).
+fn within_upper_bound(model: u64, allocated: u64) -> bool {
     if allocated < 4 << 20 && model <= allocated + (1 << 20) {
         return true;
     }
-    let (num, den) = if projection_unwarped_on_discrete {
-        (128, 100)
-    } else {
-        (5, 4)
-    };
-    model * den <= allocated * num
+    model * 4 <= allocated * 5
 }
 
 /// Whether a missing allocator report fails the run: it does when the GPU is
@@ -1008,20 +979,15 @@ fn missing_report_fails(gpu_required: bool, backend: &str) -> bool {
 }
 
 #[test]
-fn the_matrix_bounds_are_the_band_and_its_two_documented_exceptions() {
+fn the_matrix_bounds_are_the_band_and_its_small_tile_exception() {
     let big = 100_000_000;
-    assert!(within_upper_bound(big * 5 / 4, big, false));
-    assert!(!within_upper_bound(big * 5 / 4 + 1, big, false), "1.25 x");
-    assert!(within_upper_bound(big * 128 / 100, big, true));
-    assert!(
-        !within_upper_bound(big * 128 / 100 + 1, big, true),
-        "1.28 x"
-    );
+    assert!(within_upper_bound(big * 5 / 4, big));
+    assert!(!within_upper_bound(big * 5 / 4 + 1, big), "1.25 x");
     let small = 1_300_000;
-    assert!(within_upper_bound(small + (1 << 20), small, false));
-    assert!(!within_upper_bound(small + (1 << 20) + 1, small, false));
+    assert!(within_upper_bound(small + (1 << 20), small));
+    assert!(!within_upper_bound(small + (1 << 20) + 1, small));
     let large = 4 << 20;
-    assert!(!within_upper_bound(large + (1 << 20) + 1, large, false));
+    assert!(!within_upper_bound(large + (1 << 20) + 1, large));
 }
 
 #[test]
@@ -1039,7 +1005,7 @@ fn a_missing_allocator_report_fails_only_a_required_vulkan_or_dx12_run() {
 /// The device byte model brackets the allocator's peak delta for every method,
 /// warped and unwarped, at every planned side and at 512 px, square and as the
 /// plan's bottom-right edge rect: allocated <= model <= 1.25 x allocated, with
-/// the two exceptions of `within_upper_bound`. The per-frame wait is on; a
+/// the exception of `within_upper_bound`. The per-frame wait is on; a
 /// discrete adapter's no-wait peak is printed only.
 /// Figures are device-wide: run it alone (`--test-threads=1`).
 #[test]
@@ -1156,7 +1122,6 @@ fn device_byte_model_matches_the_allocator_for_every_method() {
                     MATRIX_SPP,
                     cell.method,
                     wait_previous_frame,
-                    0,
                 )
                 .expect("warp_fuse_tile_gpu must succeed")
             });
@@ -1178,15 +1143,12 @@ fn device_byte_model_matches_the_allocator_for_every_method() {
             MATRIX_SPP,
             cell.method,
             cell.warped,
-            frames.frames.len(),
             SampleFormat::U16,
         );
-        let projection_unwarped_on_discrete =
-            !integrated && !cell.warped && projects_range(cell.method);
         let (mut allocated, mut reserved) = run(true);
         // A pair freed early lowers one run's peak: the largest of three counts.
         for _ in 0..2 {
-            if within_upper_bound(model, allocated, projection_unwarped_on_discrete) {
+            if within_upper_bound(model, allocated) {
                 break;
             }
             let (again, again_reserved) = run(true);
@@ -1202,9 +1164,7 @@ fn device_byte_model_matches_the_allocator_for_every_method() {
         );
         let worst = worst_ratio.entry(cell.variant).or_insert(0.0);
         *worst = worst.max(ratio);
-        if allocated > model
-            || !within_upper_bound(model, allocated, projection_unwarped_on_discrete)
-        {
+        if allocated > model || !within_upper_bound(model, allocated) {
             outside.push(format!(
                 "{} warped={} side={} {} {}x{}: model {model} B, allocated {allocated} B \
                  (model/allocated {ratio:.3})",

@@ -23,6 +23,7 @@ use focusforge_core::retouch::preview::{
 use focusforge_core::retouch::{ModeConditions, needs_mode_conditions, overlay_stroke_colors};
 use focusforge_core::tile::{HostBudget, Rect};
 use focusforge_core::zmap::ZMapReader;
+use focusforge_gpu::device::GpuError;
 use focusforge_gpu::display::preview::{BrushPreviewRenderer, plan as plan_brush_preview};
 use focusforge_gpu::display::{DisplayRenderer, DisplayTexture};
 use slint::wgpu_30::wgpu;
@@ -166,6 +167,14 @@ impl PaneTexture {
         self.pending_pan = None;
         self.floor.reset(stamp);
         self.stale = true;
+    }
+
+    /// A pane whose draw was refused: it keeps showing its image, is read
+    /// again, and re-allocates its texture on the next draw, which a refused
+    /// texture allocation needs.
+    fn refused(&mut self) {
+        self.stale = true;
+        self.spec = None;
     }
 
     /// The `slint::Image` to bind to `FFPane::source` -- a default (empty)
@@ -353,11 +362,11 @@ impl PaneTexture {
         height: u32,
         src: &[u16],
         samples_per_pixel: u32,
-    ) {
+    ) -> Result<(), GpuError> {
         let Some(texture) = self.ensure_texture(device, width, height) else {
-            return;
+            return Ok(());
         };
-        renderer.render(device, queue, texture, src, samples_per_pixel, 0);
+        renderer.render(device, queue, texture, src, samples_per_pixel, 0)
     }
 
     /// [`Self::ensure_and_render`]'s overlay-blend twin: the composite pane's
@@ -374,11 +383,11 @@ impl PaneTexture {
         colors: &[[u8; 3]],
         weights: &[u8],
         alpha: u8,
-    ) {
+    ) -> Result<(), GpuError> {
         let Some(texture) = self.ensure_texture(device, width, height) else {
-            return;
+            return Ok(());
         };
-        renderer.render_overlay(device, queue, texture, composite, colors, weights, alpha);
+        renderer.render_overlay(device, queue, texture, composite, colors, weights, alpha)
     }
 
     /// Keeps the samples this texture is drawn from by swapping them with the
@@ -5168,7 +5177,7 @@ impl CanvasRenderer {
                 );
             }
             let _upload = measurement_scope("gui_publish_upload");
-            match alpha.filter(|_| wants_colors) {
+            let drawn = match alpha.filter(|_| wants_colors) {
                 Some(alpha) => renderer.render_overlay_rect(
                     &device,
                     &queue,
@@ -5182,6 +5191,11 @@ impl CanvasRenderer {
                 None => {
                     renderer.render_rect(&device, &queue, texture, target, merged, spp as u32, 0)
                 }
+            };
+            if let Err(err) = drawn {
+                tracing::warn!(%err, "the pane draw was refused; the pane keeps its image");
+                pane.refused();
+                return None;
             }
             at += count;
         }
@@ -5249,7 +5263,7 @@ impl CanvasRenderer {
         let rect = Rect::new(x, y, src_width, src_height);
         let step = job.draw.step;
         let edited = edited.filter(|_| job.state.generation.is_some());
-        match job.pane {
+        let drawn = match job.pane {
             Pane::Composite => {
                 if let Some(view) = edited {
                     let _lookup = measurement_scope("gui_publish_overlay_lookup");
@@ -5265,19 +5279,17 @@ impl CanvasRenderer {
                 let composite = &samples[..];
                 let _upload = measurement_scope("gui_publish_upload");
                 match &job.state.overlay {
-                    Some(overlay) if !colors.is_empty() => {
-                        texture.ensure_and_render_overlay(
-                            renderer,
-                            &device,
-                            &queue,
-                            width,
-                            height,
-                            composite,
-                            colors,
-                            weights,
-                            overlay.alpha,
-                        );
-                    }
+                    Some(overlay) if !colors.is_empty() => texture.ensure_and_render_overlay(
+                        renderer,
+                        &device,
+                        &queue,
+                        width,
+                        height,
+                        composite,
+                        colors,
+                        weights,
+                        overlay.alpha,
+                    ),
                     _ => texture.ensure_and_render(
                         renderer,
                         &device,
@@ -5299,8 +5311,13 @@ impl CanvasRenderer {
                     height,
                     samples,
                     samples_per_pixel,
-                );
+                )
             }
+        };
+        if let Err(err) = drawn {
+            tracing::warn!(%err, "the pane draw was refused; the pane keeps its image");
+            texture.refused();
+            return None;
         }
         let (drawn_colors, drawn_weights): (&[[u8; 3]], &[u8]) =
             if job.pane == Pane::Composite && !job.backdrop && job.state.overlay.is_some() {
@@ -5533,7 +5550,7 @@ impl CanvasRenderer {
                 }
             }
             let target = Rect::new(tx0, ty0, rect_w, rect_h);
-            match overlay.filter(|_| recolour_here) {
+            let drawn = match overlay.filter(|_| recolour_here) {
                 Some(now) => {
                     let colors = &mut self.color_scratch;
                     colors.clear();
@@ -5565,7 +5582,7 @@ impl CanvasRenderer {
                         .collect();
                     renderer.render_overlay_rect(
                         &device, &queue, texture, target, rect, colors, &weights, now.alpha,
-                    );
+                    )
                 }
                 None => {
                     let _upload = measurement_scope("gui_publish_upload");
@@ -5577,8 +5594,13 @@ impl CanvasRenderer {
                         rect,
                         pane.retained_spp,
                         0,
-                    );
+                    )
                 }
+            };
+            if let Err(err) = drawn {
+                tracing::warn!(%err, "the pane draw was refused; the pane keeps its image");
+                pane.refused();
+                return None;
             }
         }
         if let Some((.., state)) = pane.coverage.as_mut() {
@@ -5695,7 +5717,7 @@ impl CanvasRenderer {
                 );
             }
             let _upload = measurement_scope("gui_publish_upload");
-            match alpha.filter(|_| wants_colors) {
+            let drawn = match alpha.filter(|_| wants_colors) {
                 Some(alpha) => renderer.render_overlay_rect(
                     &device,
                     &queue,
@@ -5709,6 +5731,11 @@ impl CanvasRenderer {
                 None => {
                     renderer.render_rect(&device, &queue, texture, target, merged, spp as u32, 0)
                 }
+            };
+            if let Err(err) = drawn {
+                tracing::warn!(%err, "the pane draw was refused; the pane keeps its image");
+                pane.refused();
+                return None;
             }
             at += count;
         }
@@ -5883,14 +5910,18 @@ impl CanvasRenderer {
         };
         let layout = planned.layout;
         let texture = brush_preview_pane.ensure_texture(&device, layout.width, layout.height)?;
-        renderer.render(
+        if let Err(err) = renderer.render(
             &device,
             &queue,
             texture,
             &planned,
             &grids.result,
             &grids.source,
-        );
+        ) {
+            tracing::warn!(%err, "the brush preview was refused; no preview layer");
+            brush_preview_pane.refused();
+            return None;
+        }
 
         let (rect, step) = (grids.result.rect, grids.result.step.get());
         let (x, y) = (rect.x + layout.column * step, rect.y + layout.row * step);

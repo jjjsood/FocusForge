@@ -15,6 +15,8 @@ pub use readback::read_display_texture;
 use focusforge_core::tile::Rect;
 use focusforge_core::timing::{TimingCounter, measurement_scope, record_timing};
 
+use crate::device::GpuError;
+use crate::errors::scoped_device_call;
 use crate::pack::packed_len;
 use crate::pipeline::{
     Pipeline, build_pipeline, entry, grid_groups, record_dispatch, storage_entry,
@@ -55,11 +57,14 @@ impl DisplayTexture {
     /// both usages `Image::try_from` checks plus this crate's own two
     /// additions.
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let extent = (width, height);
+        #[cfg(feature = "gpu-tests")]
+        let extent = crate::harness::refused_texture_extent(device, extent);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("focusforge-gpu-display-texture"),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: extent.0,
+                height: extent.1,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -157,12 +162,13 @@ fn upload_samples_retained(
     samples: &[u16],
     whole: bool,
     label: &str,
-) {
+) -> Result<(), GpuError> {
     let byte_len = packed_len(samples.len());
     buffer.ensure_for(device, byte_len as u64, whole, label);
     let _scope = measurement_scope("gpu_display_upload");
-    write_samples(queue, buffer.buffer(), samples);
+    write_samples(queue, buffer.buffer(), samples)?;
     record_timing(TimingCounter::UploadBytes, byte_len as u64);
+    Ok(())
 }
 
 /// Writes `colors` into `buffer`, re-created first if its size no longer
@@ -179,7 +185,7 @@ fn upload_colors_retained(
     weights: &[u8],
     whole: bool,
     label: &str,
-) {
+) -> Result<(), GpuError> {
     debug_assert!(weights.is_empty() || weights.len() == colors.len());
     let byte_len = colors.len() * 4;
     buffer.ensure_for(device, byte_len as u64, whole, label);
@@ -192,17 +198,21 @@ fn upload_colors_retained(
                 .enumerate()
                 .map(|(i, &[r, g, b])| [r, g, b, weights.get(i).copied().unwrap_or(255)]),
         );
-    });
+    })?;
     record_timing(TimingCounter::PackedBytes, byte_len as u64);
     record_timing(TimingCounter::UploadBytes, byte_len as u64);
+    Ok(())
 }
 
 fn params_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
     record_timing(TimingCounter::AllocationBytes, 28);
     record_timing(TimingCounter::AllocationOperations, 1);
+    let size = 28;
+    #[cfg(feature = "gpu-tests")]
+    let size = crate::harness::refused_buffer_size(device, size);
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: 28,
+        size,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -279,6 +289,10 @@ pub struct DisplayRenderer {
     overlay_composite: Retained,
     overlay_colors: Retained,
     shift_scratch: Option<DisplayTexture>,
+    /// Set when a draw failed: the next draw re-creates the params buffers
+    /// and drops every retained buffer first, since a refused creation leaves
+    /// an invalid buffer that only reports itself when it is used.
+    stale: bool,
 }
 
 impl DisplayRenderer {
@@ -295,7 +309,30 @@ impl DisplayRenderer {
             overlay_composite: Retained::default(),
             overlay_colors: Retained::default(),
             shift_scratch: None,
+            stale: false,
         }
+    }
+
+    /// Runs `draw` on this renderer inside the shared error scope, after
+    /// re-creating what a failed draw left invalid.
+    fn guarded(
+        &mut self,
+        device: &wgpu::Device,
+        draw: impl FnOnce(&mut Self) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        let result = scoped_device_call(device, false, || {
+            if self.stale {
+                self.params_buffer = params_buffer(device, "focusforge-gpu-display-params");
+                self.overlay_params = params_buffer(device, "focusforge-gpu-overlay-params");
+                self.source.clear();
+                self.overlay_composite.clear();
+                self.overlay_colors.clear();
+                self.shift_scratch = None;
+            }
+            draw(self)
+        });
+        self.stale = result.is_err();
+        result
     }
 
     /// Moves every texel of `target` by `(dx, dy)` whole texels: the texel at
@@ -374,7 +411,7 @@ impl DisplayRenderer {
         src: &[u16],
         samples_per_pixel: u32,
         index_scale: u32,
-    ) {
+    ) -> Result<(), GpuError> {
         self.render_rect(
             device,
             queue,
@@ -383,7 +420,7 @@ impl DisplayRenderer {
             src,
             samples_per_pixel,
             index_scale,
-        );
+        )
     }
 
     /// Runs the display kernel over `rect` of `target`; every other texel
@@ -391,6 +428,10 @@ impl DisplayRenderer {
     /// `rect.width * rect.height * samples_per_pixel` samples, and `rect` must
     /// lie inside `target`. Creates no `MAP_READ` buffer -- readback exists
     /// only in [`read_display_texture`].
+    ///
+    /// A refused allocation or upload, or a target whose creation was
+    /// refused, is an `Err` and leaves `target` as it was; the next call
+    /// starts from fresh buffers.
     #[allow(clippy::too_many_arguments)]
     pub fn render_rect(
         &mut self,
@@ -401,7 +442,31 @@ impl DisplayRenderer {
         src: &[u16],
         samples_per_pixel: u32,
         index_scale: u32,
-    ) {
+    ) -> Result<(), GpuError> {
+        self.guarded(device, |this| {
+            this.draw_rect(
+                device,
+                queue,
+                target,
+                rect,
+                src,
+                samples_per_pixel,
+                index_scale,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rect(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &DisplayTexture,
+        rect: Rect,
+        src: &[u16],
+        samples_per_pixel: u32,
+        index_scale: u32,
+    ) -> Result<(), GpuError> {
         let _scope = measurement_scope("gpu_display_render");
         let whole = rect == full_rect(target);
         upload_samples_retained(
@@ -411,7 +476,7 @@ impl DisplayRenderer {
             src,
             whole,
             "focusforge-gpu-display-src",
-        );
+        )?;
 
         let params = Params {
             width: rect.width,
@@ -450,6 +515,7 @@ impl DisplayRenderer {
         if recorded {
             submit(queue, encoder);
         }
+        Ok(())
     }
 
     /// Blends each pixel's colour in `colors` over `composite` at `alpha` (`0`
@@ -468,7 +534,7 @@ impl DisplayRenderer {
         colors: &[[u8; 3]],
         weights: &[u8],
         alpha: u8,
-    ) {
+    ) -> Result<(), GpuError> {
         self.render_overlay_rect(
             device,
             queue,
@@ -478,13 +544,14 @@ impl DisplayRenderer {
             colors,
             weights,
             alpha,
-        );
+        )
     }
 
     /// The overlay blend over `rect` of `target`, through the retained
     /// pipeline and buffers; every other texel keeps its value. `composite`
     /// (three samples per texel), `colors` and a non-empty `weights` hold the
-    /// rect's rows only, and `rect` must lie inside `target`.
+    /// rect's rows only, and `rect` must lie inside `target`. Failure
+    /// behaves as in [`Self::render_rect`].
     #[allow(clippy::too_many_arguments)]
     pub fn render_overlay_rect(
         &mut self,
@@ -496,7 +563,26 @@ impl DisplayRenderer {
         colors: &[[u8; 3]],
         weights: &[u8],
         alpha: u8,
-    ) {
+    ) -> Result<(), GpuError> {
+        self.guarded(device, |this| {
+            this.draw_overlay_rect(
+                device, queue, target, rect, composite, colors, weights, alpha,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_overlay_rect(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &DisplayTexture,
+        rect: Rect,
+        composite: &[u16],
+        colors: &[[u8; 3]],
+        weights: &[u8],
+        alpha: u8,
+    ) -> Result<(), GpuError> {
         let _scope = measurement_scope("gpu_display_render_overlay");
         let whole = rect == full_rect(target);
         upload_samples_retained(
@@ -506,16 +592,18 @@ impl DisplayRenderer {
             composite,
             whole,
             "focusforge-gpu-overlay-composite",
-        );
-        upload_colors_retained(
-            device,
-            queue,
-            &mut self.overlay_colors,
-            colors,
-            weights,
-            whole,
-            "focusforge-gpu-overlay-colors",
-        );
+        )
+        .and_then(|()| {
+            upload_colors_retained(
+                device,
+                queue,
+                &mut self.overlay_colors,
+                colors,
+                weights,
+                whole,
+                "focusforge-gpu-overlay-colors",
+            )
+        })?;
 
         let params = Params {
             width: rect.width,
@@ -555,6 +643,7 @@ impl DisplayRenderer {
         if recorded {
             submit(queue, encoder);
         }
+        Ok(())
     }
 }
 

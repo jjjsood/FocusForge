@@ -81,7 +81,7 @@ export component FFSettingsModal inherits FFModalPanel {
             clicked => { Shell.settings-section-selected("storage"); }
         }
         FFNavRailEntry {
-            label: @tr("Settings window, tab" => "Shortcuts");
+            label: @tr("Settings window, tab" => "Input");
             icon-source: @image-url("../../../../assets/icons/keyboard.svg");
             selected: Shell.settings-section == "input-map";
             clicked => { Shell.settings-section-selected("input-map"); }

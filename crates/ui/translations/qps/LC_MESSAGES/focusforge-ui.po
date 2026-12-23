@@ -584,9 +584,8 @@ msgctxt "Row label, accessibility description"
 msgid "required"
 msgstr "ŕéqúíŕéď ~~~"
 
-#: crates/ui/ui/components/ff_search_field.slint
-#: crates/ui/ui/shell/projects_overlay/rail.slint
-#: crates/ui/ui/shell_state.slint crates/ui/ui/texts.slint
+#: crates/ui/ui/components/ff_search_field.slint crates/ui/ui/shell_state.slint
+#: crates/ui/ui/texts.slint
 msgctxt "keyboard key"
 msgid "Ctrl"
 msgstr "Çţŕļ ~~"
@@ -881,14 +880,14 @@ msgstr ""
 #: crates/ui/ui/param_texts.slint
 msgctxt "Setting help, stacking/laplacian range-projection-radius"
 msgid ""
-"Radius in pixels of the smallest area outside the source brightness range "
-"that range projection corrects; smaller values also correct thinner rims but "
-"change more pixels in noisy images."
+"Radius in pixels over which range projection averages brightness before it "
+"compares the result with the source frames; smaller values leave less of a "
+"dark ring, larger values correct more softly but leave more of it."
 msgstr ""
-"Ŕáďíúš íñ píxéļš óf ţĥé šmáļļéšţ áŕéá óúţšíďé ţĥé šóúŕçé bŕíĝĥţñéšš ŕáñĝé "
-"ţĥáţ ŕáñĝé pŕóĵéçţíóñ çóŕŕéçţš; šmáļļéŕ váļúéš áļšó çóŕŕéçţ ţĥíññéŕ ŕímš búţ "
-"çĥáñĝé móŕé píxéļš íñ ñóíšý ímáĝéš. ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ "
-"~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~"
+"Ŕáďíúš íñ píxéļš óvéŕ ŵĥíçĥ ŕáñĝé pŕóĵéçţíóñ ávéŕáĝéš bŕíĝĥţñéšš béfóŕé íţ "
+"çómpáŕéš ţĥé ŕéšúļţ ŵíţĥ ţĥé šóúŕçé fŕáméš; šmáļļéŕ váļúéš ļéávé ļéšš óf á "
+"ďáŕķ ŕíñĝ, ļáŕĝéŕ váļúéš çóŕŕéçţ móŕé šófţļý búţ ļéávé móŕé óf íţ. ~~~~ ~~~~ "
+"~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~"
 
 #: crates/ui/ui/param_texts.slint
 msgctxt "Setting name, align/pyramidal-ecc mode"
@@ -3047,11 +3046,6 @@ msgid "New project"
 msgstr "Ñéŵ pŕóĵéçţ ~~~~"
 
 #: crates/ui/ui/shell/projects_overlay/rail.slint
-msgctxt "keyboard key"
-msgid "N"
-msgstr "Ñ ~"
-
-#: crates/ui/ui/shell/projects_overlay/rail.slint
 msgctxt "Projects rail, new tooltip"
 msgid "Start a project from a folder of images"
 msgstr "Šţáŕţ á pŕóĵéçţ fŕóm á fóļďéŕ óf ímáĝéš ~~~~ ~~~~ ~~~~"
@@ -3060,11 +3054,6 @@ msgstr "Šţáŕţ á pŕóĵéçţ fŕóm á fóļďéŕ óf ímáĝéš ~~~~ ~
 msgctxt "Projects rail, action"
 msgid "Open project…"
 msgstr "Ópéñ pŕóĵéçţ… ~~~~"
-
-#: crates/ui/ui/shell/projects_overlay/rail.slint
-msgctxt "keyboard key"
-msgid "O"
-msgstr "Ó ~"
 
 #: crates/ui/ui/shell/projects_overlay/rail.slint
 msgctxt "Projects rail, open tooltip"
@@ -3077,11 +3066,6 @@ msgid "Save project"
 msgstr "Šávé pŕóĵéçţ ~~~~"
 
 #: crates/ui/ui/shell/projects_overlay/rail.slint
-msgctxt "keyboard key"
-msgid "S"
-msgstr "Š ~"
-
-#: crates/ui/ui/shell/projects_overlay/rail.slint
 msgctxt "Projects rail, save tooltip"
 msgid "Write the current project to its file"
 msgstr "Ŵŕíţé ţĥé çúŕŕéñţ pŕóĵéçţ ţó íţš fíļé ~~~~ ~~~~ ~~~~"
@@ -3090,11 +3074,6 @@ msgstr "Ŵŕíţé ţĥé çúŕŕéñţ pŕóĵéçţ ţó íţš fíļé ~~~~ 
 msgctxt "Projects rail, action"
 msgid "Close project"
 msgstr "Çļóšé pŕóĵéçţ ~~~~"
-
-#: crates/ui/ui/shell/projects_overlay/rail.slint
-msgctxt "keyboard key"
-msgid "W"
-msgstr "Ŵ ~"
 
 #: crates/ui/ui/shell/projects_overlay/rail.slint
 msgctxt "Projects rail, close tooltip"
@@ -3225,8 +3204,8 @@ msgstr "Šţóŕáĝé ~~~"
 
 #: crates/ui/ui/shell/settings_modal.slint
 msgctxt "Settings window, tab"
-msgid "Shortcuts"
-msgstr "Šĥóŕţçúţš ~~~"
+msgid "Input"
+msgstr "Íñpúţ ~~"
 
 #: crates/ui/ui/shell/settings_modal.slint
 msgctxt "Settings window, tab"
@@ -3458,6 +3437,40 @@ msgstr "Óvéŕŵŕíţé ţĥé fíļé áţ ţĥé ďéšţíñáţíóñ ~~~~
 msgctxt "Diagnostics, button tooltip"
 msgid "Write the support file to the destination"
 msgstr "Ŵŕíţé ţĥé šúppóŕţ fíļé ţó ţĥé ďéšţíñáţíóñ ~~~~ ~~~~ ~~~~ ~"
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, section heading"
+msgid "Trackpad"
+msgstr "Ţŕáçķpáď ~~~"
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, row label"
+msgid "Trackpad gestures (Beta)"
+msgstr "Ţŕáçķpáď ĝéšţúŕéš (Béţá) ~~~~ ~~~~"
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, switch name"
+msgid "Trackpad gestures"
+msgstr "Ţŕáçķpáď ĝéšţúŕéš ~~~~ ~~"
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, note under the trackpad switch"
+msgid ""
+"Two fingers pan the image, a pinch zooms it. Turn this off if your trackpad "
+"behaves oddly."
+msgstr ""
+"Ţŵó fíñĝéŕš páñ ţĥé ímáĝé, á píñçĥ žóómš íţ. Ţúŕñ ţĥíš óff íf ýóúŕ ţŕáçķpáď "
+"béĥávéš óďďļý. ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~"
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, save-failure note"
+msgid "Applies until you quit."
+msgstr "Áppļíéš úñţíļ ýóú qúíţ. ~~~~ ~~~"
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, section heading"
+msgid "Shortcuts"
+msgstr "Šĥóŕţçúţš ~~~"
 
 #: crates/ui/ui/shell/settings_modal/performance_tab.slint
 msgctxt "Performance tab, section heading"
@@ -3784,6 +3797,26 @@ msgid "None yet — fuse a stack"
 msgstr "Ñóñé ýéţ — fúšé á šţáçķ ~~~~ ~~~"
 
 #: crates/ui/ui/shell_state.slint
+msgctxt "keyboard key"
+msgid "N"
+msgstr "Ñ ~"
+
+#: crates/ui/ui/shell_state.slint
+msgctxt "keyboard key"
+msgid "O"
+msgstr "Ó ~"
+
+#: crates/ui/ui/shell_state.slint
+msgctxt "keyboard key"
+msgid "S"
+msgstr "Š ~"
+
+#: crates/ui/ui/shell_state.slint
+msgctxt "keyboard key"
+msgid "W"
+msgstr "Ŵ ~"
+
+#: crates/ui/ui/shell_state.slint
 msgctxt "Support file, button"
 msgid "Create support file"
 msgstr "Çŕéáţé šúppóŕţ fíļé ~~~~ ~~"
@@ -3995,10 +4028,26 @@ msgstr "Pŕévíéŵ íš šļóŵéŕ ñóŵ ~~~~ ~~~"
 
 #: crates/ui/ui/texts.slint
 msgctxt "Live stack notification, message"
-msgid "The graphics card stopped responding. The capture goes on."
+msgid ""
+"The graphics card stopped responding or ran out of memory. The capture goes "
+"on."
 msgstr ""
-"Ţĥé ĝŕápĥíçš çáŕď šţóppéď ŕéšpóñďíñĝ. Ţĥé çápţúŕé ĝóéš óñ. ~~~~ ~~~~ ~~~~ "
-"~~~~ ~~"
+"Ţĥé ĝŕápĥíçš çáŕď šţóppéď ŕéšpóñďíñĝ óŕ ŕáñ óúţ óf mémóŕý. Ţĥé çápţúŕé ĝóéš "
+"óñ. ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~"
+
+#: crates/ui/ui/texts.slint
+msgctxt "Editor notification, title"
+msgid "Preview not updated"
+msgstr "Pŕévíéŵ ñóţ úpďáţéď ~~~~ ~~"
+
+#: crates/ui/ui/texts.slint
+msgctxt "Editor notification, message"
+msgid ""
+"The graphics card ran out of memory. The image shown may be out of date; "
+"your edits are kept."
+msgstr ""
+"Ţĥé ĝŕápĥíçš çáŕď ŕáñ óúţ óf mémóŕý. Ţĥé ímáĝé šĥóŵñ máý bé óúţ óf ďáţé; "
+"ýóúŕ éďíţš áŕé ķépţ. ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~ ~~~~"
 
 #: crates/ui/ui/texts.slint
 msgctxt "Disk space notification, title"
@@ -6573,6 +6622,13 @@ msgstr "Éxţéŕñáļ ďŕívéŕ ţŕíĝĝéŕ ~~~~ ~~~"
 msgctxt "Rig editor, line under the profile name"
 msgid "Name already used"
 msgstr "Ñámé áļŕéáďý úšéď ~~~~ ~~"
+
+#: crates/ui/ui/texts.slint
+msgctxt "Rig editor, line under the profile name; 0 = the name typed"
+msgid "\"{0}\" is not a profile name; use letters, digits, '-' and '_'"
+msgstr ""
+"\"{0}\" íš ñóţ á pŕófíļé ñámé; úšé ļéţţéŕš, ďíĝíţš, '-' áñď '_' ~~~~ ~~~~ "
+"~~~~ ~~~~ ~~"
 
 #: crates/ui/ui/texts.slint
 msgctxt "Rig profile refusal line"

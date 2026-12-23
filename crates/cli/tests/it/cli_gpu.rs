@@ -104,7 +104,7 @@ const FOUR_TILE_ARGS: [&str; 4] = ["--tile-size", "576", "--set", "levels=5"];
 const ONE_TILE_CAP: &str = "55MB";
 /// `ONE_TILE_CAP` for the same plan with range projection on: between one and
 /// two tiles' modelled bytes once the projection's buffers are counted.
-const ONE_PROJECTED_TILE_CAP: &str = "75MB";
+const ONE_PROJECTED_TILE_CAP: &str = "60MB";
 
 /// `FOUR_TILE_ARGS` followed by `extra`.
 fn four_tile_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
@@ -814,7 +814,8 @@ fn device_lost_falls_back() {
 /// [`device_lost_falls_back`] with range projection on: the host finishes the
 /// tiles after the first, and they equal a host-only run's byte for byte;
 /// the device-fused tile (the top-left quarter of the 2 x 2 plan) stays
-/// within the projection's bound of it and the Z-Maps are identical.
+/// within 2 LSB of it, the unwarped bound against a CPU run, and the Z-Maps
+/// are identical.
 #[test]
 fn device_lost_with_range_projection_falls_back() {
     let Some((cwd, dir)) = run_with_device_lost(
@@ -851,14 +852,44 @@ fn device_lost_with_range_projection_falls_back() {
         differing += usize::from(delta > 1);
     }
     println!("device tile: worst |delta| {worst}, {differing} samples beyond 1 LSB");
-    // The feather moves a sample by at most its distance to the picked
-    // sample over 257, besides 2 counts of rounding.
-    assert!(worst <= 2 + 65535 / 257, "device tile worst delta {worst}");
+    assert!(worst <= 2, "device tile worst delta {worst}");
     assert_eq!(
         std::fs::read(&gpu_zmap).expect("read gpu zmap"),
         std::fs::read(&cpu_zmap).expect("read cpu zmap"),
         "the Z-Map must be identical on both sides"
     );
+}
+
+/// A run with range projection on that is handed a device fuses every tile
+/// there and reports no fallback.
+#[test]
+fn range_projection_stays_on_the_device() {
+    let _device = device_lock();
+    let cwd = common::tmp_dir("cli_gpu_projection_device_cwd");
+    let dir = common::tmp_dir("cli_gpu_projection_device");
+    let frames = mantis_512_dir().with_file_name("mantis-64").join("frames");
+    let out = run(
+        &cwd,
+        &[
+            "stack",
+            frames.to_str().unwrap(),
+            "-o",
+            dir.to_str().unwrap(),
+            "--algorithm",
+            "laplacian",
+            "--align-algorithm",
+            "dummy-align",
+            "--set",
+            "range-projection=true",
+            "--json",
+            "--gpu",
+        ],
+    );
+    let report = json_of(&out);
+    assert!(!out.stderr.contains("no GPU kernel"), "{}", out.stderr);
+    assert_ne!(report["backend"], "cpu", "{report}");
+    assert!(report["gpu_fallback"].is_null(), "{report}");
+    assert_eq!(report["frame_tiles_read"], 0, "{report}");
 }
 
 /// Runs the four-tile plan with the device destroyed after the first fused
@@ -1382,20 +1413,36 @@ fn json_of(run: &CliOutput) -> serde_json::Value {
 /// byte for byte.
 #[test]
 fn forced_out_of_memory_recovers_on_the_device() {
-    let _device = device_lock();
-    let cwd = common::tmp_dir("cli_gpu_oom_recovers_cwd");
-    let dir = common::tmp_dir("cli_gpu_oom_recovers");
-    let variants: [(&str, &[&str], &str); 4] = [
-        ("laplacian", &[], ONE_TILE_CAP),
-        (
+    assert_recovers_on_the_device(
+        "cli_gpu_oom_recovers",
+        &[
+            ("laplacian", &[], ONE_TILE_CAP),
+            ("weighted-average", &[], ONE_TILE_CAP),
+            ("depth-map", &[], ONE_TILE_CAP),
+        ],
+    );
+}
+
+/// [`forced_out_of_memory_recovers_on_the_device`] with range projection on.
+#[test]
+fn forced_out_of_memory_with_range_projection_recovers_on_the_device() {
+    assert_recovers_on_the_device(
+        "cli_gpu_oom_recovers_projection",
+        &[(
             "laplacian",
             &["--set", "range-projection=true"],
             ONE_PROJECTED_TILE_CAP,
-        ),
-        ("weighted-average", &[], ONE_TILE_CAP),
-        ("depth-map", &[], ONE_TILE_CAP),
-    ];
-    for (n, (algorithm, extra, cap)) in variants.into_iter().enumerate() {
+        )],
+    );
+}
+
+/// Runs each `(algorithm, extra arguments, device cap)` of `variants`, aligned
+/// and not, once unforced and once with the second device attempt refused.
+fn assert_recovers_on_the_device(label: &str, variants: &[(&str, &[&str], &str)]) {
+    let _device = device_lock();
+    let cwd = common::tmp_dir(&format!("{label}_cwd"));
+    let dir = common::tmp_dir(label);
+    for (n, &(algorithm, extra, cap)) in variants.iter().enumerate() {
         for aligned in [false, true] {
             let label = format!("{algorithm} {extra:?} aligned={aligned}");
             let (base_dir, forced_dir) = (

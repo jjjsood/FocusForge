@@ -44,6 +44,7 @@ export component FFDialogFooter inherits Rectangle {
 
             FFButton {
                 width: max(70px, self.preferred-width);
+                focusable: true;
                 kind: "quiet";
                 text: root.cancel-label;
                 tooltip: root.cancel-tooltip;
@@ -55,6 +56,7 @@ export component FFDialogFooter inherits Rectangle {
 
                 if root.tertiary-label != "": FFButton {
                     width: max(160px, self.preferred-width);
+                    focusable: true;
                     kind: "default";
                     text: root.tertiary-label;
                     tooltip: root.tertiary-tooltip;
@@ -62,6 +64,7 @@ export component FFDialogFooter inherits Rectangle {
                 }
                 if root.secondary-label != "": FFButton {
                     width: max(root.secondary-width, self.preferred-width);
+                    focusable: true;
                     kind: "default";
                     text: root.secondary-label;
                     tooltip: root.secondary-tooltip;
@@ -69,6 +72,7 @@ export component FFDialogFooter inherits Rectangle {
                 }
                 if root.confirm-label != "": FFButton {
                     width: max(160px, self.preferred-width);
+                    focusable: true;
                     kind: root.confirm-kind;
                     text: root.confirm-label;
                     tooltip: root.confirm-tooltip;

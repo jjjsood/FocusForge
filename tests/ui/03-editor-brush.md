@@ -49,25 +49,29 @@ Start: --language en --open fixtures/mantis-64/frames --fuse-tabs 0 --enter-edit
     Expect: `buttons AppWindow::editor-toolbar` lists **Pipette** with checked=false and **Brush** with checked=true.
 23. Alt+click the Composite pane (`FFCanvas::pane-right`).
     Expect: the left pane label shows one of "00.tif", "01.tif" or "02.tif", the frame picked at that point; `buttons AppWindow::editor-toolbar` still lists **Pipette** with checked=false.
+24. (human only) Rest the pointer on the Composite pane (`FFCanvas::pane-right`) and press and hold Alt without moving the pointer.
+   Expect: the pipette cursor replaces the brush ring as soon as Alt goes down, with no pointer move; the left pane label does not change.
+25. (human only) Release Alt, still without moving the pointer.
+   Expect: the brush ring returns as soon as Alt is up, with no pointer move; Must not: **Undo** is enabled (`buttons AppWindow::editor-toolbar` lists **Undo** with enabled false).
 ## Stroke, undo and redo
-24. Drag across the Composite pane from its centre to window point 880,400 (`FFCanvas::pane-right`).
+26. Drag across the Composite pane from its centre to window point 880,400 (`FFCanvas::pane-right`).
     Expect: (within 120 s) `buttons AppWindow::editor-toolbar` lists **Undo** with enabled true and **Redo** with enabled false, and `buttons FFDock::checkpoint-panel` lists **Save checkpoint** with enabled true.
-25. Click **Undo** (`FFEditorToolbar::undo`).
+27. Click **Undo** (`FFEditorToolbar::undo`).
     Expect: `buttons AppWindow::editor-toolbar` lists **Undo** with enabled false and **Redo** with enabled true.
-26. Click **Undo** again while it is greyed out (`FFEditorToolbar::undo`).
+28. Click **Undo** again while it is greyed out (`FFEditorToolbar::undo`).
     Expect: Must not: **Undo** becomes enabled or **Redo** becomes greyed out; `buttons AppWindow::editor-toolbar` still lists **Undo** with enabled false and **Redo** with enabled true.
-27. Click **Redo** (`FFEditorToolbar::redo`).
+29. Click **Redo** (`FFEditorToolbar::redo`).
     Expect: `buttons AppWindow::editor-toolbar` lists **Redo** with enabled false and **Undo** with enabled true.
-28. Click **Redo** again while it is greyed out (`FFEditorToolbar::redo`).
+30. Click **Redo** again while it is greyed out (`FFEditorToolbar::redo`).
     Expect: Must not: **Redo** becomes enabled or **Undo** becomes greyed out; `buttons AppWindow::editor-toolbar` still lists **Redo** with enabled false and **Undo** with enabled true.
-29. Click **Undo** (`FFEditorToolbar::undo`).
+31. Click **Undo** (`FFEditorToolbar::undo`).
     Expect: `buttons AppWindow::editor-toolbar` lists **Undo** with enabled false and **Redo** with enabled true.
-30. Drag across the Composite pane from its centre to window point 880,400 (`FFCanvas::pane-right`).
+32. Drag across the Composite pane from its centre to window point 880,400 (`FFCanvas::pane-right`).
     Expect: Must not: **Redo** stays enabled; (within 120 s) `buttons AppWindow::editor-toolbar` lists **Redo** with enabled false and **Undo** with enabled true.
-31. (human only) Drag a long curve across the Composite pane, holding the button down for several seconds.
+33. (human only) Drag a long curve across the Composite pane, holding the button down for several seconds.
     Expect: a ring outline follows the pointer for the whole drag and the Composite shows a soft trail along the curve; the enabled **Undo** arrow in the toolbar sits on a filled square slightly lighter than the toolbar.
 ## Save a checkpoint
-32. Click **Save checkpoint** (`FFCheckpointPanel::save-checkpoint`).
+34. Click **Save checkpoint** (`FFCheckpointPanel::save-checkpoint`).
     Expect: the Checkpoints list shows 2 rows; `buttons AppWindow::editor-toolbar` lists **Undo** and **Redo** with enabled false, and `buttons FFDock::checkpoint-panel` lists **Save checkpoint** with enabled false.
-33. Click **Save checkpoint** (`FFCheckpointPanel::save-checkpoint`) again without a new stroke.
+35. Click **Save checkpoint** (`FFCheckpointPanel::save-checkpoint`) again without a new stroke.
     Expect: Must not: a third row appears in the Checkpoints list; it still shows 2 rows.

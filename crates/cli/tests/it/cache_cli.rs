@@ -115,6 +115,7 @@ fn leave_a_cancelled_run_ledger(cwd: &Path) -> PathBuf {
         crop: None,
         equalization: None,
         defects: None,
+        range_projection_revision: None,
         raw_precision: Default::default(),
         composite_output: PathBuf::from("leftover.ffp"),
         zmap_output: None,

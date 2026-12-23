@@ -29,8 +29,7 @@ use focusforge_gpu::pack::{packed_len, unpack_samples};
 use focusforge_gpu::transfer::{create_storage_buffer, download_buffer, download_f32, upload_f32};
 
 use crate::common::{
-    NEAR_TIE_REL, assert_matches_cpu_outside_near_ties, levels_only, open_stack, repeating_mantis,
-    worst_delta,
+    NEAR_TIE_REL, assert_matches_cpu_outside_near_ties, open_stack, repeating_mantis, worst_delta,
 };
 
 fn read_tile(stack: &TiffStack, frame: usize, rect: Rect, spp: u32) -> Tile {
@@ -62,7 +61,7 @@ fn read_all_frames(stack: &TiffStack, rect: Rect, spp: u32) -> Vec<Tile> {
 /// isolation, without also depending on the conversion kernel's own
 /// correctness.
 fn upload_plane_f32(device: &wgpu::Device, queue: &wgpu::Queue, plane: &Plane) -> wgpu::Buffer {
-    upload_f32(device, queue, plane.data())
+    upload_f32(device, queue, plane.data()).expect("the upload fits the device")
 }
 
 #[test]
@@ -275,7 +274,8 @@ fn score_plane_matches_cpu() {
 
     let cpu_scores = score_plane(level0, radius);
 
-    let level_buffer = upload_f32(device, queue, level0.data());
+    let level_buffer =
+        upload_f32(device, queue, level0.data()).expect("the upload fits the device");
     let mut batch = TileBatch::new(device, queue);
     let gpu_scores_buffer = select::score(
         &mut batch,
@@ -512,7 +512,7 @@ fn tile_at_the_device_limit_matches_cpu() {
     let backend = gpu_backend().expect("gpu backend");
     // The widest square read rect the device accepts, one row short so the
     // height is odd at the full-resolution level.
-    let side = backend.max_tile_size(3, levels_only(5));
+    let side = backend.max_tile_size(3);
     assert_laplace_fuse_matches_cpu("at-limit", Rect::new(0, 0, side, side - 1), 3);
 }
 

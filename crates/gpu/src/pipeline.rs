@@ -179,6 +179,8 @@ pub(crate) fn record_dispatch(
 /// with [`crate::transfer::write_counted`] as often as it draws.
 pub(crate) fn create_uniform_buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Buffer {
     record_timing(TimingCounter::BufferCreations, 1);
+    #[cfg(feature = "gpu-tests")]
+    let size = crate::harness::refused_buffer_size(device, size);
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,

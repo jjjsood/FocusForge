@@ -3,6 +3,7 @@
 """The editor latency figures of one `trace` GUI session.
 
 Usage: tools/editor-latency.py --machine {laptop,workstation} [--idle] [--json] TRACE
+       tools/editor-latency.py --pipette --machine {laptop,workstation} [--json] TRACE
        tools/editor-latency.py --editor-state [--json] TRACE
        tools/editor-latency.py --job-tick [--json] TRACE
        tools/editor-latency.py --result-click [--json] TRACE
@@ -36,6 +37,15 @@ first picture is the first frame rendered after the first uploading publish on
 the pane the choice shows the result in; the full picture is the first one
 after an uploading publish that holds no `gui_publish_preview` span. It sets no
 limit.
+
+`--pipette` reads a session of `Alt` presses and releases (`gui_key_alt`): per key,
+the time from its arrival to the first rendered frame after the next
+`gui_cursor_picking` of the matching value, split into arrival to the key's
+`gui_input`, input to cursor stamp, cursor stamp to frame, and the summed
+`gui_pick_lookup` time; the first press apart, then presses and releases as
+median, p95 and maximum against 33 ms. A key with no cursor stamp before the next
+`Alt` key, or one whose cursor stamp comes after a pointer stamp, is counted and
+marks the figure `miss`.
 
 `--selftest` builds synthetic traces with known answers and checks every
 figure under both machine profiles and every refusal.
@@ -89,6 +99,9 @@ IDLE_TIMER_LIMIT = 0.0
 COMPLETION_LIMIT_MS = 16.7
 COMPLETION_KINDS = ("session", "origin", "checkpoint_render", "thumbnail", "export")
 HOVER_MIN_MS = 5000.0
+# Alt press or release to the first rendered frame of the other cursor; one
+# value for both machine profiles, like the brush's.
+PIPETTE_LIMIT_MS = 33.0
 
 
 class TraceError(Exception):
@@ -954,6 +967,122 @@ def render_hover(report):
     ))
 
 
+def pipette_keys(spans):
+    """One row per non-repeat `Alt` press or release (`gui_key_alt`, `first` 1
+    for a press): the time to the first rendered frame after the next
+    `gui_cursor_picking` of the matching value, in stages. A key with no such
+    stamp before the next `Alt` key has `total` None; one whose cursor stamp
+    comes after a pointer stamp (`gui_pointer`) is `pointer_led`."""
+    by_kind = {}
+    for span in spans:
+        by_kind.setdefault(span.kind, []).append(span)
+    keys = by_kind.get("gui_key_alt", [])
+    rows = []
+    for index, key in enumerate(keys):
+        horizon = keys[index + 1].start if index + 1 < len(keys) else math.inf
+        row = {"press": key.first == 1, "total": None, "pointer_led": False}
+        rows.append(row)
+        cursor = first_at_or_after(
+            by_kind.get("gui_cursor_picking", []), key.start,
+            lambda s: s.first == key.first and s.start < horizon)
+        if cursor is None:
+            continue
+        frame = first_at_or_after(by_kind.get("gui_frame_rendered", []), cursor.start)
+        if frame is None:
+            continue
+        pointer = first_at_or_after(by_kind.get("gui_pointer", []), key.start)
+        row["pointer_led"] = pointer is not None and pointer.start < cursor.start
+        handed = first_at_or_after(by_kind.get("gui_input", []), key.start)
+        handed_at = handed.start if handed is not None and handed.start <= cursor.start else None
+        row["arrival_ms"] = None if handed_at is None else handed_at - key.start
+        row["cursor_ms"] = cursor.start - (key.start if handed_at is None else handed_at)
+        row["frame_ms"] = frame.start - cursor.start
+        row["lookup_ms"] = sum(
+            s.dur() for s in by_kind.get("gui_pick_lookup", [])
+            if key.start <= s.start <= frame.start)
+        row["total"] = frame.start - key.start
+    return rows
+
+
+def pipette_figure(rows):
+    totals = [r["total"] for r in rows if r["total"] is not None]
+    figure = {
+        "count": len(rows),
+        "no_frame": sum(1 for r in rows if r["total"] is None),
+        "pointer_led": sum(1 for r in rows if r["pointer_led"]),
+    }
+    stages = {}
+    for name in ("arrival_ms", "cursor_ms", "frame_ms", "lookup_ms"):
+        values = [r[name] for r in rows if r.get(name) is not None]
+        stages[name] = statistics.median(values) if values else None
+    figure.update(
+        median_ms=statistics.median(totals) if totals else None,
+        p95_ms=percentile(totals, 0.95) if totals else None,
+        max_ms=max(totals) if totals else None,
+        stages=stages,
+    )
+    return figure
+
+
+def pipette(raw, machine):
+    """The pipette report dict for the trace text `raw`: the first `Alt` press
+    apart, the other presses and the releases as median, p95 and maximum from
+    the key's arrival to the frame that shows the other cursor, with the stage
+    medians; raises TraceError when the trace holds no press."""
+    spans, _, _ = read_trace(raw)
+    rows = pipette_keys(spans)
+    presses = [r for r in rows if r["press"]]
+    if not presses:
+        raise TraceError("no Alt press in the trace")
+    limit = PIPETTE_LIMIT_MS
+    first, repeats = presses[0], presses[1:]
+    releases = [r for r in rows if not r["press"]]
+
+    def judged(keys):
+        figure = pipette_figure(keys)
+        clean = figure["no_frame"] == 0 and figure["pointer_led"] == 0
+        figure["limit"], figure["relation"] = limit, "<="
+        figure["result"] = (
+            "pass" if clean and figure["p95_ms"] is not None and figure["p95_ms"] <= limit
+            else "miss")
+        return figure
+
+    return {
+        "machine": machine,
+        "valid": True,
+        "first_press": judged([first]),
+        "press": judged(repeats),
+        "release": judged(releases),
+    }
+
+
+def render_pipette(report):
+    lines = ["machine: %s" % report["machine"], "valid: yes"]
+    for key, label in (
+        ("first_press", "first Alt press"), ("press", "Alt press"), ("release", "Alt release")
+    ):
+        fig = report[key]
+        value = fig["p95_ms"]
+        lines.append(
+            "%s to cursor frame: %s ms p95, median %s, max %s, %d keys (limit %s %g ms) %s"
+            % (label, "n/a" if value is None else "%.1f" % value,
+               "n/a" if fig["median_ms"] is None else "%.1f" % fig["median_ms"],
+               "n/a" if fig["max_ms"] is None else "%.1f" % fig["max_ms"],
+               fig["count"], fig["relation"], fig["limit"], fig["result"]))
+        if fig["no_frame"] or fig["pointer_led"]:
+            lines.append(
+                "  no frame until the pointer moved: %d, no cursor change before the next key: %d"
+                % (fig["pointer_led"], fig["no_frame"]))
+        names = (
+            ("arrival_ms", "arrival to input"), ("cursor_ms", "input to cursor"),
+            ("frame_ms", "cursor to frame"), ("lookup_ms", "pick lookup"))
+        shown = ", ".join(
+            "%s %s" % (label, "n/a" if fig["stages"][name] is None else "%.2f" % fig["stages"][name])
+            for name, label in names)
+        lines.append("  median stages (ms): %s" % shown)
+    return "\n".join(lines)
+
+
 def job_tick(raw):
     """The job-tick report dict for the trace text `raw`: per `gui_job_poll`
     span, the `gui_job_tick_lock` spans it holds, their summed wait, and its
@@ -1566,9 +1695,94 @@ def result_click_selftest():
         assert gone.returncode == 1 and gone.stdout == "" and "no result action" in gone.stderr, gone
 
 
+def pipette_trace(keys, drop=None):
+    """`keys`: (at ms, pressed, cursor ms after the key or None, frame ms after
+    the cursor stamp, pointer stamp at or None, input span at the key)."""
+    b = Builder()
+    for at, pressed, cursor, frame, pointer, handed in keys:
+        b.add(Builder.UI, "gui_key_alt", at, first=int(pressed), count=1)
+        if handed:
+            b.add(Builder.UI, "gui_input", at + 0.5, at + 1.5)
+            b.add(Builder.UI, "gui_pick_lookup", at + 1.0, at + 1.5)
+        if pointer is not None:
+            b.add(Builder.UI, "gui_pointer", pointer)
+        if cursor is not None:
+            b.add(Builder.UI, "gui_cursor_picking", at + cursor, first=int(pressed), count=1)
+            b.add(Builder.UI, "gui_frame_rendered", at + cursor + frame)
+    b.add(Builder.UI, "gui_frame_rendered", keys[-1][0] + 1000)
+    return b.text(drop=drop)
+
+
+def pipette_selftest():
+    # A press that draws a frame 12 ms later (0.5 to its input, 2.5 to the
+    # cursor stamp, 9 to the frame, 0.5 ms of lookup); a release answered 10 ms
+    # later with no input span; a press whose cursor stamp comes after a
+    # pointer stamp (70 ms); a release with no stamp before the next key; a
+    # press and a release answered at once.
+    mixed = pipette_trace([
+        (100, True, 3, 9, None, True),
+        (200, False, 4, 6, None, False),
+        (300, True, 60, 10, 350, True),
+        (400, False, None, 0, None, False),
+        (500, True, 4, 6, None, False),
+        (600, False, 3, 5, None, False),
+    ])
+    report = pipette(mixed, "workstation")
+    first, press, release = report["first_press"], report["press"], report["release"]
+    assert (first["count"], first["p95_ms"], first["result"]) == (1, 12.0, "pass"), first
+    assert first["stages"] == {
+        "arrival_ms": 0.5, "cursor_ms": 2.5, "frame_ms": 9.0, "lookup_ms": 0.5}, first
+    assert (press["count"], press["pointer_led"], press["max_ms"], press["result"]) == (
+        2, 1, 70.0, "miss"), press
+    assert (release["count"], release["no_frame"], release["median_ms"], release["result"]) == (
+        3, 1, 9.0, "miss"), release
+    assert release["stages"]["arrival_ms"] is None, release
+    assert report["machine"] == "workstation" and report["valid"], report
+    lines = render_pipette(report).splitlines()
+    assert lines[2].startswith("first Alt press to cursor frame: 12.0 ms p95"), lines
+    assert "no frame until the pointer moved: 1, no cursor change before the next key: 0" in lines[5], lines
+    assert "no frame until the pointer moved: 0, no cursor change before the next key: 1" in lines[8], lines
+
+    clean = pipette(pipette_trace([
+        (100, True, 3, 9, None, True), (200, False, 4, 6, None, False),
+        (300, True, 4, 6, None, True), (400, False, 3, 5, None, False),
+    ]), "laptop")
+    assert [clean[k]["result"] for k in ("first_press", "press", "release")] == ["pass"] * 3, clean
+    slow = pipette(pipette_trace([
+        (100, True, 3, 9, None, True), (200, False, 4, 6, None, False),
+        (300, True, 30, 6, None, True), (400, False, 3, 5, None, False),
+    ]), "laptop")
+    assert (slow["press"]["p95_ms"], slow["press"]["result"]) == (36.0, "miss"), slow
+    assert slow["release"]["result"] == "pass", slow
+
+    # A trace without an Alt press is refused, and so is one with only a release.
+    try:
+        pipette(pipette_trace([(100, False, 3, 9, None, False)]), "workstation")
+    except TraceError as error:
+        assert "no Alt press in the trace" in str(error), error
+    else:
+        raise AssertionError("a trace without an Alt press was accepted")
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "trace.json")
+        run = lambda *args: subprocess.run(
+            [sys.executable, "-I", os.path.abspath(__file__), *args], capture_output=True, text=True)
+        with open(path, "w") as handle:
+            handle.write(mixed)
+        shown = run("--pipette", "--machine", "workstation", path)
+        assert shown.returncode == 0 and shown.stdout.strip() == render_pipette(report), shown
+        assert json.loads(run("--pipette", "--machine", "workstation", "--json", path).stdout) == report
+        assert run("--pipette", "--hover", "--machine", "workstation", path).returncode == 2
+        with open(path, "w") as handle:
+            handle.write(pipette_trace([(100, False, 3, 9, None, False)]))
+        gone = run("--pipette", "--machine", "workstation", path)
+        assert gone.returncode == 1 and gone.stdout == "" and "no Alt press" in gone.stderr, gone
+        assert len(gone.stderr.strip().splitlines()) == 1, gone
+
+
 def selftest():
     editor_state_selftest()
     result_click_selftest()
+    pipette_selftest()
     session = sample_session()
     laptop = analyze(session.text(), "laptop")
     station = analyze(session.text(), "workstation")
@@ -2047,6 +2261,9 @@ def main():
     parser.add_argument("--machine", choices=sorted(LIMITS), help="limit profile")
     parser.add_argument("--idle", action="store_true", help="frames per second of an idle session")
     parser.add_argument("--hover", action="store_true", help="frames per second of pointer moves")
+    parser.add_argument(
+        "--pipette", action="store_true",
+        help="times from an Alt press or release to the frame that shows the other cursor")
     parser.add_argument("--json", action="store_true", help="print one JSON object")
     parser.add_argument(
         "--editor-state", action="store_true",
@@ -2059,9 +2276,10 @@ def main():
         "--job-tick", action="store_true",
         help="controller locks, lock wait and duration of the job poll timer's ticks")
     args = parser.parse_args()
-    if args.hover + args.idle + args.editor_state + args.job_tick + args.result_click > 1:
+    if args.hover + args.idle + args.pipette + args.editor_state + args.job_tick + args.result_click > 1:
         parser.error(
-            "--hover, --idle, --editor-state, --job-tick and --result-click are separate figures")
+            "--hover, --idle, --pipette, --editor-state, --job-tick and --result-click "
+            "are separate figures")
     if args.selftest:
         selftest()
         return 0
@@ -2077,8 +2295,9 @@ def main():
             elif args.result_click:
                 report = result_click(handle.read())
             else:
-                report = (hover if args.hover else idle if args.idle else analyze)(
-                    handle.read(), args.machine)
+                report = (
+                    hover if args.hover else idle if args.idle
+                    else pipette if args.pipette else analyze)(handle.read(), args.machine)
     except (OSError, TraceError) as error:
         print("editor-latency: %s" % error, file=sys.stderr)
         return 1
@@ -2086,7 +2305,8 @@ def main():
         render_editor_state if args.editor_state
         else render_job_tick if args.job_tick
         else render_result_click if args.result_click
-        else render_hover if args.hover else render_idle if args.idle else render)
+        else render_hover if args.hover else render_idle if args.idle
+        else render_pipette if args.pipette else render)
     print(json.dumps(report, indent=2) if args.json else renderer(report))
     return 0
 

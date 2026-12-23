@@ -33,7 +33,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use focusforge_core::gpu::FuseMethod;
 use focusforge_core::host::HostFacts;
 use focusforge_core::params::Provenance;
 use focusforge_core::tile::SampleFormat;
@@ -355,24 +354,21 @@ pub fn depth_map_bytes_per_tile(
     total + PARAMS_SLACK_BYTES
 }
 
-/// Bytes per pixel of the range projection's buffers: the luma range (16),
-/// the violation state (8), the vote's choice (8), the picked sample (16) and
-/// three `u32` mask planes (violated, eroded, opened).
-const RANGE_PROJECTION_BYTES_PER_PIXEL: u64 = 16 + 8 + 8 + 16 + 3 * 4;
+/// Bytes per pixel of range projection's buffers: the smoothing's
+/// `(value, coverage)` pair, its column sums and the range, 8 each.
+const RANGE_PROJECTION_BYTES_PER_PIXEL: u64 = 3 * 8;
+
+/// Weights of the widest smoothing window, `smoothing_weights(8)`.
+const RANGE_PROJECTION_WEIGHTS: u64 = 41;
 
 /// The device bytes range projection adds to one `width x height` tile, over
-/// [`device_bytes_per_tile`]: its buffers, allocated once per tile, the row
-/// half-widths of the widest opening (17 `u32`), the bitset of the
-/// `frame_count` frames the opened pixels need (one bit a frame) and its
-/// readback staging copy, and, when `warped`, the coverage mask of the one
-/// frame in flight (one `u32` per pixel). An unwarped tile on a discrete
-/// adapter measures up to 1.27 times under the model because one 8 B/px buffer
-/// is freed before the readback peak; an integrated adapter holds 1.22 times.
-pub fn range_projection_bytes(width: u32, height: u32, warped: bool, frame_count: usize) -> u64 {
+/// [`device_bytes_per_tile`]: its buffers, allocated once per tile, the
+/// window's weights and, when `warped`, the coverage mask of the one frame in
+/// flight (one `u32` per pixel).
+pub fn range_projection_bytes(width: u32, height: u32, warped: bool) -> u64 {
     let pixels = u64::from(width) * u64::from(height);
     let mask = if warped { 4 * pixels } else { 0 };
-    let needed = 4 * frame_count.div_ceil(32) as u64;
-    RANGE_PROJECTION_BYTES_PER_PIXEL * pixels + mask + 4 * 17 + 2 * needed
+    RANGE_PROJECTION_BYTES_PER_PIXEL * pixels + mask + 4 * RANGE_PROJECTION_WEIGHTS
 }
 
 /// The device bytes of one frame tile's focus score at `width x height`:
@@ -401,37 +397,15 @@ pub fn tile_shortfall_message(width: u32, height: u32, bytes: u64, budget: u64) 
     })
 }
 
-/// Bytes per pixel of range projection's widest buffers, the luma range and
-/// the picked sample.
-const RANGE_PROJECTION_WIDEST_BYTES_PER_PIXEL: u64 = 16;
-
-/// Whether `method` runs range projection after the fuse.
-pub fn projects_range(method: FuseMethod) -> bool {
-    matches!(
-        method,
-        FuseMethod::Laplacian {
-            range_projection: Some(_),
-            ..
-        }
-    )
-}
-
 /// The single largest buffer one `warp_fuse_tile_gpu` call allocates, at any
 /// realistic geometry: the larger of the `f32` base plane and the per-pixel
-/// coordinate buffer a non-affine transform uploads over the whole read rect,
-/// and with `range_projection` that projection's widest buffers. Sound to
-/// check against both hard limits with one number because `max_buffer_size` is
-/// never below `max_storage_buffer_binding_size` in `downlevel_defaults()`.
-pub fn largest_buffer_bytes(width: u32, height: u32, spp: u32, range_projection: bool) -> u64 {
+/// coordinate buffer a non-affine transform uploads over the whole read rect;
+/// range projection's 8 B/px buffers never exceed them. Sound to check against
+/// both hard limits with one number because `max_buffer_size` is never below
+/// `max_storage_buffer_binding_size` in `downlevel_defaults()`.
+pub fn largest_buffer_bytes(width: u32, height: u32, spp: u32) -> u64 {
     let (w, h) = (u64::from(width), u64::from(height));
-    let projection = if range_projection {
-        RANGE_PROJECTION_WIDEST_BYTES_PER_PIXEL
-    } else {
-        0
-    };
-    plane(w, h, u64::from(spp))
-        .max(w * h * crate::warp_coords::COORD_BYTES as u64)
-        .max(w * h * projection)
+    plane(w, h, u64::from(spp)).max(w * h * crate::warp_coords::COORD_BYTES as u64)
 }
 
 /// The tile scheduler's `in_flight_for_budget`, by shape: floored at 1 so a
@@ -444,32 +418,6 @@ pub fn tiles_in_flight_for_budget(bytes_per_tile: u64, max_device_bytes: u64, ca
     }
     let raw = (max_device_bytes / bytes_per_tile).max(1);
     raw.min(cap as u64) as usize
-}
-
-/// The device bytes of one frame kept resident for a range-projection second
-/// pass: the frame as the transfer produced it, packed `u16` or the `f32`
-/// plane.
-pub fn resident_frame_bytes(width: u32, height: u32, spp: u32, format: SampleFormat) -> u64 {
-    transfer(u64::from(width), u64::from(height), u64::from(spp), format)
-}
-
-/// How many of a tile's `frame_count` frames of `frame_bytes` each the tile
-/// may keep resident: the frames that fit the room a tile has beside its own
-/// `tile_bytes` when `max_bytes` is shared by the tiles in flight, so keeping
-/// them never lowers [`tiles_in_flight_for_budget`].
-pub fn resident_frame_count(
-    tile_bytes: u64,
-    frame_bytes: u64,
-    frame_count: usize,
-    max_bytes: u64,
-    cap: usize,
-) -> usize {
-    if frame_bytes == 0 {
-        return 0;
-    }
-    let in_flight = tiles_in_flight_for_budget(tile_bytes, max_bytes, cap) as u64;
-    let room = (max_bytes / in_flight).saturating_sub(tile_bytes);
-    (room / frame_bytes).min(frame_count as u64) as usize
 }
 
 /// Whether a tile of `entering_bytes` may join `live_count` live tiles that
@@ -564,17 +512,16 @@ pub fn buffer_limit_shortfalls(
 }
 
 /// The largest square read-rect side that [`buffer_limit_shortfalls`] (over
-/// [`largest_buffer_bytes`], with or without `range_projection`) accepts under
+/// [`largest_buffer_bytes`]) accepts under
 /// the given limits. The 1-D dispatch
 /// is folded into rows (`crate::pipeline::linear_groups`), so no workgroup
 /// limit bounds it.
 pub fn max_tile_side(
     samples_per_pixel: u32,
-    range_projection: bool,
     max_storage_buffer_binding_size: u64,
     max_buffer_size: u64,
 ) -> u32 {
-    let bytes_per_pixel = largest_buffer_bytes(1, 1, samples_per_pixel.max(1), range_projection);
+    let bytes_per_pixel = largest_buffer_bytes(1, 1, samples_per_pixel.max(1));
     let by_buffer = max_storage_buffer_binding_size.min(max_buffer_size) / bytes_per_pixel;
     u32::try_from(by_buffer.isqrt()).unwrap_or(u32::MAX)
 }
@@ -926,17 +873,6 @@ impl VramBudget {
         }
     }
 
-    /// [`resident_frame_count`] at this budget's bytes and cap.
-    pub fn resident_frames(&self, tile_bytes: u64, frame_bytes: u64, frame_count: usize) -> usize {
-        resident_frame_count(
-            tile_bytes,
-            frame_bytes,
-            frame_count,
-            self.max_bytes(),
-            self.cap,
-        )
-    }
-
     /// Blocks until [`byte_sum_admission`] admits a tile of `bytes_per_tile`
     /// device bytes, then returns its RAII permit, which holds those bytes
     /// until it drops and keeps the budget alive.
@@ -1036,6 +972,8 @@ impl VramBudget {
 
 #[cfg(test)]
 mod tests {
+    use focusforge_core::fuse::range_projection::smoothing_weights;
+
     use super::*;
     use crate::limits::describe_shortfalls;
     use focusforge_core::algorithm::StackAlgorithm;
@@ -1045,80 +983,29 @@ mod tests {
 
     #[test]
     fn range_projection_bytes_sum_its_buffers() {
-        // 4 x 4: 60 B a pixel over 16 pixels, the half-widths, the needed-frame
-        // bitset with its staging copy (one word up to 32 frames), and the
-        // coverage mask a warped tile adds.
-        assert_eq!(range_projection_bytes(4, 4, false, 3), 60 * 16 + 68 + 8);
+        // 4 x 4: three 8 B/px buffers over 16 pixels, the widest window's 41
+        // weights, and the coverage mask a warped tile adds.
+        assert_eq!(range_projection_bytes(4, 4, false), 24 * 16 + 4 * 41);
         assert_eq!(
-            range_projection_bytes(4, 4, true, 3),
-            60 * 16 + 68 + 8 + 4 * 16
+            range_projection_bytes(4, 4, true),
+            24 * 16 + 4 * 41 + 4 * 16
         );
-        assert_eq!(range_projection_bytes(4, 4, false, 32), 60 * 16 + 68 + 8);
-        assert_eq!(range_projection_bytes(4, 4, false, 33), 60 * 16 + 68 + 16);
-        assert_eq!(range_projection_bytes(4, 4, false, 61), 60 * 16 + 68 + 16);
+        assert_eq!(smoothing_weights(8).len(), 41, "the widest window");
         // Not square, and the same for either output type: the model adds to
         // `device_bytes_per_tile` whatever its sample format.
         assert_eq!(
-            range_projection_bytes(6, 3, true, 3),
-            60 * 18 + 68 + 8 + 4 * 18
+            range_projection_bytes(6, 3, true),
+            24 * 18 + 4 * 41 + 4 * 18
         );
         for format in [SampleFormat::U16, SampleFormat::F32] {
             let off = device_bytes_per_tile(6, 3, 3, 1, true, format);
-            let on = off + range_projection_bytes(6, 3, true, 3);
+            let on = off + range_projection_bytes(6, 3, true);
             assert!(on > off);
             assert!(tile_shortfall_message(6, 3, on, on - 1).is_some());
             assert!(tile_shortfall_message(6, 3, on, on).is_none());
         }
     }
 
-    #[test]
-    fn resident_frame_bytes_is_the_transferred_frame() {
-        // 37 x 5 x 3 = 555 samples: packed rounds up to a whole `u32`.
-        assert_eq!(resident_frame_bytes(37, 5, 3, SampleFormat::U16), 556 * 2);
-        assert_eq!(resident_frame_bytes(37, 5, 3, SampleFormat::F32), 555 * 4);
-        assert_eq!(
-            resident_frame_bytes(768, 768, 3, SampleFormat::U16),
-            768 * 768 * 6
-        );
-    }
-
-    #[test]
-    fn resident_frame_count_keeps_only_the_free_room() {
-        let (tile, frame) = (1000u64, 100u64);
-        // One tile in flight at 1900 B: 900 B of room, 9 frames.
-        assert_eq!(resident_frame_count(tile, frame, 50, 1900, 8), 9);
-        // Never above the frame count.
-        assert_eq!(resident_frame_count(tile, frame, 5, 1900, 8), 5);
-        assert_eq!(resident_frame_count(tile, frame, 0, 1900, 8), 0);
-        // No room beside the tile, or a tile above the budget.
-        assert_eq!(resident_frame_count(tile, frame, 50, 1000, 8), 0);
-        assert_eq!(resident_frame_count(tile, frame, 50, 600, 8), 0);
-        // The cap binds the tiles in flight: 8 x 1000 B fill 9000 B, the 1000 B
-        // of room left per tile hold 10 frames.
-        assert_eq!(resident_frame_count(tile, frame, 50, 16_000, 8), 10);
-        // A budget that gives exactly the cap's tiles and no room.
-        assert_eq!(resident_frame_count(tile, frame, 50, 8000, 8), 0);
-        assert_eq!(resident_frame_count(tile, 0, 50, 8000, 8), 0);
-    }
-
-    #[test]
-    fn resident_frame_count_never_lowers_the_tiles_in_flight() {
-        for (tile, frame, max, cap) in [
-            (1000u64, 100u64, 4500u64, 8usize),
-            (1000, 100, 16_000, 8),
-            (1000, 100, 123_456, 32),
-            (777, 33, 1 << 20, 32),
-            (130_000_000, 3_538_944, 8 << 30, 32),
-            (1000, 100, 999, 8),
-        ] {
-            let k = resident_frame_count(tile, frame, 64, max, cap) as u64;
-            assert!(
-                tiles_in_flight_for_budget(tile + k * frame, max, cap)
-                    >= tiles_in_flight_for_budget(tile, max, cap),
-                "tile {tile}, frame {frame}, budget {max}, cap {cap}: k {k}"
-            );
-        }
-    }
     #[test]
     fn weighted_average_bytes_sum_its_buffers() {
         // 8x6, one channel, unwarped u16. Per frame: packed upload (twice) 96,
@@ -1521,7 +1408,6 @@ mod tests {
     #[test]
     fn the_cli_one_tile_cap_covers_the_asked_rect_and_stays_below_two_planned_tiles() {
         const TILE_SIZE: u32 = 576;
-        const CAP: u64 = 55_000_000;
         const LEVELS: i64 = 5;
 
         let mut cfg = ParamValues::new();
@@ -1530,33 +1416,42 @@ mod tests {
         let plan = TilePlan::new(512, 512, TILE_SIZE, support).expect("the fixture plans");
         assert!(plan.len() > 1, "{} tiles", plan.len());
 
-        // The rect `pipeline::run` asks about; a warped run costs more than
-        // an unwarped one, so the warped figure is the one the cap covers.
-        let asked = TILE_SIZE.min(512);
-        let asked_bytes =
-            device_bytes_per_tile(asked, asked, 3, LEVELS as u32, true, SampleFormat::U16);
-        assert!(asked_bytes <= CAP, "{asked_bytes} B above the cap");
+        // The CLI tests' two caps, with range projection off and on.
+        for (cap, projects) in [(55_000_000, false), (60_000_000, true)] {
+            let bytes = |width, height, warped| {
+                let projection = if projects {
+                    range_projection_bytes(width, height, warped)
+                } else {
+                    0
+                };
+                projection
+                    + device_bytes_per_tile(
+                        width,
+                        height,
+                        3,
+                        LEVELS as u32,
+                        warped,
+                        SampleFormat::U16,
+                    )
+            };
 
-        // The cheapest planned read rect is an unwarped one; two of them
-        // must not fit.
-        let cheapest = plan
-            .tiles()
-            .iter()
-            .map(|t| {
-                let read = t.read();
-                device_bytes_per_tile(
-                    read.width,
-                    read.height,
-                    3,
-                    LEVELS as u32,
-                    false,
-                    SampleFormat::U16,
-                )
-            })
-            .min()
-            .expect("the plan has tiles");
-        assert!(CAP < 2 * cheapest, "{CAP} B admits two {cheapest} B tiles");
-        assert_eq!(tiles_in_flight_for_budget(cheapest, CAP, 32), 1);
+            // The rect `pipeline::run` asks about; a warped run costs more than
+            // an unwarped one, so the warped figure is the one the cap covers.
+            let asked = TILE_SIZE.min(512);
+            let asked_bytes = bytes(asked, asked, true);
+            assert!(asked_bytes <= cap, "{asked_bytes} B above the cap {cap}");
+
+            // The cheapest planned read rect is an unwarped one; two of them
+            // must not fit.
+            let cheapest = plan
+                .tiles()
+                .iter()
+                .map(|t| bytes(t.read().width, t.read().height, false))
+                .min()
+                .expect("the plan has tiles");
+            assert!(cap < 2 * cheapest, "{cap} B admits two {cheapest} B tiles");
+            assert_eq!(tiles_in_flight_for_budget(cheapest, cap, 32), 1);
+        }
     }
 
     /// Laptop (Intel UHD 620, wgpu 29.0.4) allocator peak over baseline of one
@@ -1760,24 +1655,15 @@ mod tests {
     #[test]
     fn largest_buffer_bytes_is_the_larger_of_plane_and_coordinates() {
         let pixels = 512 * 512;
-        // 12 B/px of coordinates against 4 B per sample of plane; with range
-        // projection its 16 B/px buffers bind at every sample count.
-        for (range_projection, spp, bytes_per_pixel) in [
-            (false, 1, 12),
-            (false, 3, 12),
-            (false, 4, 16),
-            (true, 1, 16),
-            (true, 3, 16),
-            (true, 4, 16),
-        ] {
+        // 12 B/px of coordinates against 4 B per sample of plane.
+        for (spp, bytes_per_pixel) in [(1, 12), (3, 12), (4, 16)] {
             assert_eq!(
-                largest_buffer_bytes(512, 512, spp, range_projection),
+                largest_buffer_bytes(512, 512, spp),
                 pixels * bytes_per_pixel,
-                "samples per pixel {spp}, range projection {range_projection}"
+                "samples per pixel {spp}"
             );
         }
-        assert_eq!(largest_buffer_bytes(200, 100, 1, false), 200 * 100 * 12);
-        assert_eq!(largest_buffer_bytes(200, 100, 1, true), 200 * 100 * 16);
+        assert_eq!(largest_buffer_bytes(200, 100, 1), 200 * 100 * 12);
     }
 
     #[test]
@@ -1809,7 +1695,7 @@ mod tests {
                 (DEFAULT_BUFFER, DEFAULT_BINDING),
             ] {
                 assert_eq!(
-                    max_tile_side(spp, false, binding, buffer),
+                    max_tile_side(spp, binding, buffer),
                     side,
                     "samples per pixel {spp}"
                 );
@@ -1817,49 +1703,13 @@ mod tests {
         }
     }
 
-    /// Only a Laplacian run with range projection on plans from its 16 B/px
-    /// buffers; every other method keeps the coordinate and plane bound.
-    #[test]
-    fn max_tile_side_counts_range_projection_only_when_the_method_runs_it() {
-        let side = |spp, method| {
-            max_tile_side(spp, projects_range(method), DEFAULT_BINDING, DEFAULT_BUFFER)
-        };
-        let off = [
-            FuseMethod::Laplacian {
-                levels: 5,
-                range_projection: None,
-            },
-            FuseMethod::WeightedAverage {
-                radius: 5,
-                exponent: 4.0,
-            },
-            FuseMethod::DepthMap {
-                score_radius: 4,
-                smoothing_radius: 8,
-            },
-        ];
-        let on = FuseMethod::Laplacian {
-            levels: 5,
-            range_projection: Some(4),
-        };
-        for spp in [1, 3] {
-            for method in off {
-                assert_eq!(side(spp, method), 3344, "spp {spp}, {method:?}");
-            }
-            assert_eq!(side(spp, on), 2896, "spp {spp}, range projection on");
-        }
-    }
-
     #[test]
     fn max_tile_side_is_the_largest_side_the_buffer_check_accepts() {
-        for (spp, range_projection) in [1, 3, 4]
-            .into_iter()
-            .flat_map(|spp| [(spp, false), (spp, true)])
-        {
-            let side = max_tile_side(spp, range_projection, DEFAULT_BINDING, DEFAULT_BUFFER);
+        for spp in [1, 3, 4] {
+            let side = max_tile_side(spp, DEFAULT_BINDING, DEFAULT_BUFFER);
             let accepts = |side: u32| {
                 buffer_limit_shortfalls(
-                    largest_buffer_bytes(side, side, spp, range_projection),
+                    largest_buffer_bytes(side, side, spp),
                     DEFAULT_BINDING,
                     DEFAULT_BUFFER,
                 )
@@ -2373,16 +2223,6 @@ mod tests {
         budget.take_in_flight_reductions();
         let permits: Vec<_> = (0..3).map(|_| budget.acquire_owned(10)).collect();
         assert!(budget.admits(10), "the restored cap admits again");
-        drop(permits);
-    }
-
-    #[test]
-    fn lowered_limit_keeps_the_resident_frame_count_on_the_cap() {
-        let budget = capped_budget(false, 1_000, 8);
-        let before = budget.resident_frames(10, 5, 100);
-        let permits: Vec<_> = (0..4).map(|_| budget.acquire_owned(10)).collect();
-        assert!(budget.lower_in_flight(8));
-        assert_eq!(budget.resident_frames(10, 5, 100), before);
         drop(permits);
     }
 }

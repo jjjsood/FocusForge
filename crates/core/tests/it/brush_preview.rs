@@ -204,10 +204,10 @@ fn alpha_follows_core_mask() {
             }
         }
     }
-    assert_eq!(BRUSH_PREVIEW_STRENGTH_Q16, 52429);
+    assert_eq!(BRUSH_PREVIEW_STRENGTH_Q16, 62259);
     assert_eq!(
         include_str!("../../src/retouch/preview.rs")
-            .matches("52429")
+            .matches("62259")
             .count(),
         1,
         "the strength constant is written once"

@@ -23,7 +23,7 @@ use focusforge_core::fuse::{FusionConsumer, FusionGeometry, build, metrics};
 use focusforge_core::io::{Rect, TiffStack};
 use focusforge_core::params::{self, ParamValue, ParamValues, StackContext};
 use focusforge_core::registry;
-use focusforge_core::test_algorithms::MemStack;
+use focusforge_core::test_algorithms::{MemStack, noisy_ring};
 use focusforge_core::tile::{Tile, TileScheduler, TileSchedulerOptions};
 use focusforge_core::zmap::NO_SOURCE;
 use focusforge_core::zmap::metrics::all_eight_identical_fraction;
@@ -1191,8 +1191,8 @@ macro_rules! layout_scene {
 }
 
 /// Grey, grey with alpha and RGBA stacks derived from the disc scenes project
-/// to the expected composites, alpha sample included: the range and the
-/// violation read the colour samples only, and the blend covers every sample.
+/// to the expected composites, alpha sample included: the range reads the colour
+/// samples only, and the offset leaves alpha alone.
 #[test]
 fn range_projection_channel_layouts_match_the_prototype() {
     let layouts: [LayoutScenes; 3] = [
@@ -1242,4 +1242,217 @@ fn range_projection_channel_layouts_match_the_prototype() {
             }
         }
     }
+}
+
+/// Fewer pixels than this carry no reading.
+const RING_FLOOR: usize = 200;
+
+/// Rec.601 luma in 8-bit levels of the difference of two 3-sample pixels.
+fn luma8(pixel: &[f64], minus: &[f64]) -> f64 {
+    let level = |c: usize| (pixel[c] - minus[c]) / 257.0;
+    level(0) * 0.299 + level(1) * 0.587 + level(2) * 0.114
+}
+
+fn luma8_plane(image: &[f64]) -> Vec<f64> {
+    image
+        .chunks_exact(3)
+        .map(|px| luma8(px, &[0.0; 3]))
+        .collect()
+}
+
+/// A Gaussian blur of `sigma` px over one square plane: `8 sigma + 1` taps
+/// (made odd), mirrored about the edge pixel.
+fn gaussian(plane: &[f64], sigma: f64) -> Vec<f64> {
+    let n = noisy_ring::SIZE as isize;
+    let r = (((8.0 * sigma + 1.0).round() as isize) | 1) / 2;
+    let weights: Vec<f64> = (-r..=r)
+        .map(|i| (-0.5 * (i as f64 / sigma).powi(2)).exp())
+        .collect();
+    let total: f64 = weights.iter().sum();
+    let mirror = |i: isize| {
+        let i = i.abs();
+        if i < n { i } else { 2 * (n - 1) - i }
+    };
+    let pass = |plane: &[f64], step: (isize, isize)| -> Vec<f64> {
+        (0..n * n)
+            .map(|p| {
+                let sum: f64 = (-r..=r)
+                    .zip(&weights)
+                    .map(|(d, &w)| {
+                        let x = mirror(p % n + d * step.0);
+                        let y = mirror(p / n + d * step.1);
+                        w * plane[(y * n + x) as usize]
+                    })
+                    .sum();
+                sum / total
+            })
+            .collect()
+    };
+    pass(&pass(plane, (1, 0)), (0, 1))
+}
+
+/// Gradient magnitude of a square plane: central differences, one-sided at
+/// the edges.
+fn gradient_magnitude(plane: &[f64]) -> Vec<f64> {
+    let n = noisy_ring::SIZE;
+    let slope = |at: &dyn Fn(usize) -> f64, i: usize| {
+        let (a, b) = (i.saturating_sub(1), (i + 1).min(n - 1));
+        (at(b) - at(a)) / (b - a) as f64
+    };
+    (0..n * n)
+        .map(|p| {
+            let (x, y) = (p % n, p / n);
+            slope(&|x| plane[y * n + x], x).hypot(slope(&|y| plane[y * n + x], y))
+        })
+        .collect()
+}
+
+/// The `q` quantile of `values`, linearly interpolated.
+fn quantile(mut values: Vec<f64>, q: f64) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let at = q * (values.len() - 1) as f64;
+    let (lo, hi) = (values[at.floor() as usize], values[at.ceil() as usize]);
+    lo + (hi - lo) * (at - at.floor())
+}
+
+/// How patchy, hard-edged and grain-changing the correction `on - off` is over
+/// the `zone` pixels, with the pixel counts behind the readings.
+struct RingReadings {
+    texture: f64,
+    border: f64,
+    grain: f64,
+    lifted: usize,
+    changed: usize,
+}
+
+fn ring_readings(on: &[f64], off: &[f64], zone: &[usize]) -> RingReadings {
+    let correction: Vec<f64> = on
+        .chunks_exact(3)
+        .zip(off.chunks_exact(3))
+        .map(|(a, b)| luma8(a, b))
+        .collect();
+    let changed: Vec<usize> = zone
+        .iter()
+        .copied()
+        .filter(|&p| correction[p].abs() > 4.0 / 257.0)
+        .collect();
+
+    let fine = gaussian(&correction, 2.0);
+    let mean = gaussian(&fine, 8.0);
+    let square = gaussian(&fine.iter().map(|v| v * v).collect::<Vec<_>>(), 8.0);
+    let relative: Vec<f64> = zone
+        .iter()
+        .filter(|&&p| mean[p].abs() > 0.5)
+        .map(|&p| (square[p] - mean[p] * mean[p]).max(0.0).sqrt() / mean[p].abs())
+        .collect();
+    let lifted = relative.len();
+    let texture = if lifted >= RING_FLOOR {
+        quantile(relative, 0.5)
+    } else {
+        0.0
+    };
+
+    let steepest = |sigma: f64| {
+        let gradient = gradient_magnitude(&gaussian(&correction, sigma));
+        quantile(zone.iter().map(|&p| gradient[p]).collect(), 0.999)
+    };
+    let grain_of = |image: &[f64]| {
+        let y = luma8_plane(image);
+        let smooth = gaussian(&y, 1.0);
+        let detail: Vec<f64> = changed.iter().map(|&p| y[p] - smooth[p]).collect();
+        let mean = detail.iter().sum::<f64>() / detail.len() as f64;
+        (detail.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / detail.len() as f64).sqrt()
+    };
+    let (border, grain) = if changed.len() >= RING_FLOOR {
+        (
+            steepest(1.0) / steepest(2.5),
+            (grain_of(on) / grain_of(off)).ln().abs(),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    RingReadings {
+        texture,
+        border,
+        grain,
+        lifted,
+        changed: changed.len(),
+    }
+}
+
+/// `laplacian` over the whole ring stack as one tile at 5 levels, in `u16`.
+fn fuse_ring(stack: &MemStack<u16>, projection_radius: Option<i64>) -> Vec<f64> {
+    let n = noisy_ring::SIZE as u32;
+    let algo = registry::find_stack("laplacian").expect("laplacian must be registered");
+    let mut explicit = ParamValues::new();
+    explicit.insert("levels".to_string(), ParamValue::Int(5));
+    if let Some(radius) = projection_radius {
+        explicit.insert("range-projection".to_string(), ParamValue::Bool(true));
+        explicit.insert(
+            "range-projection-radius".to_string(),
+            ParamValue::Int(radius),
+        );
+    }
+    let resolved = params::resolve(
+        algo.params(),
+        &explicit,
+        &StackContext::new(stack.frames.len(), n, n, 3),
+    )
+    .expect("resolve must succeed");
+    let ctx = TileCtx::on_demand(Rect::new(0, 0, n, n), stack.frames.len(), 3, stack);
+    let out = algo
+        .fuse(&ctx, &params::resolved_values(&resolved))
+        .expect("fusion must succeed");
+    out.tile.samples.iter().map(|&v| f64::from(v)).collect()
+}
+
+/// On a noisy stack with a dark ring, the range projection of every radius
+/// lifts the ground 8 to 64 px from the disc towards the sharp scene without
+/// round patches, a hard border or a change of grain.
+#[test]
+fn range_projection_on_noise_leaves_no_discs_border_or_grain_change() {
+    let truth = luma8_plane(
+        &noisy_ring::scene()
+            .iter()
+            .flat_map(|&v| [f64::from(v) * 65535.0; 3])
+            .collect::<Vec<_>>(),
+    );
+    let zone: Vec<usize> = (0..noisy_ring::SIZE * noisy_ring::SIZE)
+        .filter(|&p| (8.0..=64.0).contains(&noisy_ring::disc_distance(p)))
+        .collect();
+    let error = |image: &[f64]| {
+        let y = luma8_plane(image);
+        zone.iter().map(|&p| (y[p] - truth[p]).abs()).sum::<f64>() / zone.len() as f64
+    };
+
+    let mut misses = Vec::new();
+    for sigma in [0.004, 0.009] {
+        let stack = noisy_ring::stack(sigma);
+        let off = fuse_ring(&stack, None);
+        for radius in 2..=8 {
+            let on = fuse_ring(&stack, Some(radius));
+            let read = ring_readings(&on, &off, &zone);
+            let (on_error, off_error) = (error(&on), error(&off));
+            let case = format!(
+                "sigma {sigma} radius {radius}: texture {:.4} ({} px), border {:.4} and grain {:.4} ({} px), ring error {on_error:.4} against {off_error:.4} off",
+                read.texture, read.lifted, read.border, read.grain, read.changed
+            );
+            println!("{case}");
+            let texture_limit = if radius < 4 { 0.60 } else { 0.5298 };
+            if read.lifted < RING_FLOOR
+                || read.changed < RING_FLOOR
+                || read.texture > texture_limit
+                || read.border > 1.50
+                || read.grain > 0.0251
+                || on_error >= off_error
+            {
+                misses.push(case);
+            }
+        }
+    }
+    assert!(
+        misses.is_empty(),
+        "outside the limits:\n{}",
+        misses.join("\n")
+    );
 }

@@ -103,6 +103,15 @@ pub mod gpu_canvas;
 /// `winit`. `pub` so `src/main.rs` can install it on an `AppWindow`.
 pub mod bridge;
 
+/// Trackpad pinches under X11, read on a second X server connection.
+#[cfg(target_os = "linux")]
+mod x11_pinch;
+
+/// Two-finger gestures of a Windows precision touchpad. `pub` so the
+/// integration tests reach its translation.
+#[cfg(any(windows, feature = "test-hooks"))]
+pub mod win_touchpad;
+
 /// Writes a `Window::take_snapshot()` buffer to a PNG file, for
 /// `--screenshot`.
 pub mod screenshot;

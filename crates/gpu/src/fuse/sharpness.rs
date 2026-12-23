@@ -38,7 +38,7 @@ fn score_chain<'a>(
     let mut samples = vec![0u16; count];
     reader.read(ReadReq::plain(frame, read), ReadBuf::U16(&mut samples))?;
 
-    let packed = upload_samples(gpu, queue, &samples, "focusforge-gpu-sharpness-upload");
+    let packed = upload_samples(gpu, queue, &samples, "focusforge-gpu-sharpness-upload")?;
     let mut batch = TileBatch::new(gpu, queue);
     let base = plane_from_u16(
         &mut batch,

@@ -41,6 +41,7 @@ export component FFDialog inherits FFModalPanel {
 
     modal-open: root.open;
     show-close: root.closable;
+    close-focusable: true;
     close-requested => { root.cancelled(); }
     tone-rule: root.tone == "warning" ? "warning" : root.tone == "caution" ? "caution" : "none";
 

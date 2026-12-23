@@ -22,7 +22,9 @@ fn display_readback_after_loss() {
     let samples = vec![1000u16; (width * height * spp) as usize];
     let mut renderer = DisplayRenderer::new(shared.device());
     let target = DisplayTexture::new(shared.device(), width, height);
-    renderer.render(shared.device(), shared.queue(), &target, &samples, spp, 0);
+    renderer
+        .render(shared.device(), shared.queue(), &target, &samples, spp, 0)
+        .expect("the draw succeeds");
     // SAFETY: the only test in this binary, so no other thread reads the
     // environment while it is set.
     unsafe {

@@ -552,13 +552,15 @@ instead of keeping the noisiest one; `0.3` is a sensible value, and higher
 values can soften real detail. With `laplacian` it
 runs on the processor, not the graphics card, and `stack` says so.
 
-`range-projection` pulls the `laplacian` result back into the brightness range
-of the source frames where it leaves that range over a wide area, such as the
-dark ring around a bright subject. It makes the stack slower and uses more
-memory. `range-projection-radius` is the size in pixels of the smallest such
-area it corrects; smaller values correct thinner rims but change more pixels
-in noisy images. The radius has an effect only with `range-projection=true`,
-and `algorithms laplacian` marks it "used only with range-projection=true".
+`range-projection` averages the brightness of the `laplacian` result and of
+the source frames over a small neighbourhood. Where the result's average leaves
+the range of the frames' averages, such as in the dark ring around a bright
+subject, it adds the difference back, so fine detail and grain stay. It makes
+the stack slower and uses more memory. `range-projection-radius` is the radius
+in pixels over which brightness is averaged; smaller values leave less of a
+dark ring, larger values correct more softly but leave more of it. The radius
+has an effect only with `range-projection=true`, and `algorithms laplacian`
+marks it "used only with range-projection=true".
 
 ```bash
 focusforge-cli algorithms

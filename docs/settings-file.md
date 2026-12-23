@@ -47,6 +47,6 @@ drag, and the others on a key or a click. You cannot invent new mouse
 gestures.
 
 If something in the `[input]` part is wrong, FocusForge uses the default
-shortcuts and leaves your file as it is. The **Shortcuts** section shows a red
+shortcuts and leaves your file as it is. The **Input** section shows a red
 line naming the file, the line number and the problem, such as an unknown
 action or a gesture listed twice. Correct that line and restart.

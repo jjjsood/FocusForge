@@ -92,6 +92,8 @@ export component FFField inherits Rectangle {
             horizontal-alignment: root.text-alignment;
             vertical-alignment: center;
             single-line: true;
+            selection-background-color: Theme.accent-default;
+            selection-foreground-color: Theme.text-on-accent;
             edited => { root.edited(self.text); }
             cursor-position-changed(at) => { root.follow-cursor(at.x); }
         }

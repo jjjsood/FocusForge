@@ -2136,7 +2136,8 @@ fn paint_drag_is_a_hidden_table_row() {
 /// scrim, the Projects overlay's background, the calculator, Analytics and
 /// function search overlays' backgrounds and the covers that swallow input
 /// over a fading or folding element, whose `scroll-event` swallows the wheel
-/// with a bare `accept` and forwards nothing.
+/// with a bare `accept` and forwards nothing. The text field's `pointer-event`
+/// only drops its keyboard-focus flag.
 const RAW_GESTURE_CALLBACK_EXCEPTIONS: &[&str] = &[
     "canvas.slint",
     "comparison_window.slint",
@@ -2144,6 +2145,7 @@ const RAW_GESTURE_CALLBACK_EXCEPTIONS: &[&str] = &[
     "ff_window_bar.slint",
     "ff_slider.slint",
     "ff_scrollbar.slint",
+    "ff_text_field.slint",
     "settings_panel.slint",
     "images_panel.slint",
     "checkpoint_panel.slint",
@@ -2213,7 +2215,7 @@ fn has_unit_literal(code: &str) -> bool {
     })
 }
 
-/// The Shortcuts tab is layout over shared components: one component, no
+/// The Input tab is layout over shared components: one component, no
 /// styling or size of its own, the shortcut row declared once under
 /// `components/`. Neither the tab nor the row takes keys or text; the dialog's
 /// own focus scope does, and the tab's callbacks only forward.
@@ -2288,8 +2290,8 @@ fn input_map_tab_uses_only_shared_settings_components() {
         !tab.contains("TouchArea"),
         "the tab has no pointer handling of its own"
     );
-    // The tab's only callbacks forward its scrollbar's pointer and drag and
-    // the row's clicks, Apply and Cancel.
+    // The tab's only callbacks forward its scrollbar's pointer and drag, the
+    // trackpad switch and the row's clicks, Apply and Cancel.
     for line in tab.lines().map(str::trim) {
         if line.contains("callback") {
             assert!(
@@ -2297,16 +2299,19 @@ fn input_map_tab_uses_only_shared_settings_components() {
                 "input_map_tab.slint declares a callback other than the scrollbar's: {line}"
             );
         }
-        if line.replace("<=>", "").contains("=>") {
+        // A translation context is written with the same arrow as a handler.
+        if !line.contains("@tr(") && line.replace("<=>", "").contains("=>") {
             let scrollbar = (line.starts_with("pointer(") || line.starts_with("dragged("))
                 && line.contains("Shell.input-map-scrollbar-");
             let row = ["clicked =>", "applied =>", "cancelled =>"]
                 .iter()
                 .any(|handler| line.starts_with(handler))
                 && line.contains("Shell.shortcut-");
+            let switch =
+                line.starts_with("toggled =>") && line.contains("Shell.trackpad-gestures-toggled(");
             assert!(
-                scrollbar || row,
-                "input_map_tab.slint handles something other than the scrollbar or the rows: {line}"
+                scrollbar || switch || row,
+                "input_map_tab.slint handles something other than the scrollbar, the switch or the rows: {line}"
             );
         }
     }
@@ -2851,7 +2856,7 @@ const SHIFT: Modifiers = Modifiers {
     ..Modifiers::NONE
 };
 
-/// A controller in `mode` with Settings open on the Shortcuts tab and
+/// A controller in `mode` with Settings open on the Input tab and
 /// `dir` as its config directory.
 fn shortcuts_open(mode: ShellMode, dir: &Path) -> AppController {
     let mut controller = AppController::new_with_mode_for_test(mode);

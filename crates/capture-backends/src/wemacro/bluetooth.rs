@@ -7,6 +7,7 @@
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use focusforge_capture::sequencer::Rig;
@@ -23,13 +24,33 @@ trait Gatt: Send {
     fn write_chunk(&mut self, chunk: &[u8]) -> io::Result<()>;
 
     fn connected(&self) -> bool;
+
+    /// Ends the Bluetooth link. A call the system does not answer returns
+    /// after a fixed limit.
+    fn close(&mut self);
+}
+
+/// Held while a link is being closed; a search takes it before it starts, so
+/// it begins only after every close under way has ended.
+static CLOSE_GATE: Mutex<()> = Mutex::new(());
+
+fn close_gate() -> MutexGuard<'static, ()> {
+    CLOSE_GATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A byte link over a [`Gatt`]: each `write` takes at most `max_write` bytes, so
-/// `write_all` splits a frame into chunks the link accepts.
-struct GattLink<G> {
+/// `write_all` splits a frame into chunks the link accepts. The last holder
+/// letting go ends the Bluetooth link.
+struct GattLink<G: Gatt> {
     gatt: G,
     max_write: usize,
+}
+
+impl<G: Gatt> Drop for GattLink<G> {
+    fn drop(&mut self) {
+        let _gate = close_gate();
+        self.gatt.close();
+    }
 }
 
 impl<G: Gatt> GattLink<G> {
@@ -103,8 +124,38 @@ fn connect_notified(
     Ok(rig)
 }
 
-/// A seen peripheral: address and local name.
-type Found = (String, Option<String>);
+/// A peripheral the adapter lists. `heard` is whether the running search
+/// received it, `connected` whether this computer holds a link to it.
+#[derive(Clone)]
+struct Found {
+    address: String,
+    name: Option<String>,
+    heard: bool,
+    connected: bool,
+}
+
+impl Found {
+    /// Listed rather than only remembered.
+    fn present(&self) -> bool {
+        self.heard || self.connected
+    }
+
+    /// The controller `device` names, or without it the one named `HC-08`.
+    fn is_controller(&self, device: Option<&str>) -> bool {
+        match device {
+            Some(device) => self.address.eq_ignore_ascii_case(device),
+            None => self.name.as_deref() == Some(DEVICE_NAME),
+        }
+    }
+}
+
+/// Whether a peripheral with signal strength `rssi` was received by the
+/// running search. Where the system lists devices it remembers, one that is
+/// not announcing itself has no signal strength; elsewhere the list holds only
+/// what this program found, and a missing strength says nothing.
+fn heard(rssi: Option<i16>, keeps_remembered: bool) -> bool {
+    rssi.is_some() || !keeps_remembered
+}
 
 /// The address of the controller among `found`, or `None` while it is not
 /// among them. With `device`, that address; without, the one named `HC-08`.
@@ -112,14 +163,14 @@ fn pick_peripheral(device: Option<&str>, found: &[Found]) -> Result<Option<Strin
     if let Some(device) = device {
         return Ok(found
             .iter()
-            .map(|(address, _)| address)
+            .map(|f| &f.address)
             .find(|address| address.eq_ignore_ascii_case(device))
             .cloned());
     }
     let mut named = found
         .iter()
-        .filter(|(_, name)| name.as_deref() == Some(DEVICE_NAME))
-        .map(|(address, _)| address.as_str());
+        .filter(|f| f.is_controller(None))
+        .map(|f| f.address.as_str());
     match (named.next(), named.next()) {
         (None, _) => Ok(None),
         (Some(only), None) => Ok(Some(only.to_string())),
@@ -136,7 +187,33 @@ fn pick_peripheral(device: Option<&str>, found: &[Found]) -> Result<Option<Strin
     }
 }
 
-/// Polls `list` until the controller is among the peripherals it returns or
+/// Ends the link of every connected peripheral that is the controller, so
+/// that it announces itself to the search that follows. `disconnect` ends one
+/// by address and says whether it did.
+fn release_connected(
+    device: Option<&str>,
+    found: &[Found],
+    mut disconnect: impl FnMut(&str) -> bool,
+) -> Result<(), CaptureError> {
+    for held in found
+        .iter()
+        .filter(|f| f.connected && f.is_controller(device))
+    {
+        if !disconnect(&held.address) {
+            return Err(CaptureError::new(
+                ErrorKind::NotConnected,
+                format!(
+                    "the WeMacro controller at {} is still connected to this computer; \
+                     switch it off and on, or disconnect it in the system's Bluetooth settings",
+                    held.address
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Polls `list` until the controller is among the peripherals it received or
 /// `deadline` has passed. `list` paces the loop.
 fn scan(
     device: Option<&str>,
@@ -145,7 +222,8 @@ fn scan(
 ) -> Result<String, OpenError> {
     let began = Instant::now();
     loop {
-        if let Some(address) = pick_peripheral(device, &list()?)? {
+        let heard: Vec<Found> = list()?.into_iter().filter(|f| f.heard).collect();
+        if let Some(address) = pick_peripheral(device, &heard)? {
             return Ok(address);
         }
         if began.elapsed() >= deadline {
@@ -166,9 +244,11 @@ fn not_found(deadline: Duration) -> CaptureError {
 }
 
 /// Polls `list` until `deadline` has passed or `stop` is set, and lists each
-/// peripheral it returned once, under the name it showed last. The automatic
-/// choice is the one `scan` would take without a `device`. A stop is no
-/// error, and neither is a poll that fails after it. `list` paces the loop.
+/// peripheral it received or holds a link to once, under the name it showed
+/// last. The automatic choice is the one `pick_peripheral` takes without a
+/// `device` among those listed, a connected one that is not announcing itself
+/// included; `scan` takes only a received one. A stop is no error, and neither
+/// is a poll that fails after it. `list` paces the loop.
 fn listing(
     deadline: Duration,
     stop: &AtomicBool,
@@ -190,10 +270,10 @@ fn listing(
             }
             Err(error) => return Err(error.into()),
         };
-        for (address, name) in found {
-            match seen.iter_mut().find(|(known, _)| *known == address) {
-                Some(entry) => entry.1 = name,
-                None => seen.push((address, name)),
+        for found in found.into_iter().filter(Found::present) {
+            match seen.iter_mut().find(|known| known.address == found.address) {
+                Some(entry) => *entry = found,
+                None => seen.push(found),
             }
         }
         if began.elapsed() >= deadline {
@@ -212,14 +292,34 @@ fn listing(
     Ok(DeviceList {
         devices: seen
             .into_iter()
-            .map(|(address, name)| FoundDevice {
-                automatic: chosen.as_deref() == Some(address.as_str()),
-                value: address,
-                detail: name.unwrap_or_default(),
+            .map(|found| FoundDevice {
+                automatic: chosen.as_deref() == Some(found.address.as_str()),
+                value: found.address,
+                detail: found.name.unwrap_or_default(),
             })
             .collect(),
         reason,
     })
+}
+
+/// Opens the rig over `gatt`. `attach` makes the connection and finishes the
+/// set-up, giving the status notifications and the chunk size; `gatt` is
+/// closed once whenever `attach` or what follows it fails, and the original
+/// error is returned.
+fn open_over<G: Gatt + 'static>(
+    gatt: G,
+    config: Config,
+    attach: impl FnOnce(&mut G) -> Result<(Receiver<Vec<u8>>, usize), CaptureError>,
+) -> Result<Rig, CaptureError> {
+    let mut link = GattLink::new(gatt, 1);
+    let (rx, max_write) = attach(&mut link.gatt)?;
+    link.max_write = max_write.max(1);
+    connect_notified(Box::new(link), config, rx)
+        .map_err(|e| not_connected("cannot start reading the controller's status", e))
+}
+
+fn not_connected(what: &str, detail: impl std::fmt::Display) -> CaptureError {
+    CaptureError::new(ErrorKind::NotConnected, format!("{what}: {detail}"))
 }
 
 fn adapter_ready(adapters: usize, powered_off: bool) -> Result<(), CaptureError> {
@@ -252,6 +352,8 @@ mod ble {
     const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
     const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+    /// The HC-08 took 1.8 to 2.6 s to answer a disconnect.
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
     /// The chunk every link takes: the default ATT MTU of 23 less its 3-byte
     /// header.
     const MIN_WRITE: usize = 20;
@@ -263,14 +365,11 @@ mod ble {
     const CHARACTERISTIC: u128 = 0x0000_ffe1_0000_1000_8000_0080_5f9b_34fb;
 
     /// The controller's characteristic; every call blocks on its own runtime.
+    /// The characteristic is found once the connection is made.
     struct BleGatt {
         peripheral: Peripheral,
-        characteristic: Characteristic,
+        characteristic: Option<Characteristic>,
         runtime: Runtime,
-    }
-
-    fn not_connected(what: &str, detail: impl std::fmt::Display) -> CaptureError {
-        CaptureError::new(ErrorKind::NotConnected, format!("{what}: {detail}"))
     }
 
     fn io_error(error: btleplug::Error) -> io::Error {
@@ -286,9 +385,13 @@ mod ble {
 
     impl Gatt for BleGatt {
         fn write_chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
-            let write =
-                self.peripheral
-                    .write(&self.characteristic, chunk, WriteType::WithoutResponse);
+            let characteristic = self
+                .characteristic
+                .as_ref()
+                .expect("the characteristic is found before the first write");
+            let write = self
+                .peripheral
+                .write(characteristic, chunk, WriteType::WithoutResponse);
             match bounded(&self.runtime, WRITE_TIMEOUT, &NEVER, write) {
                 Some(result) => result.map_err(io_error),
                 None => Err(io::Error::new(
@@ -307,6 +410,37 @@ mod ble {
             );
             matches!(state, Some(Ok(true)))
         }
+
+        fn close(&mut self) {
+            disconnected(&self.runtime, CLOSE_TIMEOUT, self.peripheral.disconnect());
+        }
+    }
+
+    /// The controller's characteristic among `offered`; `what` prefixes the
+    /// error when there is none.
+    fn find_characteristic(
+        offered: impl IntoIterator<Item = Characteristic>,
+        what: &str,
+    ) -> Result<Characteristic, CaptureError> {
+        offered
+            .into_iter()
+            .find(|c| c.uuid.as_u128() == CHARACTERISTIC)
+            .ok_or_else(|| {
+                not_connected(
+                    what,
+                    "it offers no characteristic 0000ffe1-0000-1000-8000-00805f9b34fb",
+                )
+            })
+    }
+
+    /// Runs the closing `call` for at most `limit`; true when it answered
+    /// with success.
+    fn disconnected(
+        runtime: &Runtime,
+        limit: Duration,
+        call: impl Future<Output = btleplug::Result<()>>,
+    ) -> bool {
+        matches!(bounded(runtime, limit, &NEVER, call), Some(Ok(())))
     }
 
     /// A flag no one raises: the calls that are never stopped pass it.
@@ -362,7 +496,12 @@ mod ble {
         let mut seen = Vec::new();
         for peripheral in adapter.peripherals().await? {
             if let Some(properties) = peripheral.properties().await? {
-                let found = (properties.address.to_string(), properties.local_name);
+                let found = Found {
+                    address: properties.address.to_string(),
+                    name: properties.local_name,
+                    heard: heard(properties.rssi, cfg!(target_os = "linux")),
+                    connected: peripheral.is_connected().await.unwrap_or(false),
+                };
                 seen.push((peripheral, found));
             }
         }
@@ -398,8 +537,10 @@ mod ble {
 
     /// A runtime and the ready adapter on it, scanning. A worker keeps the
     /// D-Bus connection and the notifications flowing while a command waits
-    /// outside the runtime. A raised `stop` ends the set-up as an error.
+    /// outside the runtime. It starts after every close under way has ended;
+    /// a raised `stop` ends the set-up as an error.
     fn begin_scan(stop: &AtomicBool) -> Result<(Runtime, Adapter), CaptureError> {
+        drop(close_gate());
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -464,9 +605,28 @@ mod ble {
     }
 
     /// Opens the controller over Bluetooth LE, scanning for it by `device` or
-    /// by name.
+    /// by name. A matching controller this computer is still connected to is
+    /// disconnected first, and a link made here ends on every failure after
+    /// it.
     pub(in crate::wemacro) fn open(device: Option<&str>, config: Config) -> Result<Rig, OpenError> {
         let (runtime, adapter) = begin_scan(&NEVER)?;
+        let listed = within(
+            &runtime,
+            CONNECT_TIMEOUT,
+            &NEVER,
+            "cannot list the Bluetooth devices",
+            list_peripherals(&adapter),
+        )?;
+        let found: Vec<Found> = listed.iter().map(|(_, found)| found.clone()).collect();
+        release_connected(device, &found, |address| {
+            listed
+                .iter()
+                .find(|(_, found)| found.address == address)
+                .is_some_and(|(peripheral, _)| {
+                    let _gate = close_gate();
+                    disconnected(&runtime, CLOSE_TIMEOUT, peripheral.disconnect())
+                })
+        })?;
         let address = scan(device, SCAN_TIMEOUT, || poll(&runtime, &adapter, &NEVER))?;
         let peripheral = within(
             &runtime,
@@ -476,59 +636,53 @@ mod ble {
             list_peripherals(&adapter),
         )?
         .into_iter()
-        .find(|(_, (found, _))| *found == address)
+        .find(|(_, found)| found.address == address)
         .map(|(peripheral, _)| peripheral)
         .ok_or_else(|| not_connected("the controller disappeared", &address))?;
         // Scanning ends best-effort; a refusal does not stop the connection.
         let _ = bounded(&runtime, CONNECT_TIMEOUT, &NEVER, adapter.stop_scan());
         let what = format!("cannot connect to the controller at {address}");
-        within(&runtime, CONNECT_TIMEOUT, &NEVER, &what, async {
-            peripheral.connect().await?;
-            peripheral.discover_services().await
-        })?;
-        let characteristic = peripheral
-            .characteristics()
-            .into_iter()
-            .find(|c| c.uuid.as_u128() == CHARACTERISTIC)
-            .ok_or_else(|| {
-                not_connected(
-                    &what,
-                    "it offers no characteristic 0000ffe1-0000-1000-8000-00805f9b34fb",
-                )
-            })?;
-        let max_write = usize::from(peripheral.mtu())
-            .saturating_sub(3)
-            .max(MIN_WRITE);
-        let mut stream = within(
-            &runtime,
-            CONNECT_TIMEOUT,
-            &NEVER,
-            "cannot subscribe to the controller's status",
-            async {
-                let stream = peripheral.notifications().await?;
-                peripheral.subscribe(&characteristic).await?;
-                Ok(stream)
-            },
-        )?;
-        let (tx, rx) = mpsc::channel();
-        let uuid = characteristic.uuid;
-        // The task holds only the sender, so the rig, which owns the runtime,
-        // is never dropped on one of the runtime's own threads.
-        runtime.spawn(async move {
-            while let Some(notification) = stream.next().await {
-                if notification.uuid == uuid && tx.send(notification.value).is_err() {
-                    break;
-                }
-            }
-        });
         let gatt = BleGatt {
             peripheral,
-            characteristic,
+            characteristic: None,
             runtime,
         };
-        let link = Box::new(GattLink::new(gatt, max_write));
-        connect_notified(link, config, rx)
-            .map_err(|e| not_connected("cannot start reading the controller's status", e).into())
+        Ok(open_over(gatt, config, |gatt| {
+            within(&gatt.runtime, CONNECT_TIMEOUT, &NEVER, &what, async {
+                gatt.peripheral.connect().await?;
+                gatt.peripheral.discover_services().await
+            })?;
+            let characteristic = &*gatt.characteristic.insert(find_characteristic(
+                gatt.peripheral.characteristics(),
+                &what,
+            )?);
+            let max_write = usize::from(gatt.peripheral.mtu())
+                .saturating_sub(3)
+                .max(MIN_WRITE);
+            let mut stream = within(
+                &gatt.runtime,
+                CONNECT_TIMEOUT,
+                &NEVER,
+                "cannot subscribe to the controller's status",
+                async {
+                    let stream = gatt.peripheral.notifications().await?;
+                    gatt.peripheral.subscribe(characteristic).await?;
+                    Ok(stream)
+                },
+            )?;
+            let (tx, rx) = mpsc::channel();
+            let uuid = characteristic.uuid;
+            // The task holds only the sender, so the rig, which owns the
+            // runtime, is never dropped on one of the runtime's own threads.
+            gatt.runtime.spawn(async move {
+                while let Some(notification) = stream.next().await {
+                    if notification.uuid == uuid && tx.send(notification.value).is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok((rx, max_write))
+        })?)
     }
 
     #[cfg(test)]
@@ -612,6 +766,65 @@ mod ble {
             }
         }
 
+        fn characteristic(short: u16) -> Characteristic {
+            Characteristic {
+                uuid: btleplug::api::bleuuid::uuid_from_u16(short),
+                service_uuid: btleplug::api::bleuuid::uuid_from_u16(0xffe0),
+                properties: Default::default(),
+                descriptors: Default::default(),
+            }
+        }
+
+        #[test]
+        fn characteristic_the_controller_s_is_found_among_others() {
+            let found = find_characteristic(
+                [characteristic(0x2a00), characteristic(0xffe1)],
+                "cannot connect",
+            )
+            .unwrap();
+            assert_eq!(found.uuid.as_u128(), CHARACTERISTIC);
+        }
+
+        #[test]
+        fn characteristic_a_controller_that_offers_none_is_not_connected_naming_it() {
+            for offered in [vec![], vec![characteristic(0x2a00), characteristic(0xffe2)]] {
+                let error = find_characteristic(offered, "cannot connect to the controller at AA")
+                    .unwrap_err();
+                assert_eq!(error.kind, ErrorKind::NotConnected);
+                assert_eq!(
+                    error.detail,
+                    "cannot connect to the controller at AA: it offers no characteristic \
+                     0000ffe1-0000-1000-8000-00805f9b34fb"
+                );
+            }
+        }
+
+        #[test]
+        fn closing_a_call_that_never_answers_ends_at_its_limit_and_is_not_a_disconnect() {
+            for runtime in runtimes() {
+                let limit = Duration::from_millis(60);
+                let began = Instant::now();
+                let ended = disconnected(
+                    &runtime,
+                    limit,
+                    std::future::pending::<btleplug::Result<()>>(),
+                );
+                assert!(!ended);
+                assert!(began.elapsed() >= limit, "{:?}", began.elapsed());
+            }
+        }
+
+        #[test]
+        fn closing_a_call_counts_as_a_disconnect_only_when_it_succeeds() {
+            for runtime in runtimes() {
+                let limit = Duration::from_secs(5);
+                assert!(disconnected(&runtime, limit, async { Ok(()) }));
+                assert!(!disconnected(&runtime, limit, async {
+                    Err(btleplug::Error::NotConnected)
+                }));
+            }
+        }
+
         #[test]
         fn stoppable_a_call_that_never_answers_ends_at_its_limit_while_the_flag_stays_down() {
             for runtime in runtimes() {
@@ -635,6 +848,7 @@ mod scripted {
     use std::io::{self, Write};
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use focusforge_capture::sequencer::Rig;
 
@@ -649,6 +863,9 @@ mod scripted {
         time_out_at: Option<usize>,
         drop_after: Option<usize>,
         lost: bool,
+        closes: usize,
+        close_begun: bool,
+        close_takes: Duration,
     }
 
     /// A GATT characteristic that records the chunks written to it, fails on
@@ -701,6 +918,21 @@ mod scripted {
         pub(super) fn drop_after_writes(&self, n: usize) {
             self.inner.lock().unwrap().drop_after = Some(n);
         }
+
+        /// How often the link was closed.
+        pub(super) fn closes(&self) -> usize {
+            self.inner.lock().unwrap().closes
+        }
+
+        /// Whether a close has started, ended or not.
+        pub(super) fn close_begun(&self) -> bool {
+            self.inner.lock().unwrap().close_begun
+        }
+
+        /// A close takes `time` before it ends.
+        pub(super) fn close_takes(&self, time: Duration) {
+            self.inner.lock().unwrap().close_takes = time;
+        }
     }
 
     impl Gatt for Script {
@@ -726,6 +958,108 @@ mod scripted {
         fn connected(&self) -> bool {
             !self.inner.lock().unwrap().lost
         }
+
+        fn close(&mut self) {
+            let takes = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.close_begun = true;
+                inner.close_takes
+            };
+            std::thread::sleep(takes);
+            self.inner.lock().unwrap().closes += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod closing {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use focusforge_capture::sequencer::Rig;
+    use focusforge_capture::{CaptureError, ErrorKind};
+
+    use super::scripted::Script;
+    use super::{close_gate, open_over};
+    use crate::wemacro::scripted;
+
+    const SIZES: [usize; 2] = [1, 20];
+
+    fn rig(script: &Script, max_write: usize) -> Rig {
+        script.connect(max_write, scripted::config(1000.0))
+    }
+
+    #[test]
+    fn a_rig_closes_its_link_once_when_the_last_holder_lets_go() {
+        for max_write in SIZES {
+            for case in ["used", "idle", "lost"] {
+                let script = Script::default();
+                if case == "lost" {
+                    script.drop_after_writes(1);
+                }
+                let rig = rig(&script, max_write);
+                if case != "idle" {
+                    let _ = rig.axis.move_to(1_000_000);
+                }
+                let (axis, trigger) = (Arc::clone(&rig.axis), Arc::clone(&rig.trigger));
+                drop(rig);
+                drop(axis);
+                assert_eq!(
+                    script.closes(),
+                    0,
+                    "{case} at {max_write}: a holder is left"
+                );
+                drop(trigger);
+                assert_eq!(script.closes(), 1, "{case} at {max_write}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_that_fails_once_the_link_exists_closes_it_and_reports_the_original_error() {
+        let script = Script::default();
+        let failed = CaptureError::new(
+            ErrorKind::NotConnected,
+            "cannot subscribe to the controller's status: refused",
+        );
+        let err = open_over(script.clone(), scripted::config(1000.0), |_| {
+            Err(failed.clone())
+        })
+        .err()
+        .expect("the step failed");
+        assert_eq!(err.kind, failed.kind);
+        assert_eq!(err.detail, failed.detail);
+        assert_eq!(script.closes(), 1);
+    }
+
+    #[test]
+    fn an_open_that_succeeds_closes_nothing_until_the_rig_drops() {
+        for max_write in SIZES {
+            let script = Script::default();
+            let rig = open_over(script.clone(), scripted::config(1000.0), |_| {
+                let (_tx, rx) = mpsc::channel();
+                Ok((rx, max_write))
+            })
+            .expect("the rig opens");
+            assert_eq!(script.closes(), 0, "{max_write}");
+            drop(rig);
+            assert_eq!(script.closes(), 1, "{max_write}");
+        }
+    }
+
+    #[test]
+    fn a_search_starts_only_after_a_close_on_another_thread_has_ended() {
+        let script = Script::default();
+        script.close_takes(Duration::from_millis(200));
+        let rig = rig(&script, 20);
+        let closing = std::thread::spawn(move || drop(rig));
+        while !script.close_begun() {
+            std::thread::yield_now();
+        }
+        drop(close_gate());
+        assert_eq!(script.closes(), 1, "the search did not wait for the close");
+        closing.join().unwrap();
     }
 }
 
@@ -850,7 +1184,7 @@ mod link_errors {
     use focusforge_capture::{CaptureError, ErrorKind};
 
     use super::scripted::Script;
-    use super::{adapter_ready, pick_peripheral, scan};
+    use super::{Found, adapter_ready, heard, pick_peripheral, release_connected, scan};
     use crate::OpenError;
     use crate::wemacro::scripted;
 
@@ -858,8 +1192,28 @@ mod link_errors {
         script.connect(20, scripted::config(1000.0))
     }
 
-    fn peripheral(address: &str, name: &str) -> (String, Option<String>) {
-        (address.to_string(), Some(name.to_string()))
+    fn peripheral(address: &str, name: &str) -> Found {
+        Found {
+            address: address.to_string(),
+            name: Some(name.to_string()),
+            heard: true,
+            connected: false,
+        }
+    }
+
+    /// A peripheral the system lists without it announcing itself.
+    fn remembered(address: &str, name: &str) -> Found {
+        Found {
+            heard: false,
+            ..peripheral(address, name)
+        }
+    }
+
+    fn connected(address: &str, name: &str) -> Found {
+        Found {
+            connected: true,
+            ..remembered(address, name)
+        }
     }
 
     fn not_connected(error: &OpenError) -> &str {
@@ -983,7 +1337,10 @@ mod link_errors {
         let found = [
             peripheral("AA:00:00:00:00:01", "HC-08"),
             peripheral("AA:00:00:00:00:02", "HC-08"),
-            (String::from("AA:00:00:00:00:0b"), None),
+            Found {
+                name: None,
+                ..peripheral("AA:00:00:00:00:0b", "")
+            },
         ];
         for (device, picked) in [
             ("AA:00:00:00:00:02", Some("AA:00:00:00:00:02")),
@@ -996,6 +1353,102 @@ mod link_errors {
                 "{device}"
             );
         }
+    }
+
+    const REMEMBERED: &str = "AA:00:00:00:00:07";
+
+    /// Every way a search can name the controller: by its name, by its
+    /// address, by its address in other letter case.
+    const WAYS: [Option<&str>; 3] = [None, Some(REMEMBERED), Some("aa:00:00:00:00:07")];
+
+    #[test]
+    fn a_remembered_controller_is_never_picked_and_the_search_runs_to_its_deadline() {
+        for device in WAYS {
+            let mut polls = 0;
+            let err = scan(device, Duration::from_millis(30), || {
+                polls += 1;
+                std::thread::sleep(Duration::from_millis(5));
+                Ok(vec![
+                    remembered(REMEMBERED, "HC-08"),
+                    peripheral("AA:00:00:00:00:01", "Headphones"),
+                ])
+            })
+            .unwrap_err();
+            assert!(
+                polls > 1,
+                "{device:?}: the search stopped after {polls} poll"
+            );
+            assert!(
+                not_connected(&err)
+                    .contains("no WeMacro controller found over Bluetooth within 0.03 s"),
+                "{device:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_remembered_controller_that_starts_to_announce_itself_is_picked_at_that_poll() {
+        for device in WAYS {
+            let mut polls = 0;
+            let found = scan(device, Duration::from_secs(5), || {
+                polls += 1;
+                Ok(vec![if polls < 3 {
+                    remembered(REMEMBERED, "HC-08")
+                } else {
+                    peripheral(REMEMBERED, "HC-08")
+                }])
+            })
+            .unwrap();
+            assert_eq!((found.as_str(), polls), (REMEMBERED, 3), "{device:?}");
+        }
+    }
+
+    #[test]
+    fn heard_needs_a_signal_only_where_the_system_remembers_devices() {
+        assert!(!heard(None, true));
+        assert!(heard(None, false));
+        assert!(heard(Some(-70), true));
+        assert!(heard(Some(-70), false));
+    }
+
+    /// The addresses `release_connected` asked to end, in order.
+    fn released(device: Option<&str>, found: &[Found]) -> Vec<String> {
+        let mut ended = Vec::new();
+        release_connected(device, found, |address| {
+            ended.push(address.to_string());
+            true
+        })
+        .unwrap();
+        ended
+    }
+
+    #[test]
+    fn release_connected_ends_only_the_matching_connected_controller() {
+        let found = [
+            connected("AA:00:00:00:00:01", "Headphones"),
+            connected(REMEMBERED, "HC-08"),
+            peripheral("AA:00:00:00:00:02", "HC-08"),
+            remembered("AA:00:00:00:00:03", "HC-08"),
+        ];
+        assert_eq!(released(None, &found), [REMEMBERED]);
+        assert_eq!(released(Some("aa:00:00:00:00:07"), &found), [REMEMBERED]);
+        assert!(released(Some("AA:00:00:00:00:01"), &found[1..]).is_empty());
+        assert_eq!(
+            released(Some("AA:00:00:00:00:01"), &found),
+            ["AA:00:00:00:00:01"]
+        );
+        assert!(released(None, &found[2..]).is_empty());
+    }
+
+    #[test]
+    fn release_connected_names_the_address_when_the_link_cannot_be_ended() {
+        let found = [connected(REMEMBERED, "HC-08")];
+        let err = release_connected(None, &found, |_| false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotConnected);
+        assert!(
+            err.detail.contains(REMEMBERED) && err.detail.contains("still connected"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1020,7 +1473,12 @@ mod tests {
     const B: &str = "AA:00:00:00:00:02";
 
     fn seen(address: &str, name: Option<&str>) -> Found {
-        (address.to_string(), name.map(str::to_string))
+        Found {
+            address: address.to_string(),
+            name: name.map(str::to_string),
+            heard: true,
+            connected: false,
+        }
     }
 
     /// A lister answering with `script` one poll after another and repeating
@@ -1087,6 +1545,35 @@ mod tests {
             [(A, "Headphones"), (B, "HC-08"), ("AA:00:00:00:00:03", "")]
         );
         assert_eq!(marked(&list), [B]);
+        assert_eq!(list.reason, None);
+    }
+
+    #[test]
+    fn listing_a_remembered_controller_is_neither_listed_nor_marked() {
+        let list = one_poll(vec![
+            Found {
+                heard: false,
+                ..seen(A, Some("HC-08"))
+            },
+            seen(B, Some("Headphones")),
+        ]);
+        assert_eq!(row(&list), [(B, "Headphones")]);
+        assert!(marked(&list).is_empty());
+        assert!(
+            list.reason
+                .is_some_and(|r| r.starts_with("no WeMacro controller"))
+        );
+    }
+
+    #[test]
+    fn listing_a_connected_controller_that_is_not_heard_is_listed_and_marked() {
+        let list = one_poll(vec![Found {
+            heard: false,
+            connected: true,
+            ..seen(A, Some("HC-08"))
+        }]);
+        assert_eq!(row(&list), [(A, "HC-08")]);
+        assert_eq!(marked(&list), [A]);
         assert_eq!(list.reason, None);
     }
 

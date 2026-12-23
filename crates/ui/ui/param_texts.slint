@@ -85,7 +85,7 @@ export global ParamTexts {
         if id == "levels" { return @tr("Setting help, stacking/laplacian levels" => "How many layers of detail are compared and blended; the automatic value suits the image size."); }
         if id == "featureless-smoothing" { return @tr("Setting help, stacking/laplacian featureless-smoothing" => "Blends the frames where none is clearly sharper than the others, such as clear sky, out-of-focus background or smooth surfaces, instead of keeping the noisiest one; 0 turns it off (the default), 0.3 is a sensible value and higher values blend more areas but can soften real detail."); }
         if id == "range-projection" { return @tr("Setting help, stacking/laplacian range-projection" => "Pulls the result back into the brightness range of the source frames where it falls outside it over a wide area, such as the dark ring around a bright subject, at the cost of a slower fusion that uses more memory."); }
-        if id == "range-projection-radius" { return @tr("Setting help, stacking/laplacian range-projection-radius" => "Radius in pixels of the smallest area outside the source brightness range that range projection corrects; smaller values also correct thinner rims but change more pixels in noisy images."); }
+        if id == "range-projection-radius" { return @tr("Setting help, stacking/laplacian range-projection-radius" => "Radius in pixels over which range projection averages brightness before it compares the result with the source frames; smaller values leave less of a dark ring, larger values correct more softly but leave more of it."); }
         return english;
     }
     pure function label-2(id: string, english: string) -> string {

@@ -127,7 +127,7 @@ pub fn warp_from_tile_gpu(
     t: &Transform,
 ) -> Result<WarpedTile, AlignError> {
     let sample_count = dst.width as usize * dst.height as usize * src.samples_per_pixel as usize;
-    let src_buffer = upload_tile(shared.device(), shared.queue(), src);
+    let src_buffer = upload_tile(shared.device(), shared.queue(), src)?;
     let mut batch = TileBatch::new(shared.device(), shared.queue());
     let (dst_buffer, covered) = warp_dispatch(
         &mut batch,
@@ -389,7 +389,7 @@ pub(crate) fn warp_tile_dispatch(
                         samples_per_pixel,
                         samples,
                     };
-                    upload_tile(batch.device(), batch.queue(), &tile)
+                    upload_tile(batch.device(), batch.queue(), &tile)?
                 }
                 SampleFormat::F32 => {
                     let mut samples = vec![0f32; len];
@@ -402,7 +402,7 @@ pub(crate) fn warp_tile_dispatch(
                             )
                             .map_err(read_error)?;
                     }
-                    upload_f32(batch.device(), batch.queue(), &samples)
+                    upload_f32(batch.device(), batch.queue(), &samples)?
                 }
             };
             warp_dispatch(

@@ -356,11 +356,7 @@ fn depth_map_tile_at_the_device_limit_matches_cpu() {
         return;
     }
     let backend = gpu_backend().expect("gpu backend");
-    let method = FuseMethod::DepthMap {
-        score_radius: 4,
-        smoothing_radius: 8,
-    };
-    let side = backend.max_tile_size(3, method);
+    let side = backend.max_tile_size(3);
     let reader = repeating_mantis(&[0, 2], side, side - 1);
     let case = Case {
         label: "at-limit".to_string(),

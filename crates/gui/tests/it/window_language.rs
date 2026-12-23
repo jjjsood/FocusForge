@@ -4717,7 +4717,14 @@ fn english_table() -> Vec<(TextKey, &'static [&'static str], usize, &'static str
             GraphicsCardStopped,
             &[],
             0,
-            "The graphics card stopped responding. The capture goes on.",
+            "The graphics card stopped responding or ran out of memory. The capture goes on.",
+        ),
+        (PreviewNotUpdated, &[], 0, "Preview not updated"),
+        (
+            GraphicsOutOfMemory,
+            &[],
+            0,
+            "The graphics card ran out of memory. The image shown may be out of date; your edits are kept.",
         ),
         (LowDiskSpace, &[], 0, "Low disk space"),
         (
@@ -6067,6 +6074,12 @@ fn english_table() -> Vec<(TextKey, &'static [&'static str], usize, &'static str
         (RigHeadingTrigger, &["WeMacro"], 0, "WeMacro trigger"),
         (RigHeadingProcessTrigger, &[], 0, "External driver trigger"),
         (ProfileNameUsed, &[], 0, "Name already used"),
+        (
+            ProfileNameInvalid,
+            &["a b"],
+            0,
+            "\"a b\" is not a profile name; use letters, digits, '-' and '_'",
+        ),
         (
             NoProfileFolder,
             &[],

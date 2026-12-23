@@ -36,11 +36,23 @@ impl SourcePresentation {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppearanceSettings {
     pub presentation: SourcePresentation,
     /// Whether transitions are instant.
     pub reduce_motion: bool,
+    /// Whether a trackpad's scroll pans the image and its pinch zooms it.
+    pub trackpad_gestures: bool,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            presentation: SourcePresentation::default(),
+            reduce_motion: false,
+            trackpad_gestures: true,
+        }
+    }
 }
 
 /// The `[appearance]` table, if the file can be read and holds one.
@@ -70,6 +82,10 @@ pub fn load(config_dir: &Path) -> AppearanceSettings {
             .get("reduce_motion")
             .and_then(toml::Value::as_bool)
             .unwrap_or(defaults.reduce_motion),
+        trackpad_gestures: table
+            .get("trackpad_gestures")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(defaults.trackpad_gestures),
     }
 }
 
@@ -90,6 +106,7 @@ pub fn save(
     struct File<'a> {
         presentation: &'a str,
         reduce_motion: bool,
+        trackpad_gestures: bool,
         language: &'a str,
     }
     settings::write_table(
@@ -98,6 +115,7 @@ pub fn save(
         settings::to_table(&File {
             presentation: settings_value.presentation.slug(),
             reduce_motion: settings_value.reduce_motion,
+            trackpad_gestures: settings_value.trackpad_gestures,
             language: language.slug(),
         }),
     )
@@ -161,6 +179,7 @@ mod tests {
             AppearanceSettings {
                 presentation: SourcePresentation::Large,
                 reduce_motion: true,
+                ..Default::default()
             }
         );
         let bad_presentation = "[appearance]\npresentation = \"gallery\"\nlanguage = \"it\"\n";
@@ -193,6 +212,7 @@ mod tests {
             let kept = AppearanceSettings {
                 presentation: SourcePresentation::Large,
                 reduce_motion: true,
+                ..Default::default()
             };
             assert_eq!(load(dir.path()), kept, "sharpness_heatmap = {stale}");
             save(dir.path(), kept, Language::System).unwrap();
@@ -223,8 +243,49 @@ mod tests {
         let saved = AppearanceSettings {
             presentation: SourcePresentation::Large,
             reduce_motion: true,
+            ..Default::default()
         };
         save(dir.path(), saved, Language::System).unwrap();
         assert_eq!(load(dir.path()), saved);
+    }
+
+    // tier: synthetic; layer: GUI controller
+    #[test]
+    fn trackpad_setting_is_on_unless_saved_as_off() {
+        let absent = tempfile::tempdir().unwrap();
+        assert!(load(absent.path()).trackpad_gestures);
+        for (source, on) in [
+            ("", true),
+            ("[appearance]\n", true),
+            ("[appearance]\ntrackpad_gestures = false\n", false),
+            ("[appearance]\ntrackpad_gestures = true\n", true),
+            ("[appearance]\ntrackpad_gestures = \"no\"\n", true),
+            ("[appearance]\ntrackpad_gestures = 0\n", true),
+            (
+                "[appearance]\nreduce_motion = 3\ntrackpad_gestures = false\n",
+                false,
+            ),
+        ] {
+            assert_eq!(load_from(source).trackpad_gestures, on, "{source:?}");
+        }
+        let bad_value = load_from("[appearance]\nreduce_motion = true\ntrackpad_gestures = 0\n");
+        assert!(
+            bad_value.reduce_motion,
+            "a bad value changes no other setting"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(settings::FILE_NAME);
+        std::fs::write(&path, "[recent]\nmarker = 7\n").unwrap();
+        for trackpad_gestures in [false, true] {
+            let saved = AppearanceSettings {
+                trackpad_gestures,
+                ..Default::default()
+            };
+            save(dir.path(), saved, Language::System).unwrap();
+            assert_eq!(load(dir.path()), saved);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("[recent]\nmarker = 7"), "{text}");
+        }
     }
 }

@@ -7368,10 +7368,12 @@ fn assert_recent_persisted(controller: &AppController, config: &Path, paths: &[&
     assert_eq!(fresh.recent_rows(0), controller.recent_rows(0));
 }
 
-/// The only test in this binary that reaches the real save picker: the save
-/// folder is process-wide and set once.
+/// Alone in its process: the save folder is process-wide and set once.
 #[test]
 fn a_save_folder_receives_the_project_save_and_its_recent_row() {
+    if common::ran_in_child("job::a_save_folder_receives_the_project_save_and_its_recent_row") {
+        return;
+    }
     let folder = common::tree("save_folder_out");
     let config = common::tree("save_folder_config");
     focusforge_gui::picker::set_save_folder(folder.clone());

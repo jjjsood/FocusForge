@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::sync::Arc;
+use std::io::{self, Read};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use focusforge_capture::sequencer::Rig;
-use focusforge_capture::{AxisCapabilities, CaptureError, ErrorKind, Provenance};
+use focusforge_capture::{Axis, AxisCapabilities, CaptureError, ErrorKind, Provenance};
 
 use super::scripted::{Controller, Sent};
 use super::{Config, Output, connect, open, parse_settings, settings};
@@ -555,6 +556,42 @@ mod panic_stop {
             1
         );
         no_unlock(&ctl);
+    }
+
+    /// Stops the axis as a status report is handed to the reader: after a
+    /// move took note of the stops so far and before it writes its line.
+    struct StopOnStatus {
+        inner: Box<dyn Read + Send>,
+        axis: Arc<OnceLock<Arc<dyn Axis>>>,
+    }
+
+    impl Read for StopOnStatus {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            if buf[..n].contains(&b'<')
+                && let Some(axis) = self.axis.get()
+            {
+                axis.stop().expect("the stop is written");
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_stop_before_the_move_line_leaves_the_line_unwritten() {
+        let ctl = Controller::grbl([800.0; 3]);
+        let hook = Arc::new(OnceLock::new());
+        let reader = StopOnStatus {
+            inner: ctl.reader(),
+            axis: Arc::clone(&hook),
+        };
+        let rig = connect(Box::new(reader), ctl.writer(), &config()).expect("connects");
+        // A stop forgets the position, so the move asks for a report first.
+        rig.axis.stop().unwrap();
+        assert!(hook.set(Arc::clone(&rig.axis)).is_ok());
+        let err = rig.axis.move_to(1_000_000).expect_err("stopped");
+        assert_eq!(err.kind, ErrorKind::Stopped);
+        assert!(!ctl.lines().iter().any(|l| l.starts_with("G53")));
     }
 }
 

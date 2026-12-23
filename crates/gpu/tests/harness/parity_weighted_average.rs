@@ -333,11 +333,7 @@ fn weighted_average_tile_at_the_device_limit_matches_cpu() {
         return;
     }
     let backend = gpu_backend().expect("gpu backend");
-    let method = FuseMethod::WeightedAverage {
-        radius: 5,
-        exponent: 4.0,
-    };
-    let side = backend.max_tile_size(3, method);
+    let side = backend.max_tile_size(3);
     let reader = repeating_mantis(&[0, 2], side, side - 1);
     let case = Case {
         label: "at-limit".to_string(),
@@ -761,7 +757,7 @@ fn device_integer_score(
 ) -> Vec<f32> {
     let shared = focusforge_gpu::device::shared_device_or_skip().expect("a device");
     let (device, queue) = (shared.device(), shared.queue());
-    let level = upload_f32(device, queue, data);
+    let level = upload_f32(device, queue, data).expect("the upload fits the device");
     let mut batch = TileBatch::new(device, queue);
     let scores = select::score_integer(
         &mut batch,

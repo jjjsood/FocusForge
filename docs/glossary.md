@@ -259,10 +259,13 @@ See: [A folder with several stacks](guide/open-and-fuse.md#a-folder-with-several
 
 ## Halo
 
-A pale or smeared fringe along a depth edge, where a near outline stands
-against a far background. It comes from the optics, not from a bug, and can
-be reduced by the choice of [fusion method](#fusion-method) or painted away in
-the editor.
+A pale, dark or smeared fringe along a depth edge, where a near outline stands
+against a far background. The blur of the out-of-focus frames beside the edge
+comes from the optics. The dark ring of [Details](#details) is made by the
+fusion and is in no source frame;
+[Range projection](guide/stacking.md#range-projection) weakens it. A halo can
+also be reduced by the choice of [fusion method](#fusion-method) or painted
+away in the editor.
 See: [Halos at depth edges](stacking/failure-images.md#halos-at-depth-edges)
 and [Example: fix a halo](guide/retouch.md#example-fix-a-halo).
 

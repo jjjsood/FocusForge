@@ -567,6 +567,8 @@ fn capture_rig_profiles_select_then_connect_on_a_press_only() {
         c.live_edit_range(RangeField::Start, "-10");
         c.live_edit_range(RangeField::End, "-5");
         c.live_edit_range(RangeField::Step, "422.4");
+        c.live_edit_timing("settle_s", "0");
+        c.live_set_output_folder(config.path().join("run"));
     }
     w.pump();
     assert_eq!(reason(&w), "");
@@ -576,8 +578,9 @@ fn capture_rig_profiles_select_then_connect_on_a_press_only() {
     assert_eq!(
         status(&w),
         RigStatus::Connected,
-        "Start capture changes nothing"
+        "Start capture leaves the rig connected"
     );
+    settle(&w);
     assert_eq!(reason(&w), "");
     assert!(w.controller.lock().unwrap().rig().test().is_none());
 
@@ -1205,10 +1208,7 @@ fn capture_rig_new_profile_refused_names_show_under_the_name_and_grey_save() {
     assert_eq!(profile_file(config.path(), "sim"), before);
 
     edit(&w, |e| e.edit_name("bad name"));
-    let refusal = profile::path(&profile_dir(config.path()), "bad name")
-        .unwrap_err()
-        .to_string();
-    assert!(w.shows(&refusal), "{refusal}");
+    assert!(w.shows("\"bad name\" is not a profile name; use letters, digits, '-' and '_'"));
     assert_eq!(button_enabled(&w, "Save"), Some(false));
 }
 

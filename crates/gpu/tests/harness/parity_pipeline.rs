@@ -1911,7 +1911,6 @@ fn fuse_tail_reads_back_once_per_tile() {
                         range_projection: None,
                     },
                     false,
-                    0,
                 )
                 .expect("u16 tile");
                 assert_eq!(tile.zmap.len() as u64, pixels);
@@ -1941,7 +1940,6 @@ fn fuse_tail_reads_back_once_per_tile() {
                         range_projection: None,
                     },
                     false,
-                    0,
                 )
                 .expect("f32 tile");
                 assert_eq!(tile.zmap.len() as u64, pixels);
@@ -2000,7 +1998,6 @@ fn tile_frames_reuse_one_host_read_buffer() {
             range_projection: None,
         },
         false,
-        0,
     )
     .expect("identity u16 tile");
     let f32_identity = ProbeReader::new(SampleFormat::F32, 3);
@@ -2019,7 +2016,6 @@ fn tile_frames_reuse_one_host_read_buffer() {
             range_projection: None,
         },
         false,
-        0,
     )
     .expect("identity f32 tile");
     let direct = ProbeReader::new(SampleFormat::U16, 3);
@@ -2095,7 +2091,8 @@ fn score_figures(
                 .map(|pyr| {
                     let plane = &pyr.levels()[level as usize];
                     let cpu = score_plane(plane, radius);
-                    let buffer = upload_f32(device, queue, plane.data());
+                    let buffer = upload_f32(device, queue, plane.data())
+                        .expect("the upload fits the device");
                     let mut batch = TileBatch::new(device, queue);
                     let scores = select::score(
                         &mut batch,
@@ -2284,7 +2281,6 @@ fn reference_stack_crop_divergence_is_classified() {
                 range_projection: None,
             },
             false,
-            0,
         )
         .expect("gpu warp and fuse of the crop");
         let (a_crop, b_crop, c_crop) = (

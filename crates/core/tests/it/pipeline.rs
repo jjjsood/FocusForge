@@ -1854,7 +1854,7 @@ impl TileBackend for CappedBackend {
         }
     }
 
-    fn max_tile_size(&self, _samples_per_pixel: u32, _method: FuseMethod) -> u32 {
+    fn max_tile_size(&self, _samples_per_pixel: u32) -> u32 {
         self.cap
     }
 
@@ -2145,6 +2145,50 @@ impl StageObserver for CancelAfterFirstUnit {
         if progress.stage == JobStage::Fuse && progress.units_done > 0 {
             self.0.cancel();
         }
+    }
+}
+
+#[test]
+fn a_run_records_the_range_projection_revision_only_with_it_on() {
+    for (label, on, expected) in [
+        ("rp_record_on", true, Some(2)),
+        ("rp_record_off", false, None),
+    ] {
+        let mut explicit = ParamValues::new();
+        explicit.insert("levels".to_string(), ParamValue::Int(3));
+        explicit.insert("range-projection".to_string(), ParamValue::Bool(on));
+        let mut request = base_request(label, mantis_frames(3), explicit);
+        request.output = FuseOutput::Hold(scratch(&format!("{label}_hold")));
+        request.tile_size = Some(256);
+        // One tile in flight, so the cancel lands before the last unit and the
+        // resume record stays.
+        request.max_host_memory = Some(1);
+        request.poll = Duration::from_millis(1);
+        let control = JobControl::new();
+        let outcome = focusforge_core::pipeline::run(
+            &request,
+            &CancelAfterFirstUnit(Arc::clone(&control)),
+            control,
+            None,
+        )
+        .unwrap_or_else(|err| panic!("{label}: {err}"));
+        assert!(
+            matches!(outcome, FuseOutcome::Cancelled { .. }),
+            "{label}: cancelled"
+        );
+        let job = files_under(&request.scratch_root.join("resume"))
+            .into_iter()
+            .find(|path| path.file_name().is_some_and(|name| name == "job.json"))
+            .unwrap_or_else(|| panic!("{label}: a resume record"));
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(job).unwrap()).unwrap();
+        assert_eq!(
+            record
+                .get("range_projection_revision")
+                .and_then(|v| v.as_u64()),
+            expected,
+            "{label}"
+        );
     }
 }
 
@@ -2808,77 +2852,6 @@ fn deep_levels_past_the_device_cap_fuse_on_the_host() {
 }
 
 #[test]
-fn backend_receives_range_projection() {
-    let run = |label: &str, entries: &[(&str, ParamValue)], backend: &'static CappedBackend| {
-        let mut explicit = ParamValues::new();
-        explicit.insert("levels".to_string(), ParamValue::Int(3));
-        for (id, value) in entries {
-            explicit.insert((*id).to_string(), value.clone());
-        }
-        let mut request = base_request(label, mantis_frames(3), explicit);
-        request.output = FuseOutput::Hold(scratch(&format!("{label}_hold")));
-        request.backend = Some(backend);
-        let observer = NoticeObserver::default();
-        let FuseOutcome::Completed(report) =
-            focusforge_core::pipeline::run(&request, &observer, JobControl::new(), None)
-                .unwrap_or_else(|err| panic!("{label}: {err}"))
-        else {
-            panic!("{label}: expected a completed run");
-        };
-        assert!(
-            observer.notices.lock().unwrap().is_empty(),
-            "{label}: no notice"
-        );
-        held_run_of(report)
-    };
-    let params = |range_projection| FuseMethod::Laplacian {
-        levels: 3,
-        range_projection,
-    };
-    for (label, entries, expected) in [
-        ("rp_recv_unset", vec![], params(None)),
-        (
-            "rp_recv_off",
-            vec![("range-projection", ParamValue::Bool(false))],
-            params(None),
-        ),
-        (
-            "rp_recv_off_radius",
-            vec![
-                ("range-projection", ParamValue::Bool(false)),
-                ("range-projection-radius", ParamValue::Int(6)),
-            ],
-            params(None),
-        ),
-        (
-            "rp_recv_on",
-            vec![("range-projection", ParamValue::Bool(true))],
-            params(Some(4)),
-        ),
-        (
-            "rp_recv_on_radius",
-            vec![
-                ("range-projection", ParamValue::Bool(true)),
-                ("range-projection-radius", ParamValue::Int(6)),
-            ],
-            params(Some(6)),
-        ),
-    ] {
-        let backend = leaked_backend(u32::MAX, None);
-        let held = run(label, &entries, backend);
-        assert!(held.report.tiles > 1, "{label}: two tiles at least");
-        assert_eq!(held.report.device_tiles, held.report.tiles, "{label}");
-        let budget = backend.budget_params.lock().unwrap();
-        assert!(!budget.is_empty(), "{label}: the shortfall query ran");
-        assert!(budget.iter().all(|p| *p == expected), "{label}: {budget:?}");
-        let fused = backend.fuse_params.lock().unwrap();
-        assert_eq!(fused.len(), held.report.tiles, "{label}");
-        assert!(fused.iter().all(|p| *p == expected), "{label}: {fused:?}");
-        assert!(held.report.gpu_fallback.is_none(), "{label}");
-    }
-}
-
-#[test]
 fn an_explicit_tile_size_below_the_levels_minimum_is_refused_whatever_the_cap() {
     for backend in [None, Some(capped_backend(64))] {
         let Err(err) = held_run("explicit_64", 64, 5, backend) else {
@@ -3011,6 +2984,55 @@ fn featureless_smoothing_runs_on_the_cpu_with_a_notice() {
     assert!(off.report.gpu_fallback.is_none());
     assert_eq!(off.report.device_tiles, off.report.tiles);
     assert!(off.report.tiles > 1);
+}
+
+#[test]
+fn backend_receives_range_projection() {
+    let on = ("range-projection", ParamValue::Bool(true));
+    let off = ("range-projection", ParamValue::Bool(false));
+    let radius = ("range-projection-radius", ParamValue::Int(6));
+    for (label, entries, range_projection) in [
+        ("rp_recv_unset", vec![], None),
+        ("rp_recv_off", vec![off.clone()], None),
+        ("rp_recv_off_radius", vec![off, radius.clone()], None),
+        ("rp_recv_default", vec![on.clone()], Some(4)),
+        ("rp_recv_radius", vec![on, radius], Some(6)),
+    ] {
+        let mut explicit = ParamValues::new();
+        explicit.insert("levels".to_string(), ParamValue::Int(3));
+        for (id, value) in &entries {
+            explicit.insert((*id).to_string(), value.clone());
+        }
+        let backend = leaked_backend(u32::MAX, None);
+        let observer = NoticeObserver::default();
+        let mut request = base_request(label, mantis_frames(3), explicit);
+        request.output = FuseOutput::Hold(scratch(&format!("{label}_hold")));
+        request.tile_size = Some(256);
+        request.backend = Some(backend);
+        let FuseOutcome::Completed(report) =
+            focusforge_core::pipeline::run(&request, &observer, JobControl::new(), None)
+                .unwrap_or_else(|err| panic!("{label}: {err}"))
+        else {
+            panic!("{label}: expected a completed run");
+        };
+        let held = held_run_of(report);
+        assert!(
+            observer.notices.lock().unwrap().is_empty(),
+            "{label}: no notice"
+        );
+        assert!(held.report.gpu_fallback.is_none(), "{label}");
+        assert!(held.report.tiles > 1, "{label}: two tiles at least");
+        assert_eq!(held.report.device_tiles, held.report.tiles, "{label}");
+        let expected = FuseMethod::Laplacian {
+            levels: 3,
+            range_projection,
+        };
+        let budget = backend.budget_params.lock().unwrap();
+        assert!(!budget.is_empty(), "{label}: the shortfall query ran");
+        assert!(budget.iter().all(|p| *p == expected), "{label}: {budget:?}");
+        let fused = backend.fuse_params.lock().unwrap();
+        assert_eq!(*fused, vec![expected; held.report.tiles], "{label}");
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -6009,7 +6031,7 @@ impl TileBackend for SlotBackend {
         }
     }
 
-    fn max_tile_size(&self, _samples_per_pixel: u32, _method: FuseMethod) -> u32 {
+    fn max_tile_size(&self, _samples_per_pixel: u32) -> u32 {
         4096
     }
 
@@ -7593,50 +7615,69 @@ fn a_finished_run_reports_its_rate_once_on_the_path_it_chose() {
     assert_eq!(rates(backend), [], "a resumed run");
 }
 
-/// Featureless smoothing has no device kernel: a Laplacian or depth-map run
-/// with it on keeps to the host before the device verdict is asked, and
-/// reports why; with it off the verdict is asked.
+/// Featureless smoothing has no device kernel: a run with it on keeps to the
+/// host before the device verdict is asked, and reports why; with it off the
+/// verdict is asked, with range projection on or off.
 #[test]
-fn featureless_smoothing_keeps_the_run_on_the_host_before_the_verdict() {
-    for id in ["laplacian", "depth-map"] {
-        for smoothing in [None, Some(0.5)] {
-            let label = format!("featureless_{id}_{}", smoothing.is_some());
-            let mut explicit = ParamValues::new();
-            if id == "laplacian" {
-                explicit.insert("levels".to_string(), ParamValue::Int(2));
-            }
-            if let Some(t) = smoothing {
-                explicit.insert("featureless-smoothing".to_string(), ParamValue::Float(t));
-            }
-            let mut request = base_request(&label, mantis_frames(3), explicit);
-            request.algorithm = registry::find_stack(id).expect("the algorithm is registered");
-            request.tile_size = Some(256);
-            request.cache = false;
-            let backend = verdict_backend(false, false);
-            request.backend = Some(backend);
-            let FuseOutcome::Completed(report) =
-                focusforge_core::pipeline::run(&request, &NoopObserver, JobControl::new(), None)
-                    .unwrap_or_else(|err| panic!("{label}: {err}"))
-            else {
-                panic!("{label}: expected a completed run");
-            };
-            assert_eq!(backend.fused.load(Ordering::SeqCst), 0, "{label}: no tile");
-            assert_eq!(report.device_tiles, 0, "{label}");
-            let asked = backend.asked.lock().unwrap().len();
-            match smoothing {
-                None => {
-                    assert_eq!(asked, 1, "{label}: the verdict is asked");
-                    assert_eq!(report.gpu_fallback, None, "{label}");
-                }
-                Some(_) => {
-                    assert_eq!(asked, 0, "{label}: the verdict is never asked");
-                    assert_eq!(
-                        report.gpu_fallback.as_deref(),
-                        Some("featureless smoothing has no GPU kernel; continuing on the CPU path"),
-                        "{label}"
-                    );
-                }
-            }
+fn a_host_only_setting_keeps_the_run_on_the_host_before_the_verdict() {
+    let smoothing = ("featureless-smoothing", ParamValue::Float(0.5));
+    let projection = ("range-projection", ParamValue::Bool(true));
+    let smoothing_only = "featureless smoothing has no GPU kernel; continuing on the CPU path";
+    for (label, id, entries, expected) in [
+        ("verdict_laplacian", "laplacian", vec![], None),
+        (
+            "verdict_laplacian_smoothing",
+            "laplacian",
+            vec![smoothing.clone()],
+            Some(smoothing_only),
+        ),
+        ("verdict_depth_map", "depth-map", vec![], None),
+        (
+            "verdict_depth_map_smoothing",
+            "depth-map",
+            vec![smoothing.clone()],
+            Some(smoothing_only),
+        ),
+        (
+            "verdict_projection",
+            "laplacian",
+            vec![projection.clone()],
+            None,
+        ),
+        (
+            "verdict_both",
+            "laplacian",
+            vec![smoothing.clone(), projection.clone()],
+            Some(smoothing_only),
+        ),
+    ] {
+        let mut explicit = ParamValues::new();
+        if id == "laplacian" {
+            explicit.insert("levels".to_string(), ParamValue::Int(2));
         }
+        for (param, value) in entries {
+            explicit.insert(param.to_string(), value);
+        }
+        let mut request = base_request(label, mantis_64_frames(3), explicit);
+        request.algorithm = registry::find_stack(id).expect("the algorithm is registered");
+        request.tile_size = Some(256);
+        request.cache = false;
+        let backend = verdict_backend(false, false);
+        request.backend = Some(backend);
+        let FuseOutcome::Completed(report) =
+            focusforge_core::pipeline::run(&request, &NoopObserver, JobControl::new(), None)
+                .unwrap_or_else(|err| panic!("{label}: {err}"))
+        else {
+            panic!("{label}: expected a completed run");
+        };
+        assert_eq!(backend.fused.load(Ordering::SeqCst), 0, "{label}: no tile");
+        assert_eq!(report.device_tiles, 0, "{label}");
+        assert_eq!(report.gpu_fallback.as_deref(), expected, "{label}");
+        let asked = backend.asked.lock().unwrap().len();
+        assert_eq!(
+            asked,
+            usize::from(expected.is_none()),
+            "{label}: the verdict is asked only without a host-only setting"
+        );
     }
 }

@@ -1535,7 +1535,9 @@ fn run_jog(args: &JogArgs) -> ExitCode {
         Ok(rig) => rig,
         Err(err) => return crate::fail(open_message(&err)),
     };
-    match jog(&*rig.axis, args.by, jog_step_nm(&values, args.fine)) {
+    match jog(&*rig.axis, args.by, jog_step_nm(&values, args.fine), || {
+        false
+    }) {
         Ok(moved) => {
             println!("position: {} nm (was {} nm)", moved.to_nm, moved.from_nm);
             if moved.raised {

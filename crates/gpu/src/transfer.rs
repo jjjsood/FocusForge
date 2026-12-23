@@ -44,6 +44,8 @@ pub fn readback_count() -> u64 {
 /// is reused is not zeroed again.
 pub fn create_storage_buffer(device: &wgpu::Device, byte_len: u64, label: &str) -> wgpu::Buffer {
     record_timing(TimingCounter::BufferCreations, 1);
+    #[cfg(feature = "gpu-tests")]
+    let byte_len = crate::harness::refused_buffer_size(device, byte_len);
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: byte_len,
@@ -57,19 +59,19 @@ pub fn create_storage_buffer(device: &wgpu::Device, byte_len: u64, label: &str) 
 /// Creates a [`create_storage_buffer`] buffer of `byte_len` bytes, fills it
 /// through `write` and counts the bytes as uploaded. Every host-to-device
 /// buffer write of a tile goes through here or [`crate::pipeline::upload_params`].
-fn upload_into_new(
+fn upload_into_new<E>(
     device: &wgpu::Device,
     byte_len: usize,
     label: &str,
-    write: impl FnOnce(&wgpu::Buffer),
-) -> wgpu::Buffer {
+    write: impl FnOnce(&wgpu::Buffer) -> Result<(), E>,
+) -> Result<wgpu::Buffer, E> {
     let _stage = gpu_tile_stage(TimingCounter::GpuTileUploadNs);
     let buffer = create_storage_buffer(device, byte_len as u64, label);
     #[cfg(feature = "gpu-tests")]
     crate::harness::forced_upload_loss();
-    write(&buffer);
+    write(&buffer)?;
     record_timing(TimingCounter::UploadBytes, byte_len as u64);
-    buffer
+    Ok(buffer)
 }
 
 /// Writes `bytes` into a new [`create_storage_buffer`] buffer via
@@ -80,27 +82,38 @@ pub(crate) fn upload_storage(
     bytes: &[u8],
     label: &str,
 ) -> wgpu::Buffer {
-    upload_into_new(device, bytes.len(), label, |buffer| {
-        queue.write_buffer(buffer, 0, bytes);
-    })
+    let Ok(buffer) =
+        upload_into_new::<std::convert::Infallible>(device, bytes.len(), label, |buffer| {
+            queue.write_buffer(buffer, 0, bytes);
+            Ok(())
+        });
+    buffer
 }
 
 /// Writes `bytes`, a non-empty multiple of 4 bytes, to the start of `buffer`
 /// through `queue.write_buffer_with`: `fill` writes them straight into the
 /// staging view, so no host buffer holds them first.
+///
+/// `GpuError::DeviceOutOfMemory` when the device refuses the staging view.
 pub(crate) fn write_with(
     queue: &wgpu::Queue,
     buffer: &wgpu::Buffer,
     byte_len: usize,
     fill: impl FnOnce(wgpu::WriteOnly<'_, [u8]>),
-) {
+) -> Result<(), GpuError> {
     let Some(size) = wgpu::BufferSize::new(byte_len as u64) else {
-        return;
+        return Ok(());
     };
-    let mut view = queue
-        .write_buffer_with(buffer, 0, size)
-        .expect("the destination buffer holds the written bytes, a multiple of 4");
+    let view = queue.write_buffer_with(buffer, 0, size);
+    #[cfg(feature = "gpu-tests")]
+    let view = view.filter(|_| !crate::harness::refused_upload());
+    let Some(mut view) = view else {
+        return Err(GpuError::DeviceOutOfMemory {
+            detail: format!("the device refused a {byte_len}-byte upload staging view"),
+        });
+    };
     fill(view.slice(..));
+    Ok(())
 }
 
 /// Writes `samples` to the start of `buffer` as little-endian `u32` words, two
@@ -108,10 +121,14 @@ pub(crate) fn write_with(
 /// zero for an odd count. The buffer holds `packed_len(samples.len())` bytes
 /// at least. On a little-endian host the sample slice is copied into the
 /// staging view as it is; a big-endian host packs it first.
-pub(crate) fn write_samples(queue: &wgpu::Queue, buffer: &wgpu::Buffer, samples: &[u16]) {
+pub(crate) fn write_samples(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    samples: &[u16],
+) -> Result<(), GpuError> {
     let byte_len = packed_len(samples.len());
     #[cfg(target_endian = "little")]
-    write_with(queue, buffer, byte_len, |mut view| {
+    return write_with(queue, buffer, byte_len, |mut view| {
         let even = samples.len() & !1;
         let head: &[u8] = bytemuck::cast_slice(&samples[..even]);
         match samples.get(even) {
@@ -129,17 +146,31 @@ pub(crate) fn write_samples(queue: &wgpu::Queue, buffer: &wgpu::Buffer, samples:
         record_timing(TimingCounter::PackedBytes, packed.len() as u64);
         write_with(queue, buffer, byte_len, |mut view| {
             view.copy_from_slice(&packed);
-        });
+        })
     }
 }
 
 /// Writes `bytes` to the start of `buffer` via `queue.write_buffer` and counts
 /// them as uploaded. The write lands before the next submission's commands, so
 /// two passes of one submission that need different bytes need different buffers.
-pub(crate) fn write_counted(queue: &wgpu::Queue, buffer: &wgpu::Buffer, bytes: &[u8]) {
+///
+/// `GpuError::DeviceOutOfMemory` when a refusal is forced; the queue write
+/// itself reports a real refusal through the caller's error scope.
+pub(crate) fn write_counted(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    bytes: &[u8],
+) -> Result<(), GpuError> {
     let _stage = gpu_tile_stage(TimingCounter::GpuTileUploadNs);
+    #[cfg(feature = "gpu-tests")]
+    if crate::harness::refused_upload() {
+        return Err(GpuError::DeviceOutOfMemory {
+            detail: format!("the device refused a {}-byte upload", bytes.len()),
+        });
+    }
     queue.write_buffer(buffer, 0, bytes);
     record_timing(TimingCounter::UploadBytes, bytes.len() as u64);
+    Ok(())
 }
 
 /// Uploads `data` into a new [`create_storage_buffer`] buffer as
@@ -147,19 +178,23 @@ pub(crate) fn write_counted(queue: &wgpu::Queue, buffer: &wgpu::Buffer, bytes: &
 /// staging view as it is; a big-endian host converts each value first.
 /// Pyramid levels stay `f32` on both sides: packing them to `u16` would lose
 /// the working precision parity rests on.
-pub fn upload_f32(device: &wgpu::Device, queue: &wgpu::Queue, data: &[f32]) -> wgpu::Buffer {
+pub fn upload_f32(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    data: &[f32],
+) -> Result<wgpu::Buffer, GpuError> {
     let label = "focusforge-gpu-fuse-f32-upload";
     #[cfg(target_endian = "little")]
     return upload_into_new(device, data.len() * 4, label, |buffer| {
         write_with(queue, buffer, data.len() * 4, |mut view| {
             view.copy_from_slice(bytemuck::cast_slice(data));
-        });
+        })
     });
     #[cfg(not(target_endian = "little"))]
     {
         let bytes: Vec<u8> = data.iter().flat_map(|value| value.to_le_bytes()).collect();
         record_timing(TimingCounter::PackedBytes, bytes.len() as u64);
-        upload_storage(device, queue, &bytes, label)
+        Ok(upload_storage(device, queue, &bytes, label))
     }
 }
 
@@ -188,7 +223,11 @@ pub fn download_f32(
 /// Uploads `tile`'s packed samples into a new `STORAGE | COPY_DST | COPY_SRC`
 /// buffer, via `create_buffer` + `queue.write_buffer_with` (never
 /// `mapped_at_creation`, so the same path works with a tile of any size).
-pub fn upload_tile(device: &wgpu::Device, queue: &wgpu::Queue, tile: &Tile) -> wgpu::Buffer {
+pub fn upload_tile(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tile: &Tile,
+) -> Result<wgpu::Buffer, GpuError> {
     upload_samples(device, queue, &tile.samples, "focusforge-gpu-tile-upload")
 }
 
@@ -198,9 +237,9 @@ pub fn upload_samples(
     queue: &wgpu::Queue,
     samples: &[u16],
     label: &str,
-) -> wgpu::Buffer {
+) -> Result<wgpu::Buffer, GpuError> {
     upload_into_new(device, packed_len(samples.len()), label, |buffer| {
-        write_samples(queue, buffer, samples);
+        write_samples(queue, buffer, samples)
     })
 }
 
@@ -252,6 +291,8 @@ pub(crate) fn create_staging_buffer(
     label: &str,
 ) -> wgpu::Buffer {
     record_timing(TimingCounter::BufferCreations, 1);
+    #[cfg(feature = "gpu-tests")]
+    let byte_len = crate::harness::refused_buffer_size(device, byte_len);
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: byte_len,

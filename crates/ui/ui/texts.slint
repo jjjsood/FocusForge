@@ -39,7 +39,9 @@ export global Texts {
         if key == "PreviewFrameNotAligned" { return @tr("Live stack notification, title" => "A frame could not be aligned"); }
         if key == "PreviewShowsUnaligned" { return @tr("Live stack notification, message" => "The preview shows it unaligned. The final stack aligns it again."); }
         if key == "PreviewSlower" { return @tr("Live stack notification, title" => "Preview is slower now"); }
-        if key == "GraphicsCardStopped" { return @tr("Live stack notification, message" => "The graphics card stopped responding. The capture goes on."); }
+        if key == "GraphicsCardStopped" { return @tr("Live stack notification, message" => "The graphics card stopped responding or ran out of memory. The capture goes on."); }
+        if key == "PreviewNotUpdated" { return @tr("Editor notification, title" => "Preview not updated"); }
+        if key == "GraphicsOutOfMemory" { return @tr("Editor notification, message" => "The graphics card ran out of memory. The image shown may be out of date; your edits are kept."); }
 
         if key == "LowDiskSpace" { return @tr("Disk space notification, title" => "Low disk space"); }
         if key == "LowDiskSpaceDetail" { return @tr("Disk space notification, message; 0 = folder, 1 = free gigabytes, 2 = needed gigabytes" => "{0} has {1} GB free, {2} GB needed. Switching frames will be slower.", values[0], values[1], values[2]); }
@@ -527,6 +529,7 @@ export global Texts {
         if key == "RigHeadingTrigger" { return @tr("Rig editor, heading over settings; 0 = name of the rail backend" => "{0} trigger", values[0]); }
         if key == "RigHeadingProcessTrigger" { return @tr("Rig editor, heading over the trigger settings of an external driver" => "External driver trigger"); }
         if key == "ProfileNameUsed" { return @tr("Rig editor, line under the profile name" => "Name already used"); }
+        if key == "ProfileNameInvalid" { return @tr("Rig editor, line under the profile name; 0 = the name typed" => "\"{0}\" is not a profile name; use letters, digits, '-' and '_'", values[0]); }
         if key == "NoProfileFolder" { return @tr("Rig profile refusal line" => "No folder for profiles on this computer"); }
         if key == "CaptureRunning" { return @tr("Rig profile refusal line" => "A capture is running."); }
         if key == "SaveRefusedName" { return @tr("Rig editor, footer" => "Capture running. Save under the same name."); }

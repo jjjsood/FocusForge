@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use focusforge_capture::sequencer::Rig;
 use focusforge_capture::setup::{
-    JOG_PARAMS, JogError, Outcome, Step, StepStatus, TestReport, connection_test, jog, jog_step_nm,
-    verdict,
+    JOG_PARAMS, JogError, Outcome, Step, StepStatus, TestReport, connection_test, go_to, jog,
+    jog_step_nm, verdict,
 };
 use focusforge_capture::simulator::{Fault, SimulatedRig, SimulatorConfig, connect};
 use focusforge_capture::{
@@ -520,29 +520,29 @@ fn jog_steps_fine_and_limits() {
     let axis = sim.axis();
     axis.move_to(5 * MM).unwrap();
 
-    let moved = jog(&*axis, 3, 100_000).unwrap();
+    let moved = jog(&*axis, 3, 100_000, || false).unwrap();
     assert_eq!((moved.from_nm, moved.to_nm), (5 * MM, 5 * MM + 300_000));
     assert!(!moved.raised);
 
-    let moved = jog(&*axis, -4, 100_000).unwrap();
+    let moved = jog(&*axis, -4, 100_000, || false).unwrap();
     assert_eq!(moved.to_nm, 5 * MM - 100_000);
     assert_eq!(axis.position().unwrap(), moved.to_nm);
 
     // The fine step of 2 um is below the minimum step of 5 um.
-    let moved = jog(&*axis, 3, 2_000).unwrap();
+    let moved = jog(&*axis, 3, 2_000, || false).unwrap();
     assert!(moved.raised);
     assert_eq!(moved.step_nm, 5_000);
     assert_eq!(moved.to_nm - moved.from_nm, 15_000);
 
     let before = axis.position().unwrap();
-    let err = jog(&*axis, 1000, 100_000).expect_err("past the top");
+    let err = jog(&*axis, 1000, 100_000, || false).expect_err("past the top");
     assert!(matches!(
         err,
         JogError::OutOfTravel { lo_nm: 0, hi_nm, .. } if hi_nm == 10 * MM
     ));
     assert_eq!(axis.position().unwrap(), before, "no move was issued");
     assert!(matches!(
-        jog(&*axis, -1000, 100_000),
+        jog(&*axis, -1000, 100_000, || false),
         Err(JogError::OutOfTravel { .. })
     ));
 }
@@ -552,4 +552,64 @@ fn jog_step_reads_the_coarse_and_fine_values() {
     let values = [("jog_step_um".to_string(), ParamValue::Float(250.0))].into();
     assert_eq!(jog_step_nm(&values, false), 250_000);
     assert_eq!(jog_step_nm(&values, true), 2_000);
+}
+
+/// An axis halted as each move sets out: the halt and its stop land after the
+/// caller's check and before the axis takes the command.
+struct HaltedAsItMoves {
+    inner: Arc<dyn Axis>,
+    halted: AtomicBool,
+}
+
+impl Axis for HaltedAsItMoves {
+    fn capabilities(&self) -> AxisCapabilities {
+        self.inner.capabilities()
+    }
+    fn move_to(&self, target_nm: i64) -> Result<(), CaptureError> {
+        self.halted.store(true, Ordering::SeqCst);
+        self.inner.stop()?;
+        self.inner.move_to(target_nm)
+    }
+    fn position(&self) -> Result<i64, CaptureError> {
+        self.inner.position()
+    }
+    fn stop(&self) -> Result<(), CaptureError> {
+        self.inner.stop()
+    }
+}
+
+#[test]
+fn a_halt_between_the_check_and_the_move_command_halts_that_move() {
+    for case in ["connection test", "jog", "go-to"] {
+        let dir = TempDir::new().unwrap();
+        let mut c = config(&dir, false);
+        c.axis.travel_nm = Some((0, 10 * MM));
+        // Every move below takes over 5 s when it runs whole.
+        c.axis.speed_range_nm_per_s = Some((100_000, 100_000));
+        let sim = connect(c).unwrap();
+        let axis = Arc::new(HaltedAsItMoves {
+            inner: sim.axis(),
+            halted: AtomicBool::new(false),
+        });
+        let halted = || axis.halted.load(Ordering::SeqCst);
+        let stopped = |err| matches!(err, JogError::Axis(e) if e.kind == ErrorKind::Stopped);
+        match case {
+            "connection test" => {
+                let mut rig = rig_of(&sim);
+                rig.axis = axis.clone();
+                let report = connection_test(&rig, TIMEOUT, halted, |_| {});
+                assert_eq!(report.outcome, Outcome::Stopped, "{case}");
+            }
+            "jog" => {
+                let err = jog(&*axis, 1, MM.unsigned_abs(), halted).expect_err(case);
+                assert!(stopped(err), "{case}");
+            }
+            _ => {
+                let err = go_to(&*axis, MM, halted).expect_err(case);
+                assert!(stopped(err), "{case}");
+            }
+        }
+        let at = axis.position().unwrap();
+        assert!(at < MM, "{case}: the whole move ran, to {at} nm");
+    }
 }

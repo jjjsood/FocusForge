@@ -18,7 +18,7 @@ use focusforge_core::tile::Rect;
 use focusforge_core::timing::{TimingCounter, measurement_scope, record_timing};
 
 use crate::budget::{OwnedPermit, VramBudget, buffer_limit_shortfalls, permit_bytes};
-use crate::device::{GpuError, SharedDevice, block_on};
+use crate::device::{GpuError, SharedDevice};
 use crate::errors;
 use crate::pipeline::{
     Pipeline, build_pipeline, entry, storage_entry, uniform_entry, upload_params, words_to_bytes,
@@ -168,8 +168,8 @@ fn resident(
     let uploaded = scoped(wgpu_device, || {
         let jacobian: Vec<f32> = request.jacobian.iter().map(|&g| g as f32).collect();
         Ok(ResidentTemplate {
-            template: upload_f32(wgpu_device, device.queue(), request.template),
-            jacobian: upload_f32(wgpu_device, device.queue(), &jacobian),
+            template: upload_f32(wgpu_device, device.queue(), request.template)?,
+            jacobian: upload_f32(wgpu_device, device.queue(), &jacobian)?,
             _permit: budget.acquire_resident(resident_bytes),
         })
     })?;
@@ -366,34 +366,20 @@ fn algorithm_error(device: &SharedDevice, err: GpuError) -> AlgorithmError {
     }
 }
 
-/// Runs `f` inside a validation scope and an out-of-memory scope, flattening
-/// what either catches into a [`GpuError`].
+/// Runs `f` inside the shared compute-device scope, flattening what it
+/// catches into a [`GpuError`].
 fn scoped<T>(
     device: &wgpu::Device,
     f: impl FnOnce() -> Result<T, GpuError>,
 ) -> Result<T, GpuError> {
-    errors::with_compute_validation_scope(device, || {
-        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let value =
-            crate::transfer::contain_device_loss(device, crate::transfer::operation_lost, f)
-                .and_then(std::convert::identity);
-        let refused = block_on(scope.pop());
-        #[cfg(feature = "gpu-tests")]
-        if crate::harness::forced_out_of_memory() {
-            return Err(GpuError::DeviceOutOfMemory {
-                detail: "refused by FF_FORCE_OUT_OF_MEMORY".to_string(),
-            });
-        }
-        match refused {
-            // A value built after an allocation refusal is discarded: it
-            // would hold error buffers.
-            Some(err) => Err(GpuError::DeviceOutOfMemory {
-                detail: err.to_string(),
-            }),
-            None => value,
-        }
-    })
-    .and_then(std::convert::identity)
+    let result = errors::scoped_device_call(device, true, f);
+    #[cfg(feature = "gpu-tests")]
+    if crate::harness::forced_out_of_memory() {
+        return Err(GpuError::DeviceOutOfMemory {
+            detail: "refused by FF_FORCE_OUT_OF_MEMORY".to_string(),
+        });
+    }
+    result
 }
 
 fn bind(
@@ -476,7 +462,7 @@ pub(crate) fn open(
             session_permit_bytes(geometry.template_resident_bytes(), integrated),
             request,
         )?;
-        let moving = upload_f32(wgpu_device, device.queue(), request.moving);
+        let moving = upload_f32(wgpu_device, device.queue(), request.moving)?;
         let partials = create_storage_buffer(
             wgpu_device,
             u64::from(geometry.groups) * PARTIAL_SLOTS * 4,
@@ -664,7 +650,7 @@ pub(crate) fn sample_values(
     let wgpu_device = device.device();
     let pairs = scoped(wgpu_device, || {
         let pipelines = state.pipelines(wgpu_device);
-        let moving = upload_f32(wgpu_device, device.queue(), request.moving);
+        let moving = upload_f32(wgpu_device, device.queue(), request.moving)?;
         let out = create_storage_buffer(
             wgpu_device,
             u64::from(geometry.pixels) * 8,

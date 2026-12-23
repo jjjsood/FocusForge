@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use focusforge_capture::profile::{self, Profile};
 use focusforge_core::host;
 use focusforge_core::params::{self, ParamValue, ParamValues};
 use focusforge_core::step_plan::{PLAN_PARAMS, StepPlan, plan};
@@ -613,6 +614,41 @@ fn calculator_apply_values() {
         ("abc".to_string(), "7".to_string(), "422.4".to_string())
     );
     assert!(controller.live_settings_view().unwrap().start.invalid);
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn untyped_times_follow_the_chosen_rig_profile() {
+    let config = tempfile::tempdir().expect("temporary folder");
+    let profile = Profile {
+        backend: "nonesuch".to_string(),
+        backend_settings: Default::default(),
+        trigger: None,
+        frames: None,
+        mechanics: ParamValues::from([
+            ("settle_s".to_string(), ParamValue::Float(4.0)),
+            ("frame_timeout_s".to_string(), ParamValue::Float(12.0)),
+        ]),
+    };
+    profile::save(&config.path().join("capture-profiles"), "slow", &profile)
+        .expect("the profile saves");
+    let mut controller = AppController::with_capture_config_dir(Some(config.path().to_path_buf()));
+    controller.take_live_stack();
+    let settings = |controller: &AppController| {
+        let view = controller.live_settings_view().expect("the tab is open");
+        ["frame_timeout_s", "settle_s"].map(|id| {
+            let (_, field) = view.timing.iter().find(|(row, _)| row == id).unwrap();
+            field.text.clone()
+        })
+    };
+    assert_eq!(settings(&controller), ["30", "1"]);
+
+    controller.select_rig_profile("slow").expect("slow loads");
+    assert_eq!(settings(&controller), ["12", "4"]);
+
+    controller.live_edit_timing("settle_s", "2");
+    controller.live_edit_timing("frame_timeout_s", "20");
+    assert_eq!(settings(&controller), ["20", "2"]);
 }
 
 // tier: synthetic; layer: GUI view

@@ -33,8 +33,8 @@ use super::blend;
 /// Q16 scale of masks, opacities and strengths: 1.0.
 const OPAQUE: u32 = 1 << 16;
 
-/// The strength the displayed preview uses, 0.8 in Q16.
-pub const BRUSH_PREVIEW_STRENGTH_Q16: u32 = 52429;
+/// The strength the displayed preview uses, 0.95 in Q16.
+pub const BRUSH_PREVIEW_STRENGTH_Q16: u32 = 62259;
 
 /// Dither period of the display reduction, in texels.
 const DITHER: u32 = 4;

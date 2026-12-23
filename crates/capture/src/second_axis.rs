@@ -269,7 +269,6 @@ fn check(
     rig: &Rig,
     plan: &Plan,
     targets: &[i64],
-    settings: &Settings,
     out_dir: &Path,
     resume: bool,
 ) -> Result<Checked, PlanError> {
@@ -281,7 +280,7 @@ fn check(
         .zip(caps)
         .expect("check_plan refuses a rig without a second axis");
     let unit = caps.unit.name().to_string();
-    sequencer::validate(targets, &rig.axis.capabilities(), settings.prerun_nm)?;
+    sequencer::validate(targets, &rig.axis.capabilities())?;
     let folders: Vec<PathBuf> = (0..plan.count as usize)
         .map(|i| out_dir.join(folder_name(i, plan.count, plan.value(i), &unit)))
         .collect();
@@ -335,7 +334,7 @@ pub fn run(
         axis,
         unit,
         folders,
-    } = check(rig, plan, targets, settings, out_dir, resume)?;
+    } = check(rig, plan, targets, out_dir, resume)?;
     let first = if resume {
         folders.iter().rposition(|f| f.exists()).unwrap_or(0)
     } else {
@@ -372,13 +371,15 @@ pub fn run(
             path: folder.clone(),
             source,
         })?;
-        axis.move_to(value).map_err(|source| match source.kind {
-            ErrorKind::Stopped => stopped(index),
-            _ => SequenceError::Device {
-                during: "second axis move",
-                source,
+        sequencer::move_unless_halted(axis.as_ref(), value, || control.is_stopped()).map_err(
+            |source| match source.kind {
+                ErrorKind::Stopped => stopped(index),
+                _ => SequenceError::Device {
+                    during: "second axis move",
+                    source,
+                },
             },
-        })?;
+        )?;
         if !control.wait_until(Instant::now() + settings.settle) {
             return Err(stopped(index).into());
         }

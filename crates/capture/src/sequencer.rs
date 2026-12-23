@@ -108,15 +108,6 @@ pub enum InvalidRun {
         lo_nm: i64,
         hi_nm: i64,
     },
-    #[error(
-        "the backlash prerun point {position_nm} nm is outside the axis travel of \
-         {lo_nm} to {hi_nm} nm"
-    )]
-    PrerunOutOfTravel {
-        position_nm: i64,
-        lo_nm: i64,
-        hi_nm: i64,
-    },
 }
 
 /// The positions from `start_nm` toward `end_nm` in steps of `step_nm`, the
@@ -138,16 +129,12 @@ pub fn positions(start_nm: i64, end_nm: i64, step_nm: i64) -> Result<Vec<i64>, I
 }
 
 /// Refuses a position list the axis cannot run, from the capabilities it
-/// reports. An unreported capability skips its check. Prerun points are
-/// checked unless the axis compensates backlash itself.
-pub fn validate(
-    targets: &[i64],
-    caps: &AxisCapabilities,
-    prerun_nm: u64,
-) -> Result<(), InvalidRun> {
-    let (Some(&first), Some(&last)) = (targets.first(), targets.last()) else {
+/// reports. An unreported capability skips its check. The backlash run-up is
+/// not checked: a run shortens it to the travel.
+pub fn validate(targets: &[i64], caps: &AxisCapabilities) -> Result<(), InvalidRun> {
+    if targets.is_empty() {
         return Err(InvalidRun::NoTargets);
-    };
+    }
     if let Some(min_step_nm) = caps.min_step_nm {
         for pair in targets.windows(2) {
             let step_nm = pair[0].abs_diff(pair[1]);
@@ -167,20 +154,6 @@ pub fn validate(
                 lo_nm,
                 hi_nm,
             });
-        }
-        if caps.backlash_nm.is_none() {
-            let dir = direction(first, last);
-            if let Some(position_nm) = targets
-                .iter()
-                .map(|&t| prerun_point(t, dir, prerun_nm))
-                .find(|&p| outside(p))
-            {
-                return Err(InvalidRun::PrerunOutOfTravel {
-                    position_nm,
-                    lo_nm,
-                    hi_nm,
-                });
-            }
         }
     }
     Ok(())
@@ -493,7 +466,7 @@ pub fn run(
     mut on_event: impl FnMut(Event),
 ) -> Result<Summary, SequenceError> {
     let caps = rig.axis.capabilities();
-    validate(targets, &caps, settings.prerun_nm)?;
+    validate(targets, &caps)?;
     std::fs::create_dir_all(out_dir).map_err(|source| SequenceError::Io {
         path: out_dir.to_path_buf(),
         source,
@@ -536,7 +509,7 @@ pub fn reshoot(
     mut on_event: impl FnMut(Event),
 ) -> Result<usize, SequenceError> {
     let caps = rig.axis.capabilities();
-    validate(pass_targets, &caps, settings.prerun_nm)?;
+    validate(pass_targets, &caps)?;
     let log_path = out_dir.join(CAPTURE_LOG);
     let (mut log, _) = open_log(&log_path, targets, true)?;
     let dir = direction(targets[0], targets[targets.len() - 1]);
@@ -566,6 +539,44 @@ fn device(
     } else {
         SequenceError::Device { during, source }
     }
+}
+
+/// How long a move may run under a halt before its axis is stopped again.
+const HALT_POLL: Duration = Duration::from_millis(100);
+
+/// Moves `axis` to `target_nm` unless `halted` reads true. Whoever raises the
+/// halt also stops the axis, but a stop that reaches an axis before the move
+/// command does is lost, so a move that goes on under a halt is stopped again.
+pub(crate) fn move_unless_halted(
+    axis: &dyn Axis,
+    target_nm: i64,
+    halted: impl Fn() -> bool,
+) -> Result<(), CaptureError> {
+    if halted() {
+        return Err(CaptureError::new(
+            ErrorKind::Stopped,
+            "the move was stopped",
+        ));
+    }
+    thread::scope(|scope| {
+        let (done, finished) = mpsc::channel::<()>();
+        let moving = scope.spawn(move || {
+            // Dropped when the move ends, which wakes the loop below.
+            let _done = done;
+            axis.move_to(target_nm)
+        });
+        let mut seen = false;
+        while finished.recv_timeout(HALT_POLL) == Err(RecvTimeoutError::Timeout) {
+            // The first stop gets one poll to end the move.
+            if halted() && std::mem::replace(&mut seen, true) {
+                // A refused stop leaves the move to end by itself.
+                let _ = axis.stop();
+            }
+        }
+        moving
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 /// How often a frame source is asked for refused files while a shot waits.
@@ -670,13 +681,20 @@ fn shot_loop(
         let against =
             at.is_some_and(|p| (i128::from(target) - i128::from(p)) * i128::from(dir) < 0);
         if caps.backlash_nm.is_none() && settings.prerun_nm > 0 && (forced || against) {
-            rig.axis
-                .move_to(prerun_point(target, dir, settings.prerun_nm))
-                .map_err(|e| device("axis move", e, &done, total))?;
+            let mut back = prerun_point(target, dir, settings.prerun_nm);
+            // As long a run-up as the travel leaves room for.
+            if let Some((lo, hi)) = caps.travel_nm {
+                back = back.clamp(lo, hi);
+            }
+            match move_unless_halted(rig.axis.as_ref(), back, || control.is_stopped()) {
+                // A rail that reports no travel refuses a run-up past its stop
+                // only here: the run goes straight to the start.
+                Err(e) if e.kind == ErrorKind::OutOfTravel => {}
+                moved => moved.map_err(|e| device("axis move", e, &done, total))?,
+            }
         }
         forced = false;
-        rig.axis
-            .move_to(target)
+        move_unless_halted(rig.axis.as_ref(), target, || control.is_stopped())
             .map_err(|e| device("axis move", e, &done, total))?;
         at = Some(target);
         let mut ready = Instant::now() + settings.settle;

@@ -425,9 +425,11 @@ fn is_local_event_seam(path: &std::path::Path, handler: &str) -> bool {
             | (Some("storage_tab.slint"), "changed working-reset")
             | (Some("ff_size_field.slint"), "option-selected(picked)")
             | (Some("ff_text_field.slint"), "accepted")
+            | (Some("ff_text_field.slint"), "capture-key-released(event)")
+            | (Some("ff_text_field.slint"), "pointer-event(event)")
             | (Some("ff_text_field.slint"), "changed has-focus")
             | (Some("app.slint"), "bell-activated")
-            | (Some("app.slint"), "changed dialog-open")
+            | (Some("app.slint"), "changed dialogs-open")
             | (Some("app.slint"), "changed notification-center-open")
             | (Some("app.slint"), "changed calculator-open")
             | (Some("app.slint"), "changed function-search-open")
@@ -694,10 +696,8 @@ fn editor_mode_enters_on_a_fused_tab() {
     assert!(controller.editor_enabled(), "a held checkpoint is editable");
     assert!(controller.set_mode(ShellMode::Editor));
     assert_eq!(controller.mode(), ShellMode::Editor);
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec![ShellEvent::ModeChanged(ShellMode::Editor)]
-    );
+    // Entering also asks for source previews, whose worker may report first.
+    assert_eq!(take_mode_changes(&events), vec![ShellMode::Editor]);
 
     assert!(controller.set_mode(ShellMode::Stacking));
     let project_path = save_to_proposed(&mut controller);
@@ -7048,6 +7048,62 @@ fn held_alt_shows_the_pipette_cursor() {
     assert_eq!(hover(&mut c, ALT), held);
 }
 
+/// The `Alt` key alone shows the pipette over a pixel whose source cannot be
+/// read yet or at all: the cursor takes the selected source's colour.
+#[test]
+fn alt_cursor_does_not_wait_for_the_source_under_the_pointer() {
+    const ALT_KEY: &str = "\u{12}";
+    let rest_at = |c: &mut AppController, (x, y): (u32, u32)| {
+        let (sx, sy) = at(x as f32, y as f32);
+        c.pointer(PointerKind::Move, Button::Left, sx, sy, NO_MODS);
+    };
+
+    // A Lighten stroke under the pointer, the overlay off: the readers that
+    // replay it are not open.
+    let (mut c, case) = lighten_case("alt_cursor_readers_closed", 1.0);
+    let frames = c.frame_count().unwrap();
+    c.set_overlay_on(false);
+    let selected = frame_other_than(&[case.stroke_source, case.acts.1]);
+    c.select_frame(selected);
+    rest_at(&mut c, case.acts.0);
+    assert!(!c.brush_cursor_view().unwrap().picking);
+    c.key(true, ALT_KEY, NO_MODS);
+    let held = c.brush_cursor_view().unwrap();
+    assert!(held.picking, "the key alone shows the pipette");
+    assert_eq!(
+        held.pick_color,
+        job::source_color(selected as u16, frames),
+        "readers not open: the selected source's colour"
+    );
+    c.key(false, ALT_KEY, NO_MODS);
+    assert!(!c.brush_cursor_view().unwrap().picking, "the release");
+
+    // The readers fail to open: the composite they read is gone.
+    let (mut c, _root) = open_editor("alt_cursor_unreadable");
+    let zmap = c.held_checkpoints().last().unwrap().zmap.clone();
+    let stored = read_whole_zmap(&zmap);
+    let lighten_at = (40, 40);
+    c.set_overlay_on(true);
+    common::paint(&mut c, dab(1, lighten_at, 5.0, BrushMode::Lighten, 1.0));
+    common::settle_region_renders(&mut c);
+    let composite = c.materialize_active_tab_planes().unwrap().0;
+    fs::remove_file(composite).unwrap();
+    c.ensure_origin_readers();
+    settle_origin_readers(&mut c);
+    let frames = c.frame_count().unwrap();
+    let selected = frame_other_than(&[1, stored[map_index(lighten_at)]]);
+    c.select_frame(selected);
+    rest_at(&mut c, lighten_at);
+    c.key(true, ALT_KEY, NO_MODS);
+    let held = c.brush_cursor_view().unwrap();
+    assert!(held.picking, "an unreadable source still shows the pipette");
+    assert_eq!(
+        held.pick_color,
+        job::source_color(selected as u16, frames),
+        "unreadable source: the selected source's colour"
+    );
+}
+
 // ---------------------------------------------------------------------
 // The mirrored cursor: one source point projected into each pane.
 // ---------------------------------------------------------------------
@@ -10577,6 +10633,135 @@ fn live_stroke_on_the_device_matches_saved_and_export_on_mantis_512() {
     live_view_matches_saved_and_export("live_equals_saved_512_device", Some(shared));
 }
 
+/// A frame stroke of size 300 across the middle of `mantis-512`, large
+/// enough that its region blends on the attached device.
+#[cfg(feature = "gpu-tests")]
+fn large_stroke(c: &mut AppController, map: Rect, frame: usize, dx: f32) -> usize {
+    let (cx, cy) = (map.width as f32 / 2.0, map.height as f32 / 2.0);
+    set_size(c, 300.0);
+    set_brush_through_flyout(c, "softness", 50.0);
+    set_look(c, BrushMode::Normal, 85);
+    c.select_frame(frame);
+    let path = along(
+        &[
+            (cx - 30.0 + dx, cy - 20.0),
+            (cx + 30.0 + dx, cy + 10.0),
+            (cx + 5.0 + dx, cy + 35.0),
+            (cx - 25.0 + dx, cy + 5.0),
+        ],
+        40.0,
+    );
+    c.take_rendered_regions();
+    let mut largest = 0usize;
+    press(c, at_512(map, path[0]));
+    for &point in &path[1..] {
+        let (sx, sy) = at_512(map, point);
+        c.pointer_moved(sx, sy);
+        c.flush_live_stroke();
+        common::settle_region_renders(c);
+        for r in c.take_rendered_regions() {
+            largest = largest.max(r.width as usize * r.height as usize * 3);
+        }
+    }
+    release(c, at_512(map, path[path.len() - 1]));
+    common::settle_region_renders(c);
+    largest
+}
+
+/// A second device-sized stroke whose every blend upload is refused: both
+/// strokes stay listed and the project saves, and the displayed samples equal
+/// the saved render, since the refused blend is redone on the host. Its own
+/// child process, since the refusal is process-wide.
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn retouch_strokes_after_out_of_memory() {
+    if common::ran_in_child("controller::retouch_strokes_after_out_of_memory") {
+        return;
+    }
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    let (mut c, _root) = open_mantis512_editor("retouch_strokes_after_oom");
+    attach_blend_device(&mut c, Some(shared));
+    let map = map_rect(&c);
+    let first = large_stroke(&mut c, map, 1, 0.0);
+    assert!(
+        first >= job::DEVICE_BLEND_MIN_SAMPLES,
+        "the first stroke blends on the device"
+    );
+
+    focusforge_gpu::harness::refuse_uploads(Some(0));
+    let second = large_stroke(&mut c, map, 2, 25.0);
+    focusforge_gpu::harness::refuse_uploads(None);
+    assert!(
+        second >= job::DEVICE_BLEND_MIN_SAMPLES,
+        "the refused stroke blends on the device"
+    );
+
+    let listed = ops(&c).len();
+    let shown = displayed_whole(&mut c);
+    let path = save_to_proposed(&mut c);
+    let differs = shown != saved_render(&path);
+    c.poll_rig();
+    c.poll_rig();
+    let notices = memory_notices(&c);
+    println!(
+        "outcome: gui-retouch-refused-upload listed={listed} saved=yes displayed-differs-from-saved={differs} memory-notices={notices}"
+    );
+    assert_eq!((listed, differs, notices), (2, false, 1));
+}
+
+/// How many notifications carry the graphics-memory notice for the editor.
+#[cfg(feature = "gpu-tests")]
+fn memory_notices(c: &AppController) -> usize {
+    c.notifications()
+        .iter()
+        .filter(|n| n.message == Text::new(TextKey::GraphicsOutOfMemory))
+        .count()
+}
+
+/// One refused display render per episode raises one Warning, and a refusal
+/// after a successful render raises another. Its own child process, since the
+/// refusal is process-wide.
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn memory_notice_once_per_refusal() {
+    use focusforge_gpu::display::{DisplayRenderer, DisplayTexture};
+
+    if common::ran_in_child("controller::memory_notice_once_per_refusal") {
+        return;
+    }
+    let Some(shared) = shared_device_or_skip() else {
+        return;
+    };
+    let mut c = AppController::new();
+    let mut renderer = DisplayRenderer::new(shared.device());
+    let target = DisplayTexture::new(shared.device(), 64, 48);
+    let src: Vec<u16> = (0..64 * 48 * 3).map(|i| (i * 37 % 60_000) as u16).collect();
+    let mut render = || renderer.render(shared.device(), shared.queue(), &target, &src, 3, 0);
+
+    focusforge_gpu::harness::refuse_uploads(Some(0));
+    assert!(render().is_err(), "the first render is refused");
+    c.poll_rig();
+    let first = memory_notices(&c);
+    assert!(render().is_err(), "the second render is refused");
+    c.poll_rig();
+    let second = memory_notices(&c);
+    focusforge_gpu::harness::refuse_uploads(None);
+    render().expect("a render succeeds once uploads are accepted");
+    focusforge_gpu::harness::refuse_uploads(Some(0));
+    assert!(render().is_err(), "a render after the success is refused");
+    c.poll_rig();
+    let third = memory_notices(&c);
+    focusforge_gpu::harness::refuse_uploads(None);
+
+    println!("outcome: gui-memory-notice first={first} second={second} third={third}");
+    assert_eq!((first, second, third), (1, 1, 2));
+    let notice = &c.notifications()[0];
+    assert_eq!(notice.kind, focusforge_gui::notifications::Kind::Warning);
+    assert_eq!(notice.title, Text::new(TextKey::PreviewNotUpdated));
+}
+
 #[cfg(feature = "gpu-tests")]
 use slint::wgpu_30::wgpu;
 
@@ -12524,6 +12709,9 @@ fn strokes_on_a_reopened_project_show_the_saved_render() {
 
 #[test]
 fn performance_readout_does_not_probe() {
+    if common::ran_in_child("controller::performance_readout_does_not_probe") {
+        return;
+    }
     let controller = AppController::new();
     let view = controller.performance_view();
     assert!(
@@ -12555,6 +12743,9 @@ fn assert_budget_default(row: &performance_settings::CapField) {
 
 #[test]
 fn performance_vram_cap_pending_note() {
+    if common::ran_in_child("controller::performance_vram_cap_pending_note") {
+        return;
+    }
     use focusforge_core::algorithm::AlignAlgorithm;
 
     let config = tempfile::tempdir().unwrap();
@@ -12739,6 +12930,9 @@ fn host_cap_over_the_maximum_shows_the_limit_and_stores_no_cap() {
 
 #[test]
 fn vram_cap_row_mirrors_the_host_row() {
+    if common::ran_in_child("controller::vram_cap_row_mirrors_the_host_row") {
+        return;
+    }
     use performance_settings::CapUnit;
 
     let mut controller = scratch_controller("vram_cap_row");

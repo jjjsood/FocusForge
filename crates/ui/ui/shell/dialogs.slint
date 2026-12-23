@@ -429,6 +429,7 @@ export component FFExportDialog inherits FFModalPanel {
     clip-panel: true;
     tone-rule: Shell.export-stage == "refused" ? "warning" : "none";
     show-close: true;
+    close-focusable: true;
     close-dimmed: Shell.export-stage == "writing";
     close-requested => { Shell.export-cancelled(); }
 

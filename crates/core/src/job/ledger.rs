@@ -479,6 +479,14 @@ impl ResumeStore {
                 candidate.stack_params,
                 record.stack_params
             );
+            // Before `backend`: a record that differs in both was written by
+            // another correction, and that is what the refusal has to name.
+            check_identity!(
+                candidate.composite_output,
+                "range_projection_revision",
+                candidate.range_projection_revision,
+                record.range_projection_revision
+            );
             check_identity!(
                 candidate.composite_output,
                 "backend",
@@ -590,6 +598,7 @@ impl TileConsumer for TimingConsumer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuse::range_projection;
     use crate::io::RawPrecision;
     use crate::job::fingerprint::StackFingerprint;
     use crate::job::record::AlignIdentity;
@@ -619,6 +628,7 @@ mod tests {
             crop: None,
             equalization: None,
             defects: None,
+            range_projection_revision: None,
             raw_precision: RawPrecision::F16,
             composite_output: output,
             zmap_output: None,
@@ -828,6 +838,75 @@ mod tests {
                 assert!(matches!(store.find(&record).unwrap(), Resumable::Ledger(_)));
                 let _ = fs::remove_dir_all(&scratch);
             }
+        }
+    }
+
+    #[test]
+    fn resume_refuses_another_range_projection_revision() {
+        let projecting = |on: bool| {
+            let mut values = crate::params::ParamValues::new();
+            values.insert(
+                "range-projection".to_string(),
+                crate::params::ParamValue::Bool(on),
+            );
+            values
+        };
+        assert_eq!(range_projection::revision(&projecting(false)), None);
+        assert_eq!(
+            range_projection::revision(&crate::params::ParamValues::new()),
+            None
+        );
+        let current = range_projection::revision(&projecting(true))
+            .expect("a revision with range projection on");
+
+        for (begun, backend) in [
+            (None, "cpu"),
+            (None, "gpu:some-adapter"),
+            (Some(current + 1), "cpu"),
+        ] {
+            let scratch = tmp_dir("changed-revision");
+            let store = ResumeStore::open(&scratch).unwrap();
+            let mut record = sample_record(&scratch, "out.tif");
+            record.stack_params = projecting(true);
+            record.backend = backend.to_string();
+            record.range_projection_revision = begun;
+            let ledger = store.begin(&record).unwrap();
+            ledger.record_unit(0).unwrap();
+            drop(ledger);
+
+            let mut now = record.clone();
+            now.backend = "cpu".to_string();
+            now.range_projection_revision = Some(current);
+            match store.find(&now).unwrap() {
+                Resumable::Mismatch(mismatch) => {
+                    let text = mismatch.to_string();
+                    assert!(
+                        text.contains("range_projection_revision changed"),
+                        "{begun:?} on {backend}: {text}"
+                    );
+                }
+                other => panic!("{begun:?} on {backend}: expected a mismatch, got {other:?}"),
+            }
+            let _ = fs::remove_dir_all(&scratch);
+        }
+
+        // The same revision resumes; with range projection off the record is
+        // written without the field and resumes.
+        for on in [true, false] {
+            let scratch = tmp_dir("same-revision");
+            let store = ResumeStore::open(&scratch).unwrap();
+            let mut record = sample_record(&scratch, "out.tif");
+            record.stack_params = projecting(on);
+            record.range_projection_revision = range_projection::revision(&record.stack_params);
+            let ledger = store.begin(&record).unwrap();
+            let json = fs::read_to_string(ledger.dir().join("job.json")).unwrap();
+            assert_eq!(json.contains("range_projection_revision"), on, "{json}");
+            drop(ledger);
+            assert!(
+                matches!(store.find(&record).unwrap(), Resumable::Ledger(_)),
+                "range projection {on}"
+            );
+            let _ = fs::remove_dir_all(&scratch);
         }
     }
 

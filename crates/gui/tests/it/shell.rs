@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use common::{label, type_into};
 use focusforge_gui::texts::{Text, TextKey, english, render};
+use focusforge_gui::viewport::PaneRect;
 use focusforge_gui::{AppController, AppWindow, StorageFolder};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::ComponentHandle;
@@ -438,6 +439,18 @@ fn zoom_readout_shows_a_dash_without_a_project() {
     assert_eq!(readout.accessible_label().as_deref(), Some("—"));
 }
 
+/// The readout keeps the same room for every value, so the zoom pill does
+/// not jump while zooming.
+#[test]
+fn zoom_pill_keeps_its_width_for_every_readout() {
+    let app = app_at(1440, 900);
+    let widths = ["2%", "39.1%", "100%", "999%"].map(|readout| {
+        app.global::<Shell>().set_zoom_readout(readout.into());
+        rect(&app, "FFZoomCluster::zoom-group").2
+    });
+    assert_eq!(widths, [widths[0]; 4]);
+}
+
 /// The maximise glyph must look different maximised than not.
 /// `ElementQuery` cannot read an `Image` element's `source` back, so this
 /// asserts the same `window-maximized`
@@ -861,7 +874,7 @@ fn settings_nav_rail_lists_only_live_sections() {
                 "Performance",
                 "Appearance",
                 "Storage",
-                "Shortcuts",
+                "Input",
                 "Diagnostics",
                 "About"
             ],
@@ -1144,9 +1157,8 @@ fn settings_modal_reads_the_header_and_inset_tokens() {
 }
 
 /// Every section's content host sits right of the rail and under the close
-/// button's row, and its first section starts at the content inset. The Input map
-/// opens on its source line instead, and each of its area blocks keeps
-/// the inset column.
+/// button's row, and its first section starts at the content inset. Each of the
+/// Input tab's blocks keeps the inset column.
 #[test]
 fn settings_tabs_keep_their_content_inset() {
     for (width, height) in [(1440u32, 900u32), (1100, 700)] {
@@ -1162,7 +1174,7 @@ fn settings_tabs_keep_their_content_inset() {
                 "FFSettingsModal::content",
                 (px + 200.0, py + 30.0, 500.0, 490.0),
             );
-            let first = if slug == "input-map" {
+            if slug == "input-map" {
                 let tab = input_map_tab(&app);
                 let groups =
                     by_position(tab.query_descendants().match_type_name("FFSettingsSection"));
@@ -1174,20 +1186,15 @@ fn settings_tabs_keep_their_content_inset() {
                         "input-map at {width}x{height}: group section at x {x}, width {w}, expected {expected:?}"
                     );
                 }
-                by_position(tab.query_descendants().match_type_name("FFStatusText"))
-                    .into_iter()
-                    .next()
-                    .expect("input-map: no source line")
-            } else {
-                by_position(
-                    ElementQuery::from_root(&app)
-                        .match_descendants()
-                        .match_type_name("FFSettingsSection"),
-                )
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| panic!("{slug}: no FFSettingsSection"))
-            };
+            }
+            let first = by_position(
+                ElementQuery::from_root(&app)
+                    .match_descendants()
+                    .match_type_name("FFSettingsSection"),
+            )
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("{slug}: no FFSettingsSection"));
             let (pos, size) = (first.absolute_position(), first.size());
             let got = (pos.x, pos.y, size.width);
             assert!(
@@ -1229,7 +1236,7 @@ fn settings_group_titles_are_sentence_case() {
         ("storage", &["Locations", "Cache"]),
         // The tab draws only the blocks in view; the rest are the
         // controller's, checked below.
-        ("input-map", &["General"]),
+        ("input-map", &["Trackpad", "Shortcuts", "General"]),
         ("diagnostics", &["Diagnostics"]),
         ("about", &["FocusForge", "Updates", "Notice"]),
     ];
@@ -1621,7 +1628,9 @@ fn input_map_lines(app: &AppWindow, tab: &ElementHandle) -> Vec<MapLine> {
 /// The lines the tab should draw for `controller`: each area's heading over
 /// its rows.
 fn expected_input_map_lines(app: &AppWindow, controller: &AppController) -> Vec<MapLine> {
-    let mut lines = Vec::new();
+    let mut lines = ["Trackpad", "Shortcuts"]
+        .map(|heading| MapLine::Heading(heading.to_string()))
+        .to_vec();
     for area in controller.shortcut_areas() {
         lines.push(MapLine::Heading(render(app, &Text::new(area.heading))));
         lines.extend(area.rows.into_iter().map(|row| MapLine::Row {
@@ -3975,6 +3984,9 @@ fn performance_texts(tab: &ElementHandle) -> Vec<String> {
 /// whichever way the stored settings are.
 #[test]
 fn performance_tab_shows_the_controller_view() {
+    if common::ran_in_child("shell::performance_tab_shows_the_controller_view") {
+        return;
+    }
     let mut on = AppController::new();
     on.set_gpu_fusion(true);
     let mut capped = AppController::new();
@@ -4767,6 +4779,9 @@ fn press_key(app: &AppWindow, key: slint::platform::Key) {
 /// pressing Enter commits once each, and picking a unit reports it.
 #[test]
 fn performance_controls_report_to_their_callbacks() {
+    if common::ran_in_child("shell::performance_controls_report_to_their_callbacks") {
+        return;
+    }
     use slint::platform::{Key, PointerEventButton, WindowEvent};
 
     let controller = AppController::new();
@@ -6391,6 +6406,103 @@ fn drag_track(rig: &BarRig, from: slint::LogicalPosition, to: slint::LogicalPosi
             position: to,
             button,
         },
+    );
+}
+
+/// Dispatches `event` and runs the queued property changes, with no push: only
+/// what the window's own callbacks repaint shows.
+fn dispatch_only(rig: &BarRig, event: slint::platform::WindowEvent) {
+    rig.app.window().dispatch_event(event);
+    slint::platform::update_timers_and_animations();
+}
+
+/// A lone `Alt` press or release, as the window delivers it.
+fn alt_event(pressed: bool) -> slint::platform::WindowEvent {
+    let text: slint::SharedString = "\u{12}".into();
+    if pressed {
+        slint::platform::WindowEvent::KeyPressed { text }
+    } else {
+        slint::platform::WindowEvent::KeyReleased { text }
+    }
+}
+
+/// The `Alt` key alone swaps the brush ring for the pipette over either pane
+/// and back, with the pointer still and nothing but the key callbacks'
+/// repaints pushing the cursor; auto-repeat changes nothing.
+#[test]
+fn alt_key_switches_the_cursor_without_a_pointer_move() {
+    use slint::platform::WindowEvent;
+    let (rig, right) = canvas_rig(common::editor_controller("alt_key_cursor"), 1440);
+    let (x, y, w, h) = rect(&rig.app, "FFCanvas::pane-left");
+    let left = slint::LogicalPosition::new(x + w * 0.5, y + h * 0.5);
+    let picking = || rig.app.global::<Shell>().get_cursor_picking();
+    for (pane, position) in [("right", right), ("left", left)] {
+        dispatch_and_push(&rig, WindowEvent::PointerMoved { position });
+        assert!(!picking(), "{pane}: the brush ring before Alt");
+        dispatch_only(&rig, alt_event(true));
+        assert!(picking(), "{pane}: Alt down shows the pipette");
+        for _ in 0..2 {
+            dispatch_only(&rig, alt_event(true));
+            assert!(picking(), "{pane}: auto-repeat keeps the pipette");
+        }
+        dispatch_only(&rig, alt_event(false));
+        assert!(!picking(), "{pane}: Alt up shows the brush ring");
+    }
+}
+
+/// The same key pair delivered to the detached pane's window reaches the main
+/// window's cursor.
+#[test]
+fn alt_key_switches_the_cursor_in_the_detached_pane() {
+    use slint::platform::WindowEvent;
+    let (rig, right) = canvas_rig(common::editor_controller("alt_key_detached"), 1440);
+    dispatch_and_push(&rig, WindowEvent::PointerMoved { position: right });
+    rig.app
+        .global::<Shell>()
+        .invoke_composite_undock_requested();
+    slint::platform::update_timers_and_animations();
+    let detached = focusforge_gui::bridge::comparison_window().expect("the pane is detached");
+    let picking = || rig.app.global::<Shell>().get_cursor_picking();
+    let send = |event| {
+        detached.window().dispatch_event(event);
+        slint::platform::update_timers_and_animations();
+    };
+    assert!(!picking());
+    send(alt_event(true));
+    assert!(picking(), "Alt down in the detached pane");
+    send(alt_event(false));
+    assert!(!picking(), "Alt up in the detached pane");
+}
+
+/// A focus change while `Alt` is held, and a release that arrives under a
+/// dialog, leave the brush cursor, not a latched pipette.
+#[test]
+fn focus_loss_and_a_dialog_do_not_latch_alt() {
+    use slint::platform::WindowEvent;
+    let (rig, right) = canvas_rig(common::editor_controller("alt_latch"), 1440);
+    dispatch_and_push(&rig, WindowEvent::PointerMoved { position: right });
+    let picking = || rig.app.global::<Shell>().get_cursor_picking();
+
+    dispatch_only(&rig, alt_event(true));
+    assert!(picking());
+    rig.app.global::<Shell>().invoke_canvas_focus_changed();
+    assert!(!picking(), "focus loss repaints the brush ring");
+    rig.app.global::<Shell>().invoke_canvas_focus_changed();
+    assert!(!picking(), "coming back leaves the pipette off");
+
+    dispatch_only(&rig, alt_event(true));
+    assert!(picking());
+    rig.controller.lock().unwrap().open_settings();
+    dispatch_only(&rig, alt_event(false));
+    rig.controller.lock().unwrap().close_settings();
+    assert!(
+        !rig.controller
+            .lock()
+            .unwrap()
+            .brush_cursor_view()
+            .expect("the dialog is closed")
+            .picking,
+        "the release under the dialog was not lost"
     );
 }
 
@@ -9402,29 +9514,87 @@ mod focus_ring {
         }
     }
 
-    // tier: synthetic; layer: GUI view
-    #[test]
-    fn a_clicked_field_keeps_its_ring() {
-        let rig = settings_escape::rig();
-        rig.open_settings(SettingsSection::Performance);
-        focusforge_gui::bridge::push_performance_view(&rig.app, &rig.controller);
-        assert_eq!(rings(&rig.app), 0);
-        let number = performance_cap_inputs(&performance_tab(&rig.app)).remove(0);
-        click(&number);
-        assert_eq!(rings(&rig.app), 1, "a clicked number field");
-
-        rig.open_settings(SettingsSection::Diagnostics);
-        assert_eq!(rings(&rig.app), 0);
-        let text = ElementQuery::from_root(&rig.app)
-            .match_id("FFDiagnosticsPanel::dest-field")
+    /// The text field inside the element `id`.
+    fn text_field(app: &AppWindow, id: &str) -> ElementHandle {
+        ElementQuery::from_root(app)
+            .match_id(id)
             .find_first()
-            .expect("the Save to field")
+            .unwrap_or_else(|| panic!("no {id}"))
+            .query_descendants()
+            .match_type_name("FFTextField")
+            .find_first()
+            .unwrap_or_else(|| panic!("no text field in {id}"))
+    }
+
+    fn typed(field: &ElementHandle) -> String {
+        field
             .query_descendants()
             .match_id("FFTextField::input")
             .find_first()
-            .expect("its text input");
-        click(&text);
-        assert_eq!(rings(&rig.app), 1, "a clicked text field");
+            .expect("its text input")
+            .accessible_value()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Clicks `field` and types `key`: the field has the cursor and nothing
+    /// draws an outline.
+    fn click_and_type(app: &AppWindow, field: &dyn Fn() -> ElementHandle, key: &str) {
+        let before = typed(&field());
+        click(&field());
+        assert_eq!(rings(app), 0, "clicked, showing {before:?}");
+        common::type_into(app, key);
+        let after = typed(&field());
+        assert_eq!(after.len(), before.len() + 1, "{before:?} -> {after:?}");
+        assert!(after.contains(key), "{after:?}");
+        assert_eq!(rings(app), 0, "typing into {after:?}");
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn a_click_into_a_text_field_draws_no_focus_outline() {
+        let rig = settings_escape::rig();
+        rig.open_settings(SettingsSection::Performance);
+        click_and_type(
+            &rig.app,
+            &|| text_field(&rig.app, "FFPerformanceTab::host-size"),
+            "5",
+        );
+
+        for (section, id) in [
+            (
+                SettingsSection::Diagnostics,
+                "FFDiagnosticsPanel::dest-field",
+            ),
+            (SettingsSection::Storage, "FFStorageTab::log-folder"),
+        ] {
+            rig.open_settings(section);
+            click_and_type(&rig.app, &|| text_field(&rig.app, id), "x");
+        }
+
+        let config = tempfile::tempdir().expect("temporary folder");
+        let live = common::headless(AppController::with_capture_config_dir(Some(
+            config.path().to_path_buf(),
+        )));
+        live.controller.lock().unwrap().take_live_stack();
+        live.pump();
+        live.app
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+        live.app
+            .global::<Shell>()
+            .invoke_rig_new_profile_requested();
+        live.pump();
+        common::settle_slide();
+        // The name is the overlay's topmost text field.
+        let name = || {
+            let overlay = ElementQuery::from_root(&live.app)
+                .match_id("AppWindow::rig-overlay")
+                .find_first()
+                .expect("the rig settings");
+            by_position(overlay.query_descendants().match_type_name("FFTextField")).remove(0)
+        };
+        click_and_type(&live.app, &name, "x");
 
         rig.open_settings(SettingsSection::Appearance);
         assert_eq!(rings(&rig.app), 0);
@@ -9440,6 +9610,75 @@ mod focus_ring {
             ringed(&selector(&rig.app, "Show images as")),
             "and while open"
         );
+    }
+
+    // tier: synthetic; layer: GUI view
+    #[test]
+    fn tab_into_a_text_field_draws_the_focus_outline() {
+        use slint::platform::WindowEvent;
+
+        let rig = settings_escape::rig();
+        let send = |event: WindowEvent| {
+            rig.app.window().dispatch_event(event);
+            slint::platform::update_timers_and_animations();
+        };
+        let press = |key: Key| {
+            press_key(&rig.app, key);
+            slint::platform::update_timers_and_animations();
+        };
+        let reactivate = || {
+            send(WindowEvent::WindowActiveChanged(false));
+            send(WindowEvent::WindowActiveChanged(true));
+        };
+        rig.open_settings(SettingsSection::Storage);
+        let field = || text_field(&rig.app, "FFStorageTab::log-folder");
+        let (at, size) = (field().absolute_position(), field().size());
+        move_pointer(
+            &rig.app,
+            slint::LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0),
+        );
+        assert_eq!(rings(&rig.app), 0);
+        tab_to(&rig.app, &field);
+        assert_eq!(rings(&rig.app), 1, "with the pointer resting on it");
+
+        press(Key::Backtab);
+        assert!(!ringed(&field()), "one press leaves the field");
+        assert_eq!(rings(&rig.app), 1, "and reaches the stop before it");
+        let tab: slint::SharedString = Key::Tab.into();
+        send(WindowEvent::KeyPressed { text: tab.clone() });
+        assert!(!ringed(&field()), "not yet while Tab is held");
+        send(WindowEvent::KeyReleased { text: tab });
+        assert!(ringed(&field()), "from the release");
+
+        reactivate();
+        assert!(!ringed(&field()), "focus without a Tab");
+        press(Key::Backtab);
+        press(Key::Tab);
+        assert!(ringed(&field()));
+
+        let before = typed(&field());
+        click(&field());
+        assert_eq!(rings(&rig.app), 0, "a click into the ringed field");
+        common::type_into(&rig.app, "x");
+        // One more character, not a replaced selection: the click placed the
+        // cursor.
+        assert_eq!(typed(&field()).len(), before.len() + 1);
+        reactivate();
+        assert_eq!(rings(&rig.app), 0, "a clicked field, reactivated");
+
+        rig.open_settings(SettingsSection::Diagnostics);
+        let dest = || text_field(&rig.app, "FFDiagnosticsPanel::dest-field");
+        rig.app.global::<Shell>().set_diagnostics_busy(true);
+        let before = typed(&dest());
+        click(&dest());
+        common::type_into(&rig.app, "x");
+        assert_eq!(typed(&dest()), before, "a disabled field takes no click");
+        for _ in 0..60 {
+            press(Key::Tab);
+            assert!(!ringed(&dest()), "a disabled field takes no Tab");
+        }
+        rig.app.global::<Shell>().set_diagnostics_busy(false);
+        tab_to(&rig.app, &dest);
     }
 
     // tier: mantis-64; layer: GUI view
@@ -13666,19 +13905,24 @@ mod keyboard_reach {
         }
     }
 
-    /// Tab and Shift+Tab under an `FFDialog` draw no ring, and Return and
-    /// Space change nothing behind it.
-    fn canvas_holds(window: &common::Headless, open: &dyn Fn() -> bool, case: &str) {
+    /// Tab and Shift+Tab under the dialog `modal` ring only its own controls,
+    /// and Return and Space on a stop without a ring change nothing.
+    fn dialog_holds(window: &common::Headless, open: &dyn Fn() -> bool, modal: &str, case: &str) {
         let before = outside(window);
+        let panel = panel_of(&window.app, modal);
         for walk in [Key::Tab, Key::Backtab] {
+            let mut ringed = 0;
             for at in 0..60 {
-                press(window, walk);
-                assert_eq!(rings(&window.app), [], "{case}: {at}");
-                press(window, Key::Return);
-                press(window, Key::Space);
+                if step(window, walk, panel, case).is_some() {
+                    ringed += 1;
+                } else {
+                    press(window, Key::Return);
+                    press(window, Key::Space);
+                }
                 assert!(open(), "{case}: {at}");
                 assert_eq!(outside(window), before, "{case}: {at}");
             }
+            assert!(ringed > 0, "{case}: {walk:?} never reached a control");
         }
     }
 
@@ -13733,12 +13977,13 @@ mod keyboard_reach {
         }
         assert_no_trap(&window, "after Settings");
 
-        // Dialogs: the canvas keeps the focus.
+        // Dialogs: Tab goes into them.
         shell.set_checkpoint_delete_open(true);
         slint::platform::update_timers_and_animations();
-        canvas_holds(
+        dialog_holds(
             &window,
             &|| shell.get_checkpoint_delete_open(),
+            "FFCheckpointDelete",
             "checkpoint delete",
         );
         press(&window, Key::Escape);
@@ -13752,7 +13997,12 @@ mod keyboard_reach {
         ));
         shell.set_refusal_open(true);
         slint::platform::update_timers_and_animations();
-        canvas_holds(&window, &|| shell.get_refusal_open(), "refusal");
+        dialog_holds(
+            &window,
+            &|| shell.get_refusal_open(),
+            "FFRefusalDialog",
+            "refusal",
+        );
         press(&window, Key::Escape);
         assert!(!shell.get_refusal_open());
         assert_no_trap(&window, "after the refusal");
@@ -13761,9 +14011,10 @@ mod keyboard_reach {
         open_settings(&window, SettingsSection::Storage);
         shell.set_folder_change_row("working".into());
         common::settle_slide();
-        canvas_holds(
+        dialog_holds(
             &window,
             &|| shell.get_folder_change_row() == "working",
+            "FFWorkingFolderChange",
             "working folder question",
         );
         press(&window, Key::Escape);
@@ -13779,7 +14030,8 @@ mod keyboard_reach {
         assert!(!shell.get_settings_open());
         common::settle_slide();
 
-        // The export dialog: nothing until a control is clicked.
+        // The export dialog: the slider, then Cancel, Export and the close
+        // control.
         shell.set_export_format_segments(string_model(&["TIFF", "PNG", "JPEG"]));
         shell.set_export_format_selected("JPEG".into());
         let row = |id: &str, choices: &[&str]| ExportRowView {
@@ -13803,45 +14055,46 @@ mod keyboard_reach {
         };
 
         open_export();
-        canvas_holds(&window, &|| shell.get_export_open(), "export, unclicked");
+        dialog_holds(
+            &window,
+            &|| shell.get_export_open(),
+            "FFExportDialog",
+            "export, unclicked",
+        );
         press(&window, Key::Escape);
-        assert!(!shell.get_export_open(), "Escape from the canvas");
+        assert!(!shell.get_export_open(), "Escape from a footer button");
 
         open_export();
         click_export_slider(&window);
         let panel = panel_of(app, "FFExportDialog");
         let before = outside(&window);
-        for activate in [Key::Return, Key::Space] {
-            for at in 0..60 {
-                let ring = step(&window, Key::Tab, panel, "export");
-                assert!(ring.is_some(), "export: Tab {at} left the slider");
-                press(&window, activate);
-                assert_eq!(outside(&window), before, "export: {at}");
-            }
-            for at in 0..60 {
-                // The slider is the only control: its end stop, then itself.
-                let ring = step(&window, Key::Backtab, panel, "export");
-                assert_eq!(ring.is_some(), at % 2 == 1, "export: Shift+Tab {at}");
-                press(&window, activate);
-                assert_eq!(outside(&window), before, "export: {at}");
-            }
+        for at in 0..60 {
+            let ring = step(&window, Key::Tab, panel, "export");
+            assert!(ring.is_some(), "export: Tab {at} left the controls");
         }
+        // Four stops and the end stop, which draws no ring.
+        let ringless = (0..60)
+            .filter(|_| step(&window, Key::Backtab, panel, "export").is_none())
+            .count();
+        assert_eq!(ringless, 12);
+        assert_eq!(outside(&window), before);
         assert_eq!(confirmed.get(), 0, "no key confirmed a modal");
         press(&window, Key::Escape);
         assert!(!shell.get_export_open(), "Escape from inside the panel");
         assert_no_trap(&window, "after the export dialog");
 
-        // The focused slider goes and no control is left: the panel keeps the
-        // focus on its end stop.
+        // The focused slider goes: the footer and the close control stay in
+        // the walk.
         open_export();
         click_export_slider(&window);
         shell.set_export_stage("writing".into());
         common::settle_slide();
         let panel = panel_of(app, "FFExportDialog");
         for walk in [Key::Tab, Key::Backtab] {
-            for at in 0..10 {
-                assert_eq!(step(&window, walk, panel, "export, writing"), None, "{at}");
-            }
+            let ringed = (0..10)
+                .filter(|_| step(&window, walk, panel, "export, writing").is_some())
+                .count();
+            assert!(ringed > 0, "export, writing: {walk:?}");
         }
         shell.set_export_stage("ready".into());
         common::settle_slide();
@@ -14066,4 +14319,778 @@ mod keyboard_reach {
         leaks.retain(|(_, found)| !found.is_empty());
         assert!(leaks.is_empty(), "Tab reaches: {leaks:#?}");
     }
+}
+
+/// One pinch event at `position`, after the pointer move macOS reports with
+/// each.
+fn pinch_event(
+    window: &slint::Window,
+    position: slint::LogicalPosition,
+    delta: f32,
+    phase: i_slint_core::input::TouchPhase,
+) {
+    use slint::platform::WindowEvent;
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::internal(
+        i_slint_core::input::BackendMouseEvent::PinchGesture {
+            position: i_slint_core::lengths::LogicalPoint::new(position.x, position.y),
+            delta,
+            phase,
+        },
+    ));
+    slint::platform::update_timers_and_animations();
+}
+
+/// A whole pinch of two updates by `delta` each, ended or cancelled by `end`.
+fn pinch(
+    window: &slint::Window,
+    position: slint::LogicalPosition,
+    delta: f32,
+    end: i_slint_core::input::TouchPhase,
+) {
+    use i_slint_core::input::TouchPhase;
+    pinch_event(window, position, 0.0, TouchPhase::Started);
+    for _ in 0..2 {
+        pinch_event(window, position, delta, TouchPhase::Moved);
+    }
+    pinch_event(window, position, 0.0, end);
+}
+
+/// The zoom readout as a percentage.
+fn zoom_percent(rig: &BarRig) -> f64 {
+    let readout = rig.controller.lock().unwrap().zoom_readout();
+    readout
+        .trim_end_matches('%')
+        .parse()
+        .expect("the readout is a percentage")
+}
+
+/// A pinch zooms from either pane of the editor canvas and from a comparison
+/// window holding either pane, by the gesture's cumulative factor, and the
+/// pane stays hovered through it.
+#[test]
+fn pinch_zooms_the_canvas_and_the_comparison_windows() {
+    use i_slint_core::input::TouchPhase;
+    let (rig, right) = canvas_rig(common::editor_controller("pinch_views"), 1440);
+    let (x, y, w, h) = rect(&rig.app, "FFCanvas::pane-left");
+    let left = slint::LogicalPosition::new(x + w * 0.5, y + h * 0.5);
+
+    // Out from the fit, then back in by less than the way out.
+    let check = |window: &slint::Window,
+                 position: slint::LogicalPosition,
+                 hovered: &dyn Fn() -> bool,
+                 label: &str| {
+        rig.controller.lock().unwrap().fit();
+        let fitted = zoom_percent(&rig);
+        let close = |expected: f64, step: &str| {
+            let now = zoom_percent(&rig);
+            assert!(
+                (now - expected).abs() < 0.2,
+                "{label}, {step}: {now}% instead of {expected}%"
+            );
+        };
+        pinch_event(window, position, 0.0, TouchPhase::Started);
+        assert!(hovered(), "{label}: hovered at the start");
+        for factor in [0.9, 0.81] {
+            pinch_event(window, position, -0.1, TouchPhase::Moved);
+            assert!(hovered(), "{label}: hovered during the pinch");
+            close(fitted * factor, "pinching out");
+        }
+        pinch_event(window, position, 0.0, TouchPhase::Ended);
+        assert!(hovered(), "{label}: hovered after the end");
+        close(fitted * 0.81, "the end");
+
+        pinch(window, position, 0.05, TouchPhase::Cancelled);
+        assert!(hovered(), "{label}: hovered after a cancel");
+        close(fitted * 0.81 * 1.1025, "a second pinch, cancelled");
+    };
+
+    for (label, position) in [("frame pane", left), ("composite pane", right)] {
+        let cursor = || {
+            let shell = rig.app.global::<Shell>();
+            rig.app.get_canvas_pane_hovered() && shell.get_cursor_visible()
+        };
+        check(rig.app.window(), position, &cursor, label);
+    }
+
+    for label in ["detached composite", "detached frame"] {
+        let shell = rig.app.global::<Shell>();
+        if label == "detached composite" {
+            shell.invoke_composite_undock_requested();
+        } else {
+            shell.invoke_frame_undock_requested();
+        }
+        slint::platform::update_timers_and_animations();
+        let detached = focusforge_gui::bridge::comparison_window().expect("the pane is detached");
+        detached
+            .window()
+            .set_size(slint::PhysicalSize::new(820, 600));
+        slint::platform::update_timers_and_animations();
+        let position = slint::LogicalPosition::new(
+            detached.get_pane_x() + detached.get_pane_width() * 0.5,
+            detached.get_pane_y() + detached.get_pane_height() * 0.5,
+        );
+        check(
+            detached.window(),
+            position,
+            &|| detached.get_pane_hovered(),
+            label,
+        );
+        // A pinch over the pane's own control leaves no hover behind it.
+        let button = ElementQuery::from_root(&*detached)
+            .match_id("FFPane::pane-undock")
+            .find_first()
+            .expect("the pane draws its dock-back control");
+        let (at, size) = (button.absolute_position(), button.size());
+        pinch(
+            detached.window(),
+            slint::LogicalPosition::new(at.x + size.width * 0.5, at.y + size.height * 0.5),
+            -0.05,
+            TouchPhase::Ended,
+        );
+        detached
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(100.0, 5.0),
+            });
+        slint::platform::update_timers_and_animations();
+        assert!(
+            !detached.get_pane_hovered(),
+            "{label}: hovered off the pane"
+        );
+        detached.invoke_dock_requested();
+        slint::platform::update_timers_and_animations();
+    }
+}
+
+/// A pinch over the `Images` list or a cover over the canvas, and a rotation
+/// over the image, leave the view as it is.
+#[test]
+fn pinch_off_the_image_and_rotation_change_nothing() {
+    use i_slint_core::input::{BackendMouseEvent, TouchPhase};
+    use slint::platform::{Key, WindowEvent};
+    let (rig, right) = canvas_rig(common::searchable_editor_controller("pinch_covers"), 1440);
+    let shell = rig.app.global::<Shell>();
+    let window = rig.app.window();
+    let zooms = |label: &str| {
+        rig.controller.lock().unwrap().fit();
+        let fitted = zoom_percent(&rig);
+        pinch(window, right, -0.1, TouchPhase::Ended);
+        assert!(zoom_percent(&rig) < fitted, "{label}: the image pinches");
+    };
+    let unchanged = |position: slint::LogicalPosition, label: &str| {
+        let before = zoom_percent(&rig);
+        for delta in [-0.1, 0.1] {
+            pinch(window, position, delta, TouchPhase::Ended);
+            assert_eq!(zoom_percent(&rig), before, "{label}");
+            assert!(!rig.app.get_canvas_pane_hovered(), "{label}: hovered");
+        }
+    };
+
+    zooms("before any cover");
+
+    let (x, y, w, h) = rect(&rig.app, "FFImagesPanel::list");
+    let list = slint::LogicalPosition::new(x + w * 0.5, y + h * 0.5);
+    unchanged(list, "over the Images list");
+
+    zooms("after the list");
+    shell.set_calculator_open(true);
+    common::settle_slide();
+    assert!(!rig.controller.lock().unwrap().canvas_blocked());
+    unchanged(right, "over the calculator");
+    shell.set_calculator_open(false);
+    common::settle_slide();
+
+    zooms("after the calculator");
+    open_search(&rig);
+    common::settle_slide();
+    assert!(!rig.controller.lock().unwrap().canvas_blocked());
+    unchanged(right, "over the function search");
+    tap(&rig, Key::Escape);
+    common::settle_slide();
+
+    zooms("after the function search");
+    let before = zoom_percent(&rig);
+    for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
+        window.dispatch_event(WindowEvent::PointerMoved { position: right });
+        window.dispatch_event(WindowEvent::internal(BackendMouseEvent::RotationGesture {
+            position: i_slint_core::lengths::LogicalPoint::new(right.x, right.y),
+            delta: 30.0,
+            phase,
+        }));
+        slint::platform::update_timers_and_animations();
+    }
+    assert_eq!(zoom_percent(&rig), before, "a rotation");
+}
+
+/// One trackpad gesture event over `target`'s window: the position
+/// in the window's physical pixels, the gesture's cumulative factor and how
+/// far the fingers' centre moved, in logical pixels.
+fn trackpad_event(
+    rig: &BarRig,
+    target: focusforge_gui::WindowTarget,
+    window: &slint::Window,
+    position: slint::LogicalPosition,
+    kind: focusforge_gui::input_map::PointerKind,
+    scale: f32,
+    moved: (f32, f32),
+) {
+    let factor = window.scale_factor();
+    let pinch = focusforge_gui::input_map::Pinch {
+        window: 0,
+        kind,
+        scale,
+        x: position.x * factor,
+        y: position.y * factor,
+        dx: moved.0,
+        dy: moved.1,
+    };
+    focusforge_gui::bridge::trackpad_pinched(&rig.app, target, pinch);
+    slint::platform::update_timers_and_animations();
+}
+
+/// Sets `window` to `width` by `height` logical px at `factor` device px each.
+fn set_scaled_size(window: &slint::Window, factor: f32, width: f32, height: f32) {
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+        scale_factor: factor,
+    });
+    window.set_size(slint::LogicalSize::new(width, height));
+    slint::platform::update_timers_and_animations();
+}
+
+/// An editor over two synthetic frames larger than a pane, so a zoomed view
+/// overflows it on both axes and the centre clamp leaves the anchor alone.
+fn large_editor_controller(name: &str) -> AppController {
+    let root = common::tree(&format!("{name}_frames"));
+    for frame in ["00.tif", "01.tif"] {
+        common::write_rgba8_frame(&root.join(frame), 600, 800);
+    }
+    let mut controller = common::scratch_controller(name);
+    common::open_and_settle(&mut controller, std::slice::from_ref(&root));
+    controller.set_align_algorithm("dummy-align");
+    assert!(controller.start_fuse());
+    common::settle_all(&mut controller);
+    assert!(controller.set_mode(focusforge_gui::ShellMode::Editor));
+    controller
+}
+
+/// The source point the frame pane, or the composite pane, draws `local` from
+/// its top left corner.
+fn source_point(rig: &BarRig, composite: bool, local: (f32, f32)) -> (f32, f32) {
+    let controller = rig.controller.lock().unwrap();
+    let draw = if composite {
+        controller.plane_draw()
+    } else {
+        controller.frame_draw()
+    }
+    .expect("the pane draws");
+    let scale = draw.dst.2 / draw.src.2 as f32;
+    (
+        (local.0 - draw.dst.0) / scale + draw.src.0 as f32,
+        (local.1 - draw.dst.1) / scale + draw.src.1 as f32,
+    )
+}
+
+/// Runs `check` on every view that takes a pinch, at `factor` device px per
+/// logical px: both panes of the editor canvas, then a comparison window
+/// holding either. `check` gets the window, the pane's top left corner and size
+/// in it, and whether the pane shows the composite.
+fn each_pinch_view(
+    rig: &BarRig,
+    factor: f32,
+    check: impl Fn(focusforge_gui::WindowTarget, &slint::Window, (f32, f32), (f32, f32), bool),
+) {
+    use focusforge_gui::WindowTarget;
+
+    set_scaled_size(rig.app.window(), factor, 1440.0, 900.0);
+    rig.app.global::<Shell>().invoke_canvas_resized();
+    for (pane, composite) in [
+        ("FFCanvas::pane-left", false),
+        ("FFCanvas::pane-right", true),
+    ] {
+        let (x, y, w, h) = rect(&rig.app, pane);
+        check(
+            WindowTarget::Main,
+            rig.app.window(),
+            (x, y),
+            (w, h),
+            composite,
+        );
+    }
+
+    for composite in [true, false] {
+        let shell = rig.app.global::<Shell>();
+        if composite {
+            shell.invoke_composite_undock_requested();
+        } else {
+            shell.invoke_frame_undock_requested();
+        }
+        slint::platform::update_timers_and_animations();
+        let detached = focusforge_gui::bridge::comparison_window().expect("the pane is detached");
+        set_scaled_size(detached.window(), factor, 820.0, 600.0);
+        check(
+            WindowTarget::Comparison,
+            detached.window(),
+            (detached.get_pane_x(), detached.get_pane_y()),
+            (detached.get_pane_width(), detached.get_pane_height()),
+            composite,
+        );
+        detached.invoke_dock_requested();
+        slint::platform::update_timers_and_animations();
+    }
+}
+
+/// A trackpad pinch zooms the shared view by its factor about
+/// the source point under the pointer and moves that point by the summed
+/// movement of the fingers' centre, from the editor canvas over either pane
+/// and from a comparison window holding either pane, at any scale factor.
+#[test]
+fn trackpad_pinch_zooms_and_pans_about_the_pointer() {
+    use focusforge_gui::input_map::PointerKind::{Down, Move, Up};
+    use slint::platform::WindowEvent;
+
+    for factor in [1.0f32, 1.5] {
+        let (rig, _) = canvas_rig(large_editor_controller("trackpad_pinch_views"), 1440);
+
+        each_pinch_view(&rig, factor, |target, window, origin, size, composite| {
+            let label = format!("{target:?}, composite {composite}, scale factor {factor}");
+            let local = (size.0 * 0.4, size.1 * 0.45);
+            let position = slint::LogicalPosition::new(origin.0 + local.0, origin.1 + local.1);
+            zoom_past_the_pane(&mut rig.controller.lock().unwrap());
+            // The source point drawn `shift` away from the pointer.
+            let under_pointer = |shift: (f32, f32)| {
+                source_point(&rig, composite, (local.0 + shift.0, local.1 + shift.1))
+            };
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            slint::platform::update_timers_and_animations();
+            let (start, held) = (zoom_percent(&rig), under_pointer((0.0, 0.0)));
+            trackpad_event(&rig, target, window, position, Down, 1.0, (0.0, 0.0));
+            let mut sum = (0.0, 0.0);
+            for (kind, scale, moved) in [
+                (Move, 1.2, (12.0, -8.0)),
+                (Move, 1.5, (-30.0, 5.0)),
+                (Move, 0.9, (0.0, 0.0)),
+                // The fingers move without spreading.
+                (Move, 0.9, (9.0, 14.0)),
+                (Up, 0.9, (0.0, 0.0)),
+            ] {
+                trackpad_event(&rig, target, window, position, kind, scale, moved);
+                sum = (sum.0 + moved.0, sum.1 + moved.1);
+                let (now, point) = (zoom_percent(&rig), under_pointer(sum));
+                let expected = start * f64::from(scale);
+                assert!(
+                    (now - expected).abs() < expected * 1e-2,
+                    "{label}: {now}% instead of {expected}%"
+                );
+                assert!(
+                    (point.0 - held.0).abs() < 0.05 && (point.1 - held.1).abs() < 0.05,
+                    "{label}: {sum:?} from the pointer is {point:?} instead of {held:?}"
+                );
+            }
+        });
+    }
+}
+
+/// A touchpad swipe pans, and turning into a pinch it zooms about the source
+/// point under the pointer however far it swiped, from the editor canvas and
+/// from a comparison window, at any scale factor.
+#[test]
+fn touchpad_swipe_then_pinch_zooms_about_the_pointer() {
+    use focusforge_gui::win_touchpad::{Gestures, IDENTITY, Status};
+    use slint::platform::WindowEvent;
+
+    for factor in [1.0f32, 1.5] {
+        let (rig, _) = canvas_rig(large_editor_controller("touchpad_swipe_pinch"), 1440);
+        each_pinch_view(&rig, factor, |target, window, origin, size, composite| {
+            let local = (size.0 * 0.4, size.1 * 0.45);
+            let position = slint::LogicalPosition::new(origin.0 + local.0, origin.1 + local.1);
+            // Physical px, as the viewport reports them.
+            for (x, y) in [(12.0, -6.0), (150.0, -90.0)] {
+                let label = format!(
+                    "{target:?}, composite {composite}, scale factor {factor}, swipe {x} {y}"
+                );
+                zoom_past_the_pane(&mut rig.controller.lock().unwrap());
+                window.dispatch_event(WindowEvent::PointerMoved { position });
+                slint::platform::update_timers_and_animations();
+                let mut gestures = Gestures::new(0);
+                let deliver = |gestures: &mut Gestures| {
+                    for pinch in gestures.take((position.x * factor, position.y * factor), factor) {
+                        focusforge_gui::bridge::trackpad_pinched(&rig.app, target, pinch);
+                    }
+                    slint::platform::update_timers_and_animations();
+                };
+                let under_pointer = || source_point(&rig, composite, local);
+                let close = |point: (f32, f32), expected: (f32, f32), step: &str| {
+                    assert!(
+                        (point.0 - expected.0).abs() < 0.05 && (point.1 - expected.1).abs() < 0.05,
+                        "{label}, {step}: {point:?} under the pointer instead of {expected:?}"
+                    );
+                };
+
+                let before = under_pointer();
+                assert!(!gestures.status(Status::Running, IDENTITY));
+                gestures.transform([1.0, 0.0, 0.0, 1.0, x, y]);
+                deliver(&mut gestures);
+                close(
+                    source_point(
+                        &rig,
+                        composite,
+                        (local.0 + x / factor, local.1 + y / factor),
+                    ),
+                    before,
+                    "the swipe",
+                );
+
+                let (start, held) = (zoom_percent(&rig), under_pointer());
+                for scale in [1.25f32, 1.5] {
+                    gestures.transform([scale, 0.0, 0.0, scale, x - 40.0, y - 60.0]);
+                    deliver(&mut gestures);
+                    let (now, expected) = (zoom_percent(&rig), start * f64::from(scale));
+                    assert!(
+                        (now - expected).abs() < expected * 1e-2,
+                        "{label}: {now}% instead of {expected}%"
+                    );
+                    close(under_pointer(), held, "the pinch");
+                }
+                assert!(gestures.status(Status::Ready, [1.5, 0.0, 0.0, 1.5, x, y]));
+                deliver(&mut gestures);
+            }
+        });
+    }
+}
+
+/// A pinch that starts over the `Images` list or the open calculator neither
+/// zooms nor pans, also when its updates come with the pointer back on the
+/// image.
+#[test]
+fn trackpad_pinch_off_the_image_changes_nothing() {
+    use focusforge_gui::WindowTarget::Main;
+    use focusforge_gui::input_map::PointerKind::{Down, Move, Up};
+    use slint::platform::WindowEvent;
+
+    let (rig, right) = canvas_rig(large_editor_controller("trackpad_pinch_covers"), 1440);
+    let window = rig.app.window();
+    let move_to = |position| {
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        slint::platform::update_timers_and_animations();
+    };
+    let pinch_from = |start: slint::LogicalPosition| {
+        move_to(start);
+        trackpad_event(&rig, Main, window, start, Down, 1.0, (0.0, 0.0));
+        trackpad_event(&rig, Main, window, start, Move, 0.8, (20.0, 10.0));
+        move_to(right);
+        trackpad_event(&rig, Main, window, right, Move, 0.6, (20.0, 10.0));
+        trackpad_event(&rig, Main, window, right, Up, 0.6, (0.0, 0.0));
+    };
+    let zooms = |label: &str| {
+        rig.controller.lock().unwrap().fit();
+        let fitted = zoom_percent(&rig);
+        pinch_from(right);
+        assert!(zoom_percent(&rig) < fitted, "{label}: the image pinches");
+    };
+    let view = || {
+        let draw = rig.controller.lock().unwrap().frame_draw();
+        (zoom_percent(&rig), draw)
+    };
+    let unchanged = |position, label: &str| {
+        // Zoomed past the pane, so a pan would show.
+        zoom_past_the_pane(&mut rig.controller.lock().unwrap());
+        let before = view();
+        pinch_from(position);
+        assert_eq!(view(), before, "{label}");
+    };
+
+    zooms("before any cover");
+    let (x, y, w, h) = rect(&rig.app, "FFImagesPanel::list");
+    let list = slint::LogicalPosition::new(x + w * 0.5, y + h * 0.5);
+    unchanged(list, "over the Images list");
+
+    // A window closed mid-pinch takes the gesture's end with it.
+    zooms("after the list");
+    move_to(right);
+    trackpad_event(&rig, Main, window, right, Down, 1.0, (0.0, 0.0));
+    unchanged(list, "after a gesture that lost its end");
+
+    zooms("after the lost end");
+    rig.app.global::<Shell>().set_calculator_open(true);
+    common::settle_slide();
+    unchanged(right, "over the calculator");
+}
+
+/// With the gestures off, no pinch changes a view, from Slint or from the
+/// window system.
+// tier: synthetic; layer: GUI view
+#[test]
+fn trackpad_off_pinch_changes_nothing_in_any_view() {
+    use focusforge_gui::input_map::PointerKind::{Down, Move, Up};
+    use i_slint_core::input::TouchPhase;
+
+    let (rig, _) = canvas_rig(large_editor_controller("trackpad_off_pinch"), 1440);
+    rig.controller.lock().unwrap().set_trackpad_gestures(false);
+
+    each_pinch_view(&rig, 1.0, |target, window, origin, size, composite| {
+        let local = (size.0 * 0.4, size.1 * 0.45);
+        let position = slint::LogicalPosition::new(origin.0 + local.0, origin.1 + local.1);
+        zoom_past_the_pane(&mut rig.controller.lock().unwrap());
+        window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+        slint::platform::update_timers_and_animations();
+        let view = || (zoom_percent(&rig), source_point(&rig, composite, local));
+        let before = view();
+        let label = format!("{target:?}, composite {composite}");
+
+        for delta in [0.25, -0.2] {
+            pinch(window, position, delta, TouchPhase::Ended);
+            assert_eq!(view(), before, "{label}: pinch by {delta}");
+        }
+        for (scale, moved) in [
+            (1.5, (0.0, 0.0)),
+            (0.6, (0.0, 0.0)),
+            (1.5, (12.0, -8.0)),
+            (0.6, (-9.0, 5.0)),
+        ] {
+            trackpad_event(&rig, target, window, position, Down, 1.0, (0.0, 0.0));
+            trackpad_event(&rig, target, window, position, Move, scale, moved);
+            trackpad_event(&rig, target, window, position, Up, scale, (0.0, 0.0));
+            assert_eq!(view(), before, "{label}: scale {scale}, moved {moved:?}");
+        }
+    });
+}
+
+/// Switched off during a pinch, the pinch stops changing the view; switched on
+/// again, that gesture stays without effect and the next one works.
+// tier: synthetic; layer: GUI view
+#[test]
+fn trackpad_switch_governs_the_next_gesture_in_every_window() {
+    use focusforge_gui::input_map::PointerKind::{Down, Move, Up};
+
+    let (rig, _) = canvas_rig(large_editor_controller("trackpad_switch_pinch"), 1440);
+
+    each_pinch_view(&rig, 1.0, |target, window, origin, size, composite| {
+        let position =
+            slint::LogicalPosition::new(origin.0 + size.0 * 0.4, origin.1 + size.1 * 0.45);
+        rig.controller.lock().unwrap().fit();
+        window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+        slint::platform::update_timers_and_animations();
+        let send = |kind, scale| {
+            trackpad_event(&rig, target, window, position, kind, scale, (0.0, 0.0));
+        };
+        let switch = |on| {
+            rig.app
+                .global::<Shell>()
+                .invoke_trackpad_gestures_toggled(on);
+            slint::platform::update_timers_and_animations();
+        };
+        let label = format!("{target:?}, composite {composite}");
+
+        let fitted = zoom_percent(&rig);
+        send(Down, 1.0);
+        send(Move, 1.2);
+        let zoomed = zoom_percent(&rig);
+        assert!(zoomed > fitted, "{label}: the pinch zooms while on");
+        switch(false);
+        send(Move, 1.5);
+        assert_eq!(zoom_percent(&rig), zoomed, "{label}: switched off");
+        switch(true);
+        send(Move, 1.8);
+        assert_eq!(zoom_percent(&rig), zoomed, "{label}: the same gesture");
+        send(Up, 1.8);
+        send(Down, 1.0);
+        send(Move, 1.2);
+        assert!(zoom_percent(&rig) > zoomed, "{label}: the next gesture");
+        send(Up, 1.2);
+    });
+}
+
+/// Two panes of `edge` by `edge` logical px, side by side.
+fn square_panes(controller: &mut AppController, edge: f32) {
+    let pane = |x| PaneRect {
+        x,
+        y: 0.0,
+        width: edge,
+        height: edge,
+        scale_factor: 1.0,
+    };
+    controller.set_pane_geometry(pane(0.0), pane(edge + 10.0));
+}
+
+/// [`large_editor_controller`] fitted to two panes, with a pinch started over
+/// the left one.
+fn pinching_controller(name: &str) -> AppController {
+    use focusforge_gui::input_map::PointerKind::Down;
+
+    let mut controller = large_editor_controller(name);
+    square_panes(&mut controller, 500.0);
+    controller.pinch(Down, 1.0, 100.0, 100.0, (0.0, 0.0));
+    controller
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn pinch_unchanged_factor_keeps_a_zoom_step_taken_meanwhile() {
+    use focusforge_gui::input_map::PointerKind::Move;
+
+    let mut controller = pinching_controller("pinch_step_in_glide");
+    controller.pinch(Move, 1.0, 100.0, 100.0, (5.0, 5.0));
+    controller.zoom_in();
+    let stepped = controller.zoom_readout();
+    controller.pinch(Move, 1.0, 100.0, 100.0, (5.0, 5.0));
+    assert_eq!(controller.zoom_readout(), stepped);
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn pinch_movement_over_a_fitted_image_keeps_the_fit() {
+    use focusforge_gui::input_map::PointerKind::Move;
+
+    let mut controller = pinching_controller("pinch_over_fit");
+    let fitted = controller.zoom_readout();
+    let changed = controller.pinch(Move, 1.0, 100.0, 100.0, (12.0, -8.0));
+    assert!(!changed, "nothing to repaint");
+    assert_eq!(controller.zoom_readout(), fitted);
+    square_panes(&mut controller, 700.0);
+    // 700 px over the 796 the aligned image is high.
+    assert_eq!(
+        controller.zoom_readout(),
+        "87.9%",
+        "the fit follows the pane"
+    );
+}
+
+// tier: synthetic; layer: GUI controller
+#[test]
+fn pinch_movement_against_the_edge_changes_nothing() {
+    use focusforge_gui::input_map::PointerKind::{Down, Move};
+
+    let mut controller = pinching_controller("pinch_at_edge");
+    zoom_past_the_pane(&mut controller);
+    // Restarted, so the pinch starts from the zoomed view.
+    controller.pinch(Down, 1.0, 100.0, 100.0, (0.0, 0.0));
+    let mut push = |moved| controller.pinch(Move, 1.0, 100.0, 100.0, moved);
+    assert!(push((10_000.0, 10_000.0)), "up to the edge");
+    assert!(!push((5.0, 5.0)), "against the edge");
+    assert!(push((-5.0, -5.0)), "back from the edge");
+}
+
+/// What keeps the window system's touchpad off the image: a dialog, the
+/// settings and the Projects overlay, but no overlay that leaves the canvas
+/// usable.
+// tier: synthetic; layer: GUI view
+#[test]
+fn touchpad_claim_is_blocked_by_a_dialog_the_settings_or_the_projects_overlay() {
+    let window = common::headless(AppController::new());
+    let shell = window.app.global::<Shell>();
+    type Toggle = fn(&Shell, bool);
+    let covers: [(&str, Toggle, bool); 4] = [
+        ("a dialog", |shell, on| shell.set_question_open(on), true),
+        ("settings", |shell, on| shell.set_settings_open(on), true),
+        (
+            "projects",
+            |shell, on| shell.set_projects_overlay_open(on),
+            true,
+        ),
+        (
+            "calculator",
+            |shell, on| shell.set_calculator_open(on),
+            false,
+        ),
+    ];
+    assert!(!window.app.get_canvas_blocked(), "nothing open");
+    for (label, open, blocks) in covers {
+        open(&shell, true);
+        assert_eq!(window.app.get_canvas_blocked(), blocks, "{label}");
+        open(&shell, false);
+        assert!(!window.app.get_canvas_blocked(), "{label} closed");
+    }
+}
+
+/// Fits the view, then zooms until the image is larger than its pane.
+fn zoom_past_the_pane(controller: &mut AppController) {
+    controller.fit();
+    for _ in 0..3 {
+        controller.zoom_in();
+    }
+}
+
+/// The settings modal of a running window on its Input section.
+fn input_section(controller: AppController) -> common::Headless {
+    let window = common::headless(controller);
+    let shell = window.app.global::<Shell>();
+    shell.set_settings_open(true);
+    shell.set_settings_section("input-map".into());
+    focusforge_gui::bridge::push_input_map_view(&window.app, &window.controller.lock().unwrap());
+    slint::platform::update_timers_and_animations();
+    window
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn trackpad_switch_sits_in_the_input_section_above_the_shortcuts() {
+    let window = input_section(AppController::new());
+    let top = |label: &'static str| {
+        ElementQuery::from_root(&window.app)
+            .match_descendants()
+            .match_accessible_role(AccessibleRole::Text)
+            .match_predicate(move |e| e.accessible_label().is_some_and(|l| l == label))
+            .find_first()
+            .unwrap_or_else(|| panic!("no text {label:?}"))
+            .absolute_position()
+            .y
+    };
+    let tops = [
+        "Trackpad",
+        "Trackpad gestures (Beta)",
+        "Two fingers pan the image, a pinch zooms it. Turn this off if your trackpad behaves oddly.",
+        "Shortcuts",
+        "General",
+    ]
+    .map(top);
+    assert!(tops.windows(2).all(|pair| pair[0] < pair[1]), "{tops:?}");
+
+    let switch = || {
+        ElementQuery::from_root(&window.app)
+            .match_descendants()
+            .match_accessible_role(AccessibleRole::Button)
+            .match_predicate(|e| {
+                e.accessible_label()
+                    .is_some_and(|l| l == "Trackpad gestures")
+            })
+            .find_first()
+            .expect("the switch has an accessible name")
+    };
+    for on in [false, true] {
+        assert_eq!(switch().accessible_checked(), Some(!on));
+        window.click(&switch());
+        assert_eq!(window.controller.lock().unwrap().trackpad_gestures(), on);
+        assert_eq!(window.app.global::<Shell>().get_trackpad_gestures(), on);
+        assert_eq!(switch().accessible_checked(), Some(on));
+    }
+}
+
+// tier: synthetic; layer: GUI view
+#[test]
+fn trackpad_switch_keeps_the_choice_when_the_save_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.toml");
+    let original = "[appearance";
+    fs::write(&settings, original).unwrap();
+    let mut controller = AppController::new();
+    controller.install_recent(Vec::new(), dir.path().to_path_buf());
+    let window = input_section(controller);
+    let shell = window.app.global::<Shell>();
+
+    shell.invoke_trackpad_gestures_toggled(false);
+    slint::platform::update_timers_and_animations();
+
+    assert!(!window.controller.lock().unwrap().trackpad_gestures());
+    assert!(!shell.get_trackpad_gestures());
+    assert!(shell.get_appearance_save_error().contains("not valid TOML"));
+    assert!(
+        ElementQuery::from_root(&window.app)
+            .match_descendants()
+            .match_type_name("FFErrorRow")
+            .find_first()
+            .is_some(),
+        "the Input tab shows the failed save"
+    );
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original);
 }

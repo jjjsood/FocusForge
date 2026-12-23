@@ -54,6 +54,10 @@ pub struct JobRecord {
     /// repaired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defects: Option<String>,
+    /// The revision of the correction range projection applies to the written
+    /// tiles; `None` when range projection is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_projection_revision: Option<u32>,
     /// The sample width a RAW stack's develop was stored and read at; left out
     /// of the record at the default, half precision.
     #[serde(default, skip_serializing_if = "RawPrecision::is_default")]
@@ -155,6 +159,7 @@ mod tests {
             crop: None,
             equalization: None,
             defects: None,
+            range_projection_revision: None,
             raw_precision: Default::default(),
             composite_output: PathBuf::from("out.tif"),
             zmap_output: None,

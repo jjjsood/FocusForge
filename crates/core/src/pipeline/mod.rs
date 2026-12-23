@@ -779,13 +779,7 @@ pub fn plan_tile_size(
 ) -> PlannedTileSize {
     let support = options.support();
     let device = backend
-        .map(|(backend, method)| {
-            (
-                backend,
-                method,
-                backend.max_tile_size(samples_per_pixel, method),
-            )
-        })
+        .map(|(backend, method)| (backend, method, backend.max_tile_size(samples_per_pixel)))
         .filter(|&(_, _, cap)| cap >= support.min_tile_size());
     let cap = device.map_or(u32::MAX, |(_, _, cap)| cap);
     if let Some(stated) = stated {
@@ -1192,8 +1186,8 @@ fn run_from(
     // A setting the backend cannot run, or a cap below the levels' minimum
     // tile, finishes on the host.
     let mut host_fallback = None;
-    if let Some((backend, method)) = device {
-        let backend_cap = backend.max_tile_size(spp, method);
+    if let Some((backend, _)) = device {
+        let backend_cap = backend.max_tile_size(spp);
         if let Some(reason) = request.algorithm.host_only(&values) {
             host_fallback = Some(reason);
         } else if backend_cap < support.min_tile_size() {
@@ -2661,6 +2655,7 @@ fn stage_output(
         crop: applied_crop,
         equalization: equalization.cloned(),
         defects: defects.cloned(),
+        range_projection_revision: crate::fuse::range_projection::revision(values),
         raw_precision: precision,
         composite_output: staged_composite.clone(),
         zmap_output: Some(staged_zmap.clone()),
@@ -3915,6 +3910,7 @@ mod tests {
             crop: None,
             equalization: None,
             defects: None,
+            range_projection_revision: None,
             raw_precision: RawPrecision::default(),
             composite_output: composite,
             zmap_output: None,

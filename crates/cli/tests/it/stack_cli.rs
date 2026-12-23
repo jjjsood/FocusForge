@@ -1884,7 +1884,7 @@ fn stack_json_reports_trace_accounting_when_asked() {
         .unwrap_or_else(|| panic!("trace_accounting must be an object: {report}"));
     assert_eq!(
         accounting.len(),
-        49,
+        47,
         "every counter plus saturated: {report}"
     );
     for key in [
@@ -1893,8 +1893,6 @@ fn stack_json_reports_trace_accounting_when_asked() {
         "bind_group_create_ns",
         "seal_read_hash_ns",
         "seal_compress_write_ns",
-        "range_second_pass_ns",
-        "range_second_pass_frame_tiles",
     ] {
         assert!(accounting.contains_key(key), "{key} missing: {report}");
     }

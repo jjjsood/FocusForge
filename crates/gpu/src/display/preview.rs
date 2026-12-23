@@ -13,7 +13,7 @@ use focusforge_core::retouch::preview::{
     BrushPreviewGrid, BrushPreviewLayout, BrushPreviewSpec, brush_preview_layout,
 };
 use focusforge_core::tile::Rect;
-use focusforge_core::timing::{TimingCounter, measurement_scope, record_timing};
+use focusforge_core::timing::measurement_scope;
 use focusforge_core::zmap::ZMapInfo;
 
 use super::{DisplayTexture, Retained};
@@ -21,6 +21,8 @@ use crate::blend::box_params_bytes;
 use crate::blend::{
     BlendError, COORD_LIMIT, RADIUS_LIMIT_16, blur_chain, detail_pipelines, mode_code, refused,
 };
+use crate::device::GpuError;
+use crate::errors::scoped_device_call;
 use crate::pipeline::{
     Pipeline, build_pipeline, create_uniform_buffer, entry, grid_groups, record_dispatch,
     storage_entry, storage_texture_entry, submit, uniform_entry, words_to_bytes,
@@ -237,6 +239,32 @@ pub struct BrushPreviewRenderer {
     result_words: Vec<u32>,
     source_words: Vec<u32>,
     bytes: Vec<u8>,
+    /// Set when a render failed: the next render re-creates the fixed-size
+    /// buffers and drops every retained one first, since a refused creation
+    /// leaves an invalid buffer that only reports itself when it is used.
+    stale: bool,
+}
+
+/// The params, Detail prepass uniforms and placeholder buffers, whose sizes
+/// never change.
+fn fixed_buffers(
+    device: &wgpu::Device,
+) -> (wgpu::Buffer, [wgpu::Buffer; 2], wgpu::Buffer, wgpu::Buffer) {
+    let params_size = PARAM_WORDS * 4;
+    #[cfg(feature = "gpu-tests")]
+    let params_size = crate::harness::refused_buffer_size(device, params_size);
+    let params = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("focusforge-gpu-brush-preview-params"),
+        size: params_size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let box_params = [32, 32]
+        .map(|size| create_uniform_buffer(device, size, "focusforge-gpu-brush-preview-box-params"));
+    let target_params =
+        create_uniform_buffer(device, 48, "focusforge-gpu-brush-preview-target-params");
+    let placeholder = create_storage_buffer(device, 4, "focusforge-gpu-brush-preview-none");
+    (params, box_params, target_params, placeholder)
 }
 
 impl BrushPreviewRenderer {
@@ -255,26 +283,15 @@ impl BrushPreviewRenderer {
             ],
         );
         let (box_pass, detail_target) = detail_pipelines(device);
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("focusforge-gpu-brush-preview-params"),
-            size: PARAM_WORDS * 4,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let (params, box_params, target_params, placeholder) = fixed_buffers(device);
         Self {
             pipeline,
             box_pass,
             detail_target,
             params,
-            box_params: [32, 32].map(|size| {
-                create_uniform_buffer(device, size, "focusforge-gpu-brush-preview-box-params")
-            }),
-            target_params: create_uniform_buffer(
-                device,
-                48,
-                "focusforge-gpu-brush-preview-target-params",
-            ),
-            placeholder: create_storage_buffer(device, 4, "focusforge-gpu-brush-preview-none"),
+            box_params,
+            target_params,
+            placeholder,
             result: Retained::default(),
             source: Retained::default(),
             scratch: Retained::default(),
@@ -284,6 +301,7 @@ impl BrushPreviewRenderer {
             result_words: Vec::new(),
             source_words: Vec::new(),
             bytes: Vec::new(),
+            stale: false,
         }
     }
 
@@ -292,6 +310,9 @@ impl BrushPreviewRenderer {
     /// was made from. The call encodes and submits and returns: no `MAP_READ`
     /// buffer, no device poll. The Detail prepasses and the layer pass are one
     /// submission.
+    ///
+    /// A refused allocation or upload is an `Err` and leaves `target` as it
+    /// was; the next call starts from fresh buffers.
     pub fn render(
         &mut self,
         device: &wgpu::Device,
@@ -300,7 +321,41 @@ impl BrushPreviewRenderer {
         plan: &BrushPreviewPlan,
         result: &BrushPreviewGrid,
         source: &BrushPreviewGrid,
-    ) {
+    ) -> Result<(), GpuError> {
+        let outcome = scoped_device_call(device, false, || {
+            if self.stale {
+                (
+                    self.params,
+                    self.box_params,
+                    self.target_params,
+                    self.placeholder,
+                ) = fixed_buffers(device);
+                for retained in [
+                    &mut self.result,
+                    &mut self.source,
+                    &mut self.scratch,
+                    &mut self.blurred_result,
+                    &mut self.blurred_source,
+                    &mut self.target,
+                ] {
+                    retained.clear();
+                }
+            }
+            self.draw(device, queue, target, plan, result, source)
+        });
+        self.stale = outcome.is_err();
+        outcome
+    }
+
+    fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &DisplayTexture,
+        plan: &BrushPreviewPlan,
+        result: &BrushPreviewGrid,
+        source: &BrushPreviewGrid,
+    ) -> Result<(), GpuError> {
         let _scope = measurement_scope("gpu_brush_preview_render");
         let layout = &plan.layout;
         debug_assert_eq!(
@@ -332,8 +387,7 @@ impl BrushPreviewRenderer {
             self.bytes.clear();
             self.bytes
                 .extend(words.iter().flat_map(|w| w.to_le_bytes()));
-            queue.write_buffer(retained.buffer(), 0, &self.bytes);
-            record_timing(TimingCounter::UploadBytes, bytes);
+            write_counted(queue, retained.buffer(), &self.bytes)?;
         }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -371,7 +425,7 @@ impl BrushPreviewRenderer {
                     queue,
                     buffer,
                     &box_params_bytes(window, 3, pass, horizontal),
-                );
+                )?;
             }
             let [box_h, box_v] = &self.box_params;
             blur_chain(
@@ -407,7 +461,7 @@ impl BrushPreviewRenderer {
                     window.width,
                     0,
                 ]),
-            );
+            )?;
             record_dispatch(
                 device,
                 &mut encoder,
@@ -450,7 +504,7 @@ impl BrushPreviewRenderer {
             0,
             0,
         ];
-        write_counted(queue, &self.params, &words_to_bytes(&words));
+        write_counted(queue, &self.params, &words_to_bytes(&words))?;
         let view = target
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -477,6 +531,7 @@ impl BrushPreviewRenderer {
             "focusforge-gpu-brush-preview",
         );
         submit(queue, encoder);
+        Ok(())
     }
 }
 

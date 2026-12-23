@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -785,36 +785,16 @@ fn sequencer_refuses_invalid_input() {
         travel_nm: Some((0, 10 * MM)),
         ..AxisCapabilities::default()
     };
-    assert_eq!(validate(&[], &caps, 0), Err(InvalidRun::NoTargets));
+    assert_eq!(validate(&[], &caps), Err(InvalidRun::NoTargets));
     assert!(matches!(
-        validate(&[0, 500], &caps, 0),
+        validate(&[0, 500], &caps),
         Err(InvalidRun::StepBelowMinimum { step_nm: 500, .. })
     ));
     assert!(matches!(
-        validate(&[0, MM, 11 * MM], &caps, 0),
+        validate(&[0, MM, 11 * MM], &caps),
         Err(InvalidRun::TargetOutOfTravel { position_nm, .. }) if position_nm == 11 * MM
     ));
-    assert!(matches!(
-        validate(&[0, MM], &caps, 500_000),
-        Err(InvalidRun::PrerunOutOfTravel {
-            position_nm: -500_000,
-            ..
-        })
-    ));
-    assert_eq!(validate(&[MM, 0], &caps, 500_000), Ok(()));
-    assert!(matches!(
-        validate(&[10 * MM, 0], &caps, 500_000),
-        Err(InvalidRun::PrerunOutOfTravel { position_nm, .. }) if position_nm == 10 * MM + 500_000
-    ));
-    let compensated = AxisCapabilities {
-        backlash_nm: Some(1),
-        ..caps.clone()
-    };
-    assert_eq!(validate(&[0, MM], &compensated, 500_000), Ok(()));
-    assert_eq!(
-        validate(&[0], &AxisCapabilities::default(), 1 << 40),
-        Ok(())
-    );
+    assert_eq!(validate(&[0], &AxisCapabilities::default()), Ok(()));
 
     assert_eq!(
         positions(0, MM, 0),
@@ -2788,4 +2768,162 @@ fn a_source_that_cannot_start_ends_runs_and_passes_and_a_started_one_is_stopped(
     let err = pass(&failing).unwrap_err();
     assert!(matches!(err, SequenceError::Device { .. }), "{err}");
     assert_eq!(failing.stops.load(Ordering::SeqCst), 1);
+}
+
+/// An axis whose run is stopped as each move sets out: after the run's stop
+/// check and before the axis takes the command.
+struct StoppedAsItMoves {
+    axis: Arc<dyn Axis>,
+    control: OnceLock<Weak<RunControl>>,
+}
+
+impl Axis for StoppedAsItMoves {
+    fn capabilities(&self) -> AxisCapabilities {
+        self.axis.capabilities()
+    }
+    fn move_to(&self, target_nm: i64) -> Result<(), CaptureError> {
+        if let Some(control) = self.control.get().and_then(Weak::upgrade) {
+            control.stop()?;
+        }
+        self.axis.move_to(target_nm)
+    }
+    fn position(&self) -> Result<i64, CaptureError> {
+        self.axis.position()
+    }
+    fn stop(&self) -> Result<(), CaptureError> {
+        self.axis.stop()
+    }
+}
+
+#[test]
+fn a_stop_between_the_check_and_the_move_command_halts_that_move() {
+    for second in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let mut c = turntable(&dir, Some(18));
+        c.axis.speed_range_nm_per_s = Some((MM as u64, MM as u64));
+        let (_rig, rec) = connected(c);
+        let mut rig = rec.rig(false);
+        let moving = if second {
+            rig.second_axis.clone().unwrap()
+        } else {
+            rig.axis.clone()
+        };
+        let wrapped = Arc::new(StoppedAsItMoves {
+            axis: moving.clone(),
+            control: OnceLock::new(),
+        });
+        if second {
+            rig.second_axis = Some(wrapped.clone());
+        } else {
+            rig.axis = wrapped.clone();
+        }
+        let control = Arc::new(RunControl::for_rig(&rig));
+        wrapped.control.set(Arc::downgrade(&control)).unwrap();
+
+        // Either move takes 5 s when it runs whole.
+        let target = if second { 90 } else { 5 * MM };
+        let stopped = if second {
+            matches!(
+                second_axis::run(
+                    &rig,
+                    Some(&plan(target, 90, 2)),
+                    &stack_targets(),
+                    &settings(0, 0),
+                    0,
+                    &out(&dir),
+                    Start::Fresh,
+                    &control,
+                    |_| {},
+                ),
+                Err(SecondAxisError::Run(ReshootError::Sequence(
+                    SequenceError::Stopped { done: 0, .. }
+                )))
+            )
+        } else {
+            matches!(
+                run(
+                    &rig,
+                    &[target],
+                    &settings(0, 0),
+                    &out(&dir),
+                    false,
+                    &control,
+                    |_| {},
+                ),
+                Err(SequenceError::Stopped { done: 0, .. })
+            )
+        };
+        assert!(stopped, "second axis: {second}");
+        let at = moving.position().unwrap();
+        assert!(
+            at < target,
+            "second axis: {second}: the whole move ran, to {at}"
+        );
+    }
+}
+
+/// An axis that keeps its stops and reports no travel range.
+struct Unreported(std::sync::Arc<dyn focusforge_capture::Axis>);
+
+impl focusforge_capture::Axis for Unreported {
+    fn capabilities(&self) -> focusforge_capture::AxisCapabilities {
+        focusforge_capture::AxisCapabilities {
+            travel_nm: None,
+            ..self.0.capabilities()
+        }
+    }
+
+    fn move_to(&self, target_nm: i64) -> Result<(), focusforge_capture::CaptureError> {
+        self.0.move_to(target_nm)
+    }
+
+    fn position(&self) -> Result<i64, focusforge_capture::CaptureError> {
+        self.0.position()
+    }
+
+    fn stop(&self) -> Result<(), focusforge_capture::CaptureError> {
+        self.0.stop()
+    }
+}
+
+// tier: synthetic; layer: core integration
+#[test]
+fn sequencer_runs_from_a_stop_the_rail_does_not_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(&dir);
+    c.axis.travel_nm = Some((0, 10 * MM));
+    let (_rig, mut rec) = connected(c);
+    rec.axis = std::sync::Arc::new(Unreported(rec.axis.clone()));
+
+    // The run-up below the low stop is refused; the run starts without it.
+    let targets = [0, 100_000];
+    run_plain(&rec, false, &targets, &settings(0, 500_000), &dir).expect("the run starts");
+    // The record keeps the refused run-up ahead of the two targets.
+    assert_eq!(moves(&rec.calls()), [-500_000, 0, 100_000]);
+
+    // A target outside is still refused.
+    let outside = [0, -100_000];
+    let second = tempfile::tempdir().unwrap();
+    let err = run_plain(&rec, false, &outside, &settings(0, 500_000), &second).unwrap_err();
+    assert!(
+        matches!(&err, SequenceError::Device { source, .. } if source.kind == ErrorKind::OutOfTravel),
+        "{err:?}"
+    );
+}
+
+// tier: synthetic; layer: core integration
+#[test]
+fn sequencer_shortens_the_run_up_to_the_travel_end() {
+    // Each range starts 0.2 mm inside one end, closer than the 0.5 mm run-up.
+    for (targets, end) in [
+        ([200_000, 300_000], 0),
+        ([10 * MM - 200_000, 10 * MM - 300_000], 10 * MM),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config(&dir);
+        c.axis.travel_nm = Some((0, 10 * MM));
+        let (_rig, rec) = connected(c);
+        run_plain(&rec, false, &targets, &settings(0, 500_000), &dir).expect("the run starts");
+        assert_eq!(moves(&rec.calls()), [end, targets[0], targets[1]]);
+    }
 }

@@ -14,7 +14,7 @@ use focusforge_core::align::{CpuMomentSession, Transform, TransformSlots, Warpin
 use focusforge_core::fuse::laplacian::Laplacian;
 use focusforge_core::gpu::{EccRetain, EccSessionRequest, FuseMethod, TileBackend};
 use focusforge_core::params::{ParamValue, ParamValues};
-use focusforge_core::tile::{Rect, Sample, SampleFormat};
+use focusforge_core::tile::{Rect, SampleFormat};
 use focusforge_gpu::budget::device_bytes_per_tile;
 use focusforge_gpu::device::shared_device_or_skip;
 use focusforge_gpu::harness::{GpuBackend, gpu_backend};
@@ -24,9 +24,9 @@ use focusforge_gpu::warp::{WarpPipelines, warp_tile_f32_gpu};
 
 use crate::budget_gpu::sample_allocator;
 use crate::common::{
-    MantisF32, assert_matches_cpu_outside_near_ties, assert_range_projection_parity, open_stack,
-    texture, worst_ecc_sample_delta,
+    MantisF32, assert_matches_cpu_outside_near_ties, open_stack, texture, worst_ecc_sample_delta,
 };
+use crate::parity_range_projection::assert_f32_matches_cpu;
 
 /// Offsets that push `mantis-512` above 65535 and below 0.
 const OFFSETS: [f32; 2] = [40_000.0, -40_000.0];
@@ -766,54 +766,18 @@ fn parity_f32_budget_tile_runs_at_its_model_bytes() {
     }
 }
 
-/// Fuses a 256 px rect of `reader` at 5 levels as `f32` with range projection
-/// at `radius` through the GPU and the CPU twin and asserts the projection's
-/// parity contract; `S` is the reader's own sample type.
-fn assert_range_projection_matches_cpu<S: Sample>(
+/// [`assert_f32_matches_cpu`] on a 256 px rect of three unwarped frames at 5
+/// levels.
+fn assert_rect_matches_cpu(
     label: &str,
     reader: &dyn TileReader,
     frame: (u32, u32),
     spp: u32,
     radius: u32,
 ) {
-    let (levels, rect) = (5, Rect::new(96, 96, 256, 256));
     let transforms = [Transform::identity(); 3];
-    let warping = WarpingReader::new(reader, frame, spp, transforms.to_vec());
-    let ctx = TileCtx::on_demand(rect, transforms.len(), spp, &warping);
-    let cfg = |on: bool| {
-        let mut cfg = laplacian_config(levels);
-        cfg.insert("range-projection".to_string(), ParamValue::Bool(on));
-        cfg.insert(
-            "range-projection-radius".to_string(),
-            ParamValue::Int(i64::from(radius)),
-        );
-        cfg
-    };
-    let cpu = |on| Laplacian.fuse_f32(&ctx, &cfg(on)).expect("cpu fuse");
-    let backend = gpu_backend().expect("gpu backend");
-    let gpu = |range_projection| {
-        backend
-            .warp_fuse_tile_f32(
-                reader,
-                frame,
-                &TransformSlots::from(transforms.as_slice()),
-                rect,
-                rect,
-                spp,
-                FuseMethod::Laplacian {
-                    levels,
-                    range_projection,
-                },
-            )
-            .expect("gpu fuse")
-    };
-    assert_range_projection_parity::<S, f32>(
-        label,
-        &ctx,
-        radius,
-        (&cpu(true), &cpu(false)),
-        (&gpu(Some(radius)), &gpu(None)),
-    );
+    let rect = Rect::new(96, 96, 256, 256);
+    assert_f32_matches_cpu(label, reader, frame, &transforms, rect, spp, 5, radius);
 }
 
 #[test]
@@ -825,7 +789,7 @@ fn range_projection_matches_cpu_from_an_f32_reader() {
     let frame = reader.stack.dimensions();
     let spp = reader.stack.header(0).samples_per_pixel;
     for radius in [2, 4, 8] {
-        assert_range_projection_matches_cpu::<f32>("f32 reader", &reader, frame, spp, radius);
+        assert_rect_matches_cpu("f32 reader", &reader, frame, spp, radius);
     }
 }
 
@@ -838,6 +802,6 @@ fn range_projection_matches_cpu_from_a_u16_reader_read_back_as_f32() {
     let frame = stack.dimensions();
     let spp = stack.header(0).samples_per_pixel;
     for radius in [2, 4, 8] {
-        assert_range_projection_matches_cpu::<u16>("u16 reader", &stack, frame, spp, radius);
+        assert_rect_matches_cpu("u16 reader", &stack, frame, spp, radius);
     }
 }

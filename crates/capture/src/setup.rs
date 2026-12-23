@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use focusforge_core::params::{ParamDesc, ParamValue, ParamValues};
 
 use crate::folder_watch::Rejected;
-use crate::sequencer::{Rig, await_frame};
+use crate::sequencer::{Rig, await_frame, move_unless_halted};
 use crate::{Axis, AxisCapabilities, CaptureError, ErrorKind};
 
 /// Distance the connection test moves the axis.
@@ -319,9 +319,7 @@ pub fn connection_test(
     }
 
     if let Some(start) = start_nm.filter(|_| !rec.stopped && !halted()) {
-        let returned = rig
-            .axis
-            .move_to(start)
+        let returned = move_unless_halted(rig.axis.as_ref(), start, &halted)
             .and_then(|()| rig.axis.position())
             .map(|at| (at, tolerance_nm(&axis_caps)));
         match returned {
@@ -379,7 +377,7 @@ fn drive<F: FnMut(&Step)>(
     frame_timeout: Duration,
     halted: &impl Fn() -> bool,
 ) {
-    if let Err(err) = rig.axis.move_to(target) {
+    if let Err(err) = move_unless_halted(rig.axis.as_ref(), target, halted) {
         return rec.fail("move", &err);
     }
     rec.push(
@@ -522,15 +520,22 @@ pub enum JogError {
 
 /// Moves the axis by `steps` (signed) of `step_nm`, the step raised to the
 /// axis's minimum step when below it. A target outside the reported travel is
-/// refused before any move. Positions are read back from the axis.
-pub fn jog(axis: &dyn Axis, steps: i64, step_nm: u64) -> Result<Jogged, JogError> {
+/// refused before any move. Positions are read back from the axis. `halted`
+/// serves a caller that stops the axis from another thread: a move it halts
+/// ends stopped.
+pub fn jog(
+    axis: &dyn Axis,
+    steps: i64,
+    step_nm: u64,
+    halted: impl Fn() -> bool,
+) -> Result<Jogged, JogError> {
     let caps = axis.capabilities();
     let effective = caps.min_step_nm.map_or(step_nm, |min| step_nm.max(min));
     let from_nm = axis.position()?;
     let step = i64::try_from(effective).unwrap_or(i64::MAX);
     let target_nm = from_nm.saturating_add(step.saturating_mul(steps));
     check_travel(&caps, target_nm)?;
-    axis.move_to(target_nm)?;
+    move_unless_halted(axis, target_nm, halted)?;
     Ok(Jogged {
         from_nm,
         to_nm: axis.position()?,
@@ -540,10 +545,11 @@ pub fn jog(axis: &dyn Axis, steps: i64, step_nm: u64) -> Result<Jogged, JogError
 }
 
 /// Moves the axis to `target_nm` and returns the position read back. A target
-/// outside the reported travel is refused before any move.
-pub fn go_to(axis: &dyn Axis, target_nm: i64) -> Result<i64, JogError> {
+/// outside the reported travel is refused before any move. `halted` is as for
+/// [`jog`].
+pub fn go_to(axis: &dyn Axis, target_nm: i64, halted: impl Fn() -> bool) -> Result<i64, JogError> {
     check_travel(&axis.capabilities(), target_nm)?;
-    axis.move_to(target_nm)?;
+    move_unless_halted(axis, target_nm, halted)?;
     Ok(axis.position()?)
 }
 
@@ -601,9 +607,13 @@ mod tests {
     #[test]
     fn go_to_reaches_a_target_inside_the_travel() {
         let (_out, axis) = sim_axis(Some((-MM, MM)));
-        assert_eq!(go_to(&*axis, -MM / 2).unwrap(), -MM / 2);
+        assert_eq!(go_to(&*axis, -MM / 2, || false).unwrap(), -MM / 2);
         assert_eq!(axis.position().unwrap(), -MM / 2);
-        assert_eq!(go_to(&*axis, MM).unwrap(), MM, "the top end is inside");
+        assert_eq!(
+            go_to(&*axis, MM, || false).unwrap(),
+            MM,
+            "the top end is inside"
+        );
     }
 
     #[test]
@@ -611,7 +621,7 @@ mod tests {
         let (_out, axis) = sim_axis(Some((-MM, MM)));
         axis.move_to(MM / 4).unwrap();
         assert_eq!(
-            go_to(&*axis, MM + 1),
+            go_to(&*axis, MM + 1, || false),
             Err(JogError::OutOfTravel {
                 target_nm: MM + 1,
                 lo_nm: -MM,
@@ -619,7 +629,7 @@ mod tests {
             })
         );
         assert!(matches!(
-            go_to(&*axis, -2 * MM),
+            go_to(&*axis, -2 * MM, || false),
             Err(JogError::OutOfTravel { target_nm, .. }) if target_nm == -2 * MM
         ));
         assert_eq!(axis.position().unwrap(), MM / 4, "no move was issued");
@@ -628,8 +638,8 @@ mod tests {
     #[test]
     fn go_to_moves_anywhere_when_the_travel_is_not_reported() {
         let (_out, axis) = sim_axis(None);
-        assert_eq!(go_to(&*axis, 500 * MM).unwrap(), 500 * MM);
-        assert_eq!(go_to(&*axis, -500 * MM).unwrap(), -500 * MM);
+        assert_eq!(go_to(&*axis, 500 * MM, || false).unwrap(), 500 * MM);
+        assert_eq!(go_to(&*axis, -500 * MM, || false).unwrap(), -500 * MM);
     }
 
     /// An axis that notes each commanded target; with `ends` every move fails

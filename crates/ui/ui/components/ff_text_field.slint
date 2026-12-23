@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // A text field: `tone` colours the border for the two states a caller
-// reports (warning, failure); otherwise it is the field border. Focus draws
-// the focus outline around the control and never changes its size; `focused`
-// draws it without the input holding focus. `placeholder` is muted
+// reports (warning, failure); otherwise it is the field border. Keyboard focus
+// draws the focus outline around the control and never changes its size;
+// `focused` draws it without the input holding focus. `placeholder` is muted
 // text drawn only while the input itself is empty; typing replaces it.
 // `input-type` restricts the accepted characters (`InputType.number`: digits
 // only). `takes-pushed-text-on-commit` re-applies `text` after each commit, so
@@ -56,10 +56,20 @@ export component FFTextField inherits Rectangle {
         return root.scroll-offset;
     }
 
+    // Focus arrived by Tab; a press or a focus set by code shows no outline.
+    property <bool> tab-focused: false;
+
     // Shows `text` as the caller pushed it, over whatever was typed.
     public function take-pushed-text() {
         input.text = root.text;
     }
+
+    // Set where every push replaces the field's content, also after typing.
+    in property <bool> follows-pushes: false;
+    function follow-push() {
+        if root.follows-pushes { root.take-pushed-text(); }
+    }
+    changed text => { root.follow-push(); }
 
     // 0 enabled, 1 disabled: the colours that differ fade along it.
     property <float> disabled-mix: !root.enabled ? 1.0 : 0.0;
@@ -90,37 +100,64 @@ export component FFTextField inherits Rectangle {
             overflow: elide;
         }
 
-        input := TextInput {
-            x: Theme.space-2 + root.scroll-offset;
-            width: max(root.viewport-width, self.preferred-width);
-            height: parent.height;
-            text: root.text;
-            enabled: root.enabled;
-            color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
-            font-size: root.large ? Theme.text-display.size : Theme.text-body.size;
-            font-weight: root.large ? Theme.text-display.weight : Theme.text-body.weight;
-            vertical-alignment: center;
-            single-line: true;
-            input-type: root.input-type;
-
-            edited => { root.edited(self.text); }
-            accepted => {
-                root.committed();
-                if root.takes-pushed-text-on-commit { root.take-pushed-text(); }
+        // A text input reports no focus reason. Tab moves focus on the press,
+        // so its release arrives here through the newly focused input.
+        FocusScope {
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            capture-key-released(event) => {
+                if (event.text == Key.Tab || event.text == Key.Backtab)
+                    && !event.modifiers.alt && !event.modifiers.control && !event.modifiers.meta {
+                    root.tab-focused = true;
+                }
+                return reject;
             }
-            changed has-focus => {
-                if !self.has-focus {
+
+            input := TextInput {
+                x: Theme.space-2 + root.scroll-offset;
+                width: max(root.viewport-width, self.preferred-width);
+                height: parent.height;
+                text: root.text;
+                enabled: root.enabled;
+                color: Theme.text-disabled.mix(Theme.text-primary, root.disabled-mix);
+                font-size: root.large ? Theme.text-display.size : Theme.text-body.size;
+                font-weight: root.large ? Theme.text-display.weight : Theme.text-body.weight;
+                vertical-alignment: center;
+                single-line: true;
+                input-type: root.input-type;
+                selection-background-color: Theme.accent-default;
+                selection-foreground-color: Theme.text-on-accent;
+
+                edited => { root.edited(self.text); }
+                accepted => {
                     root.committed();
                     if root.takes-pushed-text-on-commit { root.take-pushed-text(); }
                 }
-            }
-            cursor-position-changed(position) => {
-                root.scroll-offset = root.offset-keeping-cursor-visible(position.x);
+                changed has-focus => {
+                    if !self.has-focus {
+                        root.tab-focused = false;
+                        root.committed();
+                        if root.takes-pushed-text-on-commit { root.take-pushed-text(); }
+                    }
+                }
+                cursor-position-changed(position) => {
+                    root.scroll-offset = root.offset-keeping-cursor-visible(position.x);
+                }
             }
         }
     }
 
-    if root.focused || input.has-focus: FFFocusOutline {
+    // Sees the press that removes the outline; disabled from inside it, so the
+    // input below takes the same press and places the cursor.
+    TouchArea {
+        enabled: root.tab-focused;
+        mouse-cursor: MouseCursor.text;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { root.tab-focused = false; }
+        }
+    }
+
+    if root.focused || (input.has-focus && root.tab-focused): FFFocusOutline {
         radius: Theme.radius-field;
     }
 

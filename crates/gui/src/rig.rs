@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -358,14 +358,17 @@ enum Command {
         hash: String,
         left: Arc<AtomicBool>,
     },
-    Close,
-    /// Moves the open axis by `steps` of `step_nm`.
+    /// Closes the open rig. Carries the session's own handles to it, so the
+    /// last holder of the rail lets go on the worker's thread.
+    Close(Vec<Arc<dyn Axis>>),
+    /// Moves the open axis by `steps` of `step_nm`; `stop` stops it.
     Jog {
         steps: i64,
         step_nm: u64,
+        stop: Arc<AtomicBool>,
     },
-    /// Moves the open axis to a position.
-    GoTo(i64),
+    /// Moves the open axis to a position; `stop` stops it.
+    GoTo(i64, Arc<AtomicBool>),
     /// Sweeps the open rig for the capture range; `control` stops it.
     Search {
         from_nm: i64,
@@ -568,6 +571,8 @@ fn run(
             });
             return false;
         }
+        // The old rail is let go before a new one is searched for.
+        drop(open_rig.take());
         match open(profile, config_dir, out) {
             Ok(rig) => {
                 send(Event::opened(&rig, left, test));
@@ -671,19 +676,26 @@ fn run(
             }
             #[cfg(not(feature = "capture-process"))]
             Command::Confirm { .. } => {}
-            Command::Close => {
+            Command::Close(handles) => {
+                drop(handles);
                 open_rig = None;
                 let _ = std::fs::remove_dir_all(out);
                 send(Event::Closed);
             }
-            Command::Jog { steps, step_nm } => {
+            Command::Jog {
+                steps,
+                step_nm,
+                stop,
+            } => {
+                let stopped = || halted() || stop.load(Ordering::SeqCst);
                 send(move_axis(open_rig.as_ref(), halted(), |axis| {
-                    setup::jog(axis, steps, step_nm).map(|j| j.raised.then_some(j.step_nm))
+                    setup::jog(axis, steps, step_nm, stopped).map(|j| j.raised.then_some(j.step_nm))
                 }));
             }
-            Command::GoTo(target_nm) => {
+            Command::GoTo(target_nm, stop) => {
+                let stopped = || halted() || stop.load(Ordering::SeqCst);
                 send(move_axis(open_rig.as_ref(), halted(), |axis| {
-                    setup::go_to(axis, target_nm).map(|_| None)
+                    setup::go_to(axis, target_nm, stopped).map(|_| None)
                 }));
             }
             Command::Search {
@@ -1627,7 +1639,8 @@ impl RigEditor {
     pub fn edit_name(&mut self, text: &str) {
         self.name = text.to_string();
         self.name_error = match profile::path(Path::new(""), text) {
-            Err(err) => Some(Text::plain(err.to_string())),
+            // The only refusal of a path.
+            Err(_) => Some(Text::new(TextKey::ProfileNameInvalid).value(text)),
             Ok(_)
                 if self.original.as_deref() != Some(text)
                     && self.taken.iter().any(|name| name == text) =>
@@ -2142,6 +2155,8 @@ pub struct RigSession {
     test_dismissed: bool,
     /// Stops the latest connection test; each run has its own.
     test_stop: Arc<AtomicBool>,
+    /// Stops the latest jog or go-to; each move has its own.
+    move_stop: Arc<AtomicBool>,
     /// The `left` flag of every connect sent for the chosen profile.
     connect_left: Arc<AtomicBool>,
     /// Commands sent and not yet answered.
@@ -2152,6 +2167,9 @@ pub struct RigSession {
     /// The open rig's axis, kept so a stop reaches it while the worker blocks
     /// in a move.
     axis_handle: Option<Arc<dyn Axis>>,
+    /// The axis a queued `Close` will let go of, so a stop still reaches it
+    /// until the rig is closed.
+    closing_axis: Option<Weak<dyn Axis>>,
     /// The last position read back; it stays at the start while a move runs.
     position_nm: Option<i64>,
     moving: bool,
@@ -2910,24 +2928,29 @@ impl RigSession {
         self.moving || self.sweeping() || self.capturing() || self.testing()
     }
 
-    fn start_move(&mut self, command: Command) {
+    fn start_move(&mut self, command: impl FnOnce(Arc<AtomicBool>) -> Command) {
         if self.status() != RigStatus::Connected || self.rail_moving() {
             return;
         }
         self.moving = true;
         self.last_move = MoveReport::default();
-        self.send(command);
+        self.move_stop = Arc::default();
+        self.send(command(Arc::clone(&self.move_stop)));
     }
 
     /// Moves the connected axis by `steps` of `step_nm`; ignored while
     /// [`Self::rail_moving`].
     pub(crate) fn jog(&mut self, steps: i64, step_nm: u64) {
-        self.start_move(Command::Jog { steps, step_nm });
+        self.start_move(|stop| Command::Jog {
+            steps,
+            step_nm,
+            stop,
+        });
     }
 
     /// Moves the connected axis to `target_nm`; ignored as [`Self::jog`] is.
     pub(crate) fn go_to(&mut self, target_nm: i64) {
-        self.start_move(Command::GoTo(target_nm));
+        self.start_move(|stop| Command::GoTo(target_nm, stop));
     }
 
     /// Sweeps the connected rig from `from_nm` toward `to_nm` for the capture
@@ -2963,13 +2986,17 @@ impl RigSession {
         });
     }
 
-    /// The sequencer's settings: the TIMING values the user `typed` over the
-    /// chosen profile's.
-    fn sequencer_settings(&self, typed: ParamValues) -> Settings {
+    /// The TIMING values the user `typed` over the chosen profile's; with
+    /// nothing typed, what an untyped field stands for.
+    pub(crate) fn timing_over_profile(&self, typed: ParamValues) -> ParamValues {
         let profile = self.selected.as_ref().map(|(_, p)| p);
-        let values = profile::layer_mechanics(profile, &SEQUENCER_PARAMS, typed).expect(
+        profile::layer_mechanics(profile, &SEQUENCER_PARAMS, typed).expect(
             "a loaded profile and the typed TIMING values are validated against this schema",
-        );
+        )
+    }
+
+    fn sequencer_settings(&self, typed: ParamValues) -> Settings {
+        let values = self.timing_over_profile(typed);
         let resolved = params::resolve_in(&SEQUENCER_PARAMS, &values, None, &host::snapshot())
             .expect("layered mechanics resolve against their own schema");
         Settings::from_values(&params::resolved_values(&resolved))
@@ -3107,8 +3134,10 @@ impl RigSession {
         if let Some(control) = &self.sweep_control {
             self.sweep_stopping = true;
             spawn_stop(control);
-        } else if let Some(axis) = self.axis_handle.as_ref().filter(|_| self.moving) {
-            spawn_axis_stop(axis);
+        } else if let Some(axis) = self.stop_handle().filter(|_| self.moving) {
+            // Raised before the stop, so the move cannot start after it.
+            self.move_stop.store(true, Ordering::SeqCst);
+            spawn_axis_stop(&axis);
         }
     }
 
@@ -3120,8 +3149,8 @@ impl RigSession {
         }
         // Raised before the stop, so the test starts no move after it.
         self.test_stop.store(true, Ordering::SeqCst);
-        if let Some(axis) = &self.axis_handle {
-            spawn_axis_stop(axis);
+        if let Some(axis) = self.stop_handle() {
+            spawn_axis_stop(&axis);
         }
     }
 
@@ -3140,22 +3169,27 @@ impl RigSession {
         worker.halt.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(10);
         // A stopped test is dropped: its failure says nothing about the rig.
-        let testing =
-            self.axis_handle.is_some() && self.test.take_if(|test| test.running()).is_some();
+        let stop_axis = self.stop_handle();
+        let testing = stop_axis.is_some() && self.test.take_if(|test| test.running()).is_some();
         let run = self
             .capture_control
             .as_ref()
             .or(self.sweep_control.as_ref());
-        let stopped = match (run, &self.axis_handle) {
+        let stopped = match (run, &stop_axis) {
             (Some(control), _) => control.stop(),
             (None, Some(axis)) if self.moving || testing => axis.stop(),
             _ => Ok(()),
         };
+        // Let go before the close, so the worker is the rail's last holder.
+        drop(stop_axis);
         if let Err(err) = stopped {
             tracing::warn!(%err, "the rail refused the stop at shutdown");
         }
         // Not `send`: a worker that has died must not abort the shutdown.
-        if worker.commands.send(Command::Close).is_ok() {
+        let handles = self.take_handles();
+        if let Some(worker) = &self.worker
+            && worker.commands.send(Command::Close(handles)).is_ok()
+        {
             self.pending += 1;
         }
         while let Some(worker) = &self.worker {
@@ -3190,6 +3224,32 @@ impl RigSession {
         }
     }
 
+    /// The axis a stop can reach: the connected one, or one whose close is
+    /// queued behind the command that runs.
+    fn stop_handle(&self) -> Option<Arc<dyn Axis>> {
+        self.axis_handle
+            .clone()
+            .or_else(|| self.closing_axis.as_ref()?.upgrade())
+    }
+
+    /// The session's own handles to the rig, taken so the worker can let go of
+    /// them with its close.
+    fn take_handles(&mut self) -> Vec<Arc<dyn Axis>> {
+        if let Some(axis) = &self.axis_handle {
+            self.closing_axis = Some(Arc::downgrade(axis));
+        }
+        [self.axis_handle.take(), self.second_axis_handle.take()]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Queues the worker's close of the rig, with the session's own handles.
+    fn close(&mut self) {
+        let handles = self.take_handles();
+        self.send(Command::Close(handles));
+    }
+
     /// Cancels every connect sent for the chosen profile and closes the rig it
     /// opened or is opening.
     fn leave_profile(&mut self) {
@@ -3201,7 +3261,7 @@ impl RigSession {
             Some(RigStatus::Connected | RigStatus::Connecting)
         ) || self.testing()
         {
-            self.send(Command::Close);
+            self.close();
         }
     }
 
@@ -3221,7 +3281,7 @@ impl RigSession {
     /// Closes the open rig; ignored while a capture runs.
     pub fn disconnect(&mut self) {
         if matches!(self.status, Some(RigStatus::Connected)) && !self.capturing() {
-            self.send(Command::Close);
+            self.close();
         }
     }
 
@@ -3349,7 +3409,7 @@ impl RigSession {
                 cause: FailureCause::Outcome(outcome),
                 message: err.to_string(),
             });
-            self.send(Command::Close);
+            self.close();
         }
         lost
     }
@@ -3481,7 +3541,7 @@ impl RigSession {
                         cause: FailureCause::Outcome(outcome),
                         message,
                     });
-                    self.send(Command::Close);
+                    self.close();
                 }
             }
             Event::Moved {
@@ -3663,6 +3723,7 @@ impl RigSession {
                 self.axis = None;
                 self.axis_handle = None;
                 self.second_axis_handle = None;
+                self.closing_axis = None;
                 self.position_nm = None;
                 self.moving = false;
                 self.frame_source = false;
@@ -4953,12 +5014,18 @@ mod editor_tests {
         assert!(!s.save_editor());
         assert_eq!(file(&config, "taken"), before);
         editor(&mut s).edit_name("bad name");
-        let refused = profile::path(&dir(&config), "bad name").unwrap_err();
         assert_eq!(
             editor(&mut s).name_error,
-            Some(Text::plain(refused.to_string()))
+            Some(Text::new(TextKey::ProfileNameInvalid).value("bad name"))
         );
         assert!(!editor(&mut s).can_save());
+        editor(&mut s).edit_name("");
+        let empty = editor(&mut s).name_error.clone().expect("refused");
+        assert_ne!(empty.key, TextKey::Plain, "a plain text stays English");
+        assert_eq!(
+            english(&empty),
+            "\"\" is not a profile name; use letters, digits, '-' and '_'"
+        );
         editor(&mut s).edit_name("mine");
         assert_eq!(editor(&mut s).name_error, None);
         assert!(editor(&mut s).can_save());
@@ -6256,6 +6323,95 @@ mod editor_tests {
             assert!(!s.moving());
         }
 
+        /// How long a [`SlowDrop`] takes to let go.
+        const DROP_TAKES: Duration = Duration::from_millis(300);
+        /// Longer than a call on the window's thread may take, shorter than
+        /// [`DROP_TAKES`].
+        const BLOCKED: Duration = Duration::from_millis(250);
+
+        /// An axis whose drop takes [`DROP_TAKES`], then notes the thread it
+        /// ran on; the note is made only once the drop has ended.
+        struct SlowDrop {
+            inner: Arc<dyn Axis>,
+            dropped_on: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                thread::sleep(DROP_TAKES);
+                *self.dropped_on.lock().unwrap() =
+                    Some(thread::current().name().unwrap_or_default().to_string());
+            }
+        }
+
+        impl Axis for SlowDrop {
+            fn capabilities(&self) -> AxisCapabilities {
+                self.inner.capabilities()
+            }
+
+            fn move_to(&self, target_nm: i64) -> Result<(), CaptureError> {
+                self.inner.move_to(target_nm)
+            }
+
+            fn position(&self) -> Result<i64, CaptureError> {
+                self.inner.position()
+            }
+
+            fn stop(&self) -> Result<(), CaptureError> {
+                self.inner.stop()
+            }
+        }
+
+        #[test]
+        fn the_session_s_handle_is_released_on_the_worker_before_the_next_connect() {
+            for case in ["disconnect", "lost device"] {
+                let (_config, mut s) = session(&[("sim", simulator(""))]);
+                connected(&mut s, "sim");
+                let dropped_on = Arc::new(Mutex::new(None));
+                s.axis_handle = Some(Arc::new(SlowDrop {
+                    inner: s.axis_handle.take().expect("the rig is connected"),
+                    dropped_on: Arc::clone(&dropped_on),
+                }));
+                let began = Instant::now();
+                if case == "disconnect" {
+                    s.disconnect();
+                } else {
+                    let gone = CaptureError::new(ErrorKind::NotConnected, "gone");
+                    assert!(s.close_lost_device(&gone));
+                }
+                s.connect();
+                let sent = began.elapsed();
+                assert!(
+                    sent < BLOCKED,
+                    "{case}: the close and the connect took {sent:?}"
+                );
+
+                // Polls until `Opened` is applied; the drop must have ended by then.
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut longest_poll = Duration::ZERO;
+                while s.status() != RigStatus::Connected {
+                    let began = Instant::now();
+                    s.poll();
+                    longest_poll = longest_poll.max(began.elapsed());
+                    assert!(
+                        Instant::now() < deadline,
+                        "{case}: no connection in a minute"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(
+                    dropped_on.lock().unwrap().as_deref(),
+                    Some("rig"),
+                    "{case}: the handle had ended on the rig worker's thread when Opened was applied"
+                );
+                assert!(
+                    longest_poll < BLOCKED,
+                    "{case}: a poll on the window's thread took {longest_poll:?}"
+                );
+                settle(&mut s);
+            }
+        }
+
         /// An axis that notes each stop it receives and passes the calls on.
         struct SpyAxis {
             inner: Arc<dyn Axis>,
@@ -6349,6 +6505,20 @@ mod editor_tests {
             drop(s);
             let stopped = at_rest(&*axis);
             assert!(start < stopped && stopped < 90 * MM, "{stopped}");
+        }
+
+        #[test]
+        fn a_stop_that_reaches_the_rail_before_the_move_still_halts_it() {
+            let (_config, mut s) = session(&[("sim", simulator(""))]);
+            connected(&mut s, "sim");
+            let axis = s.axis_handle.clone().expect("the rig is connected");
+            // A stop the rail never acts on: what a stop on a resting axis does.
+            let _spy = spy(&mut s, true);
+            s.go_to(90 * MM);
+            s.stop_motion();
+            settle(&mut s);
+            let stopped = at_rest(&*axis);
+            assert!(stopped < 90 * MM, "the whole move ran, to {stopped} nm");
         }
 
         #[test]
@@ -6823,7 +6993,7 @@ mod editor_tests {
             s.apply(Event::Closed);
             leave(&mut s);
             let last = sent.try_iter().last();
-            assert!(matches!(last, Some(Command::Close)), "disconnect, test");
+            assert!(matches!(last, Some(Command::Close(_))), "disconnect, test");
 
             // End to end, on a worker that answers slowly.
             let slow = simulator("command_latency_ms = 500");

@@ -46,10 +46,14 @@ fn wait_export(controller: &mut AppController) {
     }
 }
 
-/// The only test in this binary that reaches the real save picker: the save
-/// folder is process-wide and set once.
+/// Alone in its process: the save folder is process-wide and set once.
 #[test]
 fn save_folder_receives_the_export_under_its_proposed_name() {
+    if common::ran_in_child(
+        "checkpoint_export::save_folder_receives_the_export_under_its_proposed_name",
+    ) {
+        return;
+    }
     let folder = common::tree("save_folder_export_out");
     focusforge_gui::picker::set_save_folder(folder.clone());
     let mut controller = scratch_controller("save_folder_export");

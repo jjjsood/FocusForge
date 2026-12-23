@@ -346,7 +346,7 @@ fn capture_profile_mechanics_reach_test_jog_and_run_and_a_flag_beats_them() {
         output.stdout
     );
 
-    // run: a prerun of 20 mm leaves the travel; --set brings it back.
+    // run: a prerun of 20 mm is shortened to the travel. The
     save(
         "capture_profile_precedence",
         &dir,
@@ -379,9 +379,6 @@ fn capture_profile_mechanics_reach_test_jog_and_run_and_a_flag_beats_them() {
         run("capture_profile_precedence", &args)
     };
     let output = run_with(&[]);
-    assert_eq!(output.code, Some(1));
-    assert!(output.stderr.contains("prerun"), "{}", output.stderr);
-    let output = run_with(&["--set", "prerun_mm=0.1"]);
     assert!(output.success, "{}", output.stderr);
 }
 

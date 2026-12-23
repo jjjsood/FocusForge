@@ -2,7 +2,7 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: focusforge-ui VERSION\n"
-"POT-Creation-Date: 2026-12-16 19:59+0000\n"
+"POT-Creation-Date: 2026-12-23 19:04+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -571,9 +571,8 @@ msgctxt "Row label, accessibility description"
 msgid "required"
 msgstr ""
 
-#: crates/ui/ui/components/ff_search_field.slint
-#: crates/ui/ui/shell/projects_overlay/rail.slint
-#: crates/ui/ui/shell_state.slint crates/ui/ui/texts.slint
+#: crates/ui/ui/components/ff_search_field.slint crates/ui/ui/shell_state.slint
+#: crates/ui/ui/texts.slint
 msgctxt "keyboard key"
 msgid "Ctrl"
 msgstr ""
@@ -845,9 +844,9 @@ msgstr ""
 #: crates/ui/ui/param_texts.slint
 msgctxt "Setting help, stacking/laplacian range-projection-radius"
 msgid ""
-"Radius in pixels of the smallest area outside the source brightness range "
-"that range projection corrects; smaller values also correct thinner rims but "
-"change more pixels in noisy images."
+"Radius in pixels over which range projection averages brightness before it "
+"compares the result with the source frames; smaller values leave less of a "
+"dark ring, larger values correct more softly but leave more of it."
 msgstr ""
 
 #: crates/ui/ui/param_texts.slint
@@ -2896,11 +2895,6 @@ msgid "New project"
 msgstr ""
 
 #: crates/ui/ui/shell/projects_overlay/rail.slint
-msgctxt "keyboard key"
-msgid "N"
-msgstr ""
-
-#: crates/ui/ui/shell/projects_overlay/rail.slint
 msgctxt "Projects rail, new tooltip"
 msgid "Start a project from a folder of images"
 msgstr ""
@@ -2908,11 +2902,6 @@ msgstr ""
 #: crates/ui/ui/shell/projects_overlay/rail.slint
 msgctxt "Projects rail, action"
 msgid "Open project…"
-msgstr ""
-
-#: crates/ui/ui/shell/projects_overlay/rail.slint
-msgctxt "keyboard key"
-msgid "O"
 msgstr ""
 
 #: crates/ui/ui/shell/projects_overlay/rail.slint
@@ -2926,11 +2915,6 @@ msgid "Save project"
 msgstr ""
 
 #: crates/ui/ui/shell/projects_overlay/rail.slint
-msgctxt "keyboard key"
-msgid "S"
-msgstr ""
-
-#: crates/ui/ui/shell/projects_overlay/rail.slint
 msgctxt "Projects rail, save tooltip"
 msgid "Write the current project to its file"
 msgstr ""
@@ -2938,11 +2922,6 @@ msgstr ""
 #: crates/ui/ui/shell/projects_overlay/rail.slint
 msgctxt "Projects rail, action"
 msgid "Close project"
-msgstr ""
-
-#: crates/ui/ui/shell/projects_overlay/rail.slint
-msgctxt "keyboard key"
-msgid "W"
 msgstr ""
 
 #: crates/ui/ui/shell/projects_overlay/rail.slint
@@ -3072,7 +3051,7 @@ msgstr ""
 
 #: crates/ui/ui/shell/settings_modal.slint
 msgctxt "Settings window, tab"
-msgid "Shortcuts"
+msgid "Input"
 msgstr ""
 
 #: crates/ui/ui/shell/settings_modal.slint
@@ -3296,6 +3275,38 @@ msgstr ""
 #: crates/ui/ui/shell/settings_modal/diagnostics_panel.slint
 msgctxt "Diagnostics, button tooltip"
 msgid "Write the support file to the destination"
+msgstr ""
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, section heading"
+msgid "Trackpad"
+msgstr ""
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, row label"
+msgid "Trackpad gestures (Beta)"
+msgstr ""
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, switch name"
+msgid "Trackpad gestures"
+msgstr ""
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, note under the trackpad switch"
+msgid ""
+"Two fingers pan the image, a pinch zooms it. Turn this off if your trackpad "
+"behaves oddly."
+msgstr ""
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, save-failure note"
+msgid "Applies until you quit."
+msgstr ""
+
+#: crates/ui/ui/shell/settings_modal/input_map_tab.slint
+msgctxt "Input tab, section heading"
+msgid "Shortcuts"
 msgstr ""
 
 #: crates/ui/ui/shell/settings_modal/performance_tab.slint
@@ -3616,6 +3627,26 @@ msgid "None yet — fuse a stack"
 msgstr ""
 
 #: crates/ui/ui/shell_state.slint
+msgctxt "keyboard key"
+msgid "N"
+msgstr ""
+
+#: crates/ui/ui/shell_state.slint
+msgctxt "keyboard key"
+msgid "O"
+msgstr ""
+
+#: crates/ui/ui/shell_state.slint
+msgctxt "keyboard key"
+msgid "S"
+msgstr ""
+
+#: crates/ui/ui/shell_state.slint
+msgctxt "keyboard key"
+msgid "W"
+msgstr ""
+
+#: crates/ui/ui/shell_state.slint
 msgctxt "Support file, button"
 msgid "Create support file"
 msgstr ""
@@ -3825,7 +3856,21 @@ msgstr ""
 
 #: crates/ui/ui/texts.slint
 msgctxt "Live stack notification, message"
-msgid "The graphics card stopped responding. The capture goes on."
+msgid ""
+"The graphics card stopped responding or ran out of memory. The capture goes "
+"on."
+msgstr ""
+
+#: crates/ui/ui/texts.slint
+msgctxt "Editor notification, title"
+msgid "Preview not updated"
+msgstr ""
+
+#: crates/ui/ui/texts.slint
+msgctxt "Editor notification, message"
+msgid ""
+"The graphics card ran out of memory. The image shown may be out of date; "
+"your edits are kept."
 msgstr ""
 
 #: crates/ui/ui/texts.slint
@@ -6259,6 +6304,11 @@ msgstr ""
 #: crates/ui/ui/texts.slint
 msgctxt "Rig editor, line under the profile name"
 msgid "Name already used"
+msgstr ""
+
+#: crates/ui/ui/texts.slint
+msgctxt "Rig editor, line under the profile name; 0 = the name typed"
+msgid "\"{0}\" is not a profile name; use letters, digits, '-' and '_'"
 msgstr ""
 
 #: crates/ui/ui/texts.slint

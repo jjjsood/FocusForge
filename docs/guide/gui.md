@@ -285,7 +285,7 @@ to main window**) or close the second window with its **x**.
 ## Keyboard shortcuts
 
 The mouse gestures are described under [Zoom and pan](#zoom-and-pan). The
-settings window's **Shortcuts** section lists every key and gesture in effect
+settings window's **Input** section lists every key and gesture in effect
 and lets you change the keys; see
 [Shortcuts](settings-window.md#shortcuts). Up and Down move through the frame
 list once you have clicked a row, and Escape closes the dialog or overlay in

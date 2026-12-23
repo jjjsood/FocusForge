@@ -133,11 +133,11 @@
 //! smaller margin is exact. [`score_radius`] keeps reading the pyramid-only
 //! [`crate::tile::plan::margin_for_levels`].
 //!
-//! With `range-projection` on, the composite also depends on the opening
-//! (`range-projection-radius` on each side of a pixel) and on the 3 x 3 vote
-//! after it, so the reach grows by `2r + 1` px: at the default `r = 4` (9 px)
-//! 41 at `N = 3` (margin 48), 77 at 4 (80), 149 at 5 (160); at the largest
-//! `r = 8` (17 px) 49 (56), 85 (96), 157 (160).
+//! With `range-projection` on, the composite also depends on the smoothing
+//! of the lumas ([`range_projection`]), so the reach grows by its half-width:
+//! 9, 14 and 18 px at radius 2, 3 and 4 and 20 px from 5 up. At the default
+//! radius that is 50 px at `N = 3` (margin 56), 86 at 4 (96) and 158 at 5
+//! (160).
 //!
 //! | level `k` | cone at fixed radius 1, `62 + 2^k` | cone with `W = 6`, `62 + 2^k * r_k` |
 //! |---|---|---|
@@ -151,9 +151,9 @@ use std::sync::{Arc, LazyLock};
 
 use crate::algorithm::{AlgorithmError, Sharpness, StackAlgorithm, TileCtx, TileOutput};
 use crate::fuse::error::{algorithm_error, missing_key};
-use crate::fuse::pyramid::{build_reusing, build_reusing_with};
+use crate::fuse::pyramid::build_reusing;
 use crate::fuse::range_projection::{
-    self, LumaRange, RANGE_OPEN_RADIUS, RANGE_OPEN_RADIUS_BOUNDS, project,
+    self, RANGE_OPEN_RADIUS, RANGE_OPEN_RADIUS_BOUNDS, SmoothedRange,
 };
 use crate::fuse::sharpness::uncovered_distance;
 use crate::fuse::{Plane, Pyramid, max_levels};
@@ -299,9 +299,9 @@ static PARAMS: LazyLock<Vec<ParamDesc>> = LazyLock::new(|| {
     let range_projection_radius = ParamDesc {
         id: "range-projection-radius".to_string(),
         label: "Range projection radius".to_string(),
-        help: "Radius in pixels of the smallest area outside the source brightness \
-               range that range projection corrects; smaller values also correct \
-               thinner rims but change more pixels in noisy images."
+        help: "Radius in pixels over which range projection averages brightness before \
+               it compares the result with the source frames; smaller values leave less \
+               of a dark ring, larger values correct more softly but leave more of it."
             .to_string(),
         kind: ParamKind::Int {
             min: RANGE_OPEN_RADIUS_BOUNDS.0,
@@ -610,8 +610,8 @@ impl StackAlgorithm for Laplacian {
     /// level, and the current score. An `f32` output adds 2 B per sample. Featureless
     /// smoothing adds an `f64` sum per sample and, per pixel, the score sum and
     /// count (12 B).
-    /// Range projection adds two `f32` luma bounds and two `u16` frame
-    /// indices per pixel.
+    /// Range projection adds six `f32` planes: the two smoothed luma bounds,
+    /// the smoothed luma, the smoothing's scratch and two smoothed coverages.
     fn working_bytes_per_pixel(
         &self,
         cfg: &ParamValues,
@@ -620,7 +620,7 @@ impl StackAlgorithm for Laplacian {
     ) -> u64 {
         let per_sample = if format == SampleFormat::F32 { 17 } else { 15 };
         let range = if range_projection::requested(cfg) {
-            12
+            24
         } else {
             0
         };
@@ -637,8 +637,8 @@ impl StackAlgorithm for Laplacian {
     }
 
     /// The composite's dependency cone (`composite_reach`) on the `levels`
-    /// decimation grid, widened by the opening and the vote's neighbourhood
-    /// when range projection is on.
+    /// decimation grid, widened by the luma smoothing when range projection
+    /// is on.
     fn tile_support(&self, cfg: &ParamValues) -> TileSupport {
         let levels = cfg
             .get("levels")
@@ -646,7 +646,7 @@ impl StackAlgorithm for Laplacian {
             .map(|levels| levels.max(0) as u32)
             .unwrap_or(0);
         let projection = if range_projection::requested(cfg) {
-            2 * range_projection::opening_radius(cfg) + 1
+            range_projection::smoothing_reach(range_projection::radius_setting(cfg))
         } else {
             0
         };
@@ -660,7 +660,7 @@ impl StackAlgorithm for Laplacian {
         Some(FuseMethod::Laplacian {
             levels: self.tile_support(cfg).decimation_levels,
             range_projection: range_projection::requested(cfg)
-                .then(|| range_projection::opening_radius(cfg)),
+                .then(|| range_projection::radius_setting(cfg)),
         })
     }
 
@@ -713,7 +713,8 @@ impl Laplacian {
         if projecting {
             range_projection::check_channels(spp)?;
         }
-        let mut range = projecting.then(|| LumaRange::new(width as usize * height as usize));
+        let mut range = projecting
+            .then(|| SmoothedRange::new(width, height, range_projection::radius_setting(cfg)));
 
         // Frame 0's pyramid seeds the running best -- streaming, never
         // `frame_count` pyramids at once.
@@ -725,27 +726,18 @@ impl Laplacian {
         let mut score_scratch = ScoreScratch::default();
         let mut current_score: Vec<f32> = Vec::new();
         ctx.for_each_frame_as::<S>(|f, samples, covered| {
-            let current = match range.as_mut() {
-                Some(range) => build_reusing_with(
-                    samples.len(),
-                    width,
-                    height,
-                    spp,
-                    levels,
-                    spare.take(),
-                    &mut scratch,
-                    |data| range.fold_widening(f, samples, covered, data),
-                ),
-                None => build_reusing(
-                    samples,
-                    width,
-                    height,
-                    spp,
-                    levels,
-                    spare.take(),
-                    &mut scratch,
-                ),
+            if let Some(range) = range.as_mut() {
+                range.fold(samples, covered);
             }
+            let current = build_reusing(
+                samples,
+                width,
+                height,
+                spp,
+                levels,
+                spare.take(),
+                &mut scratch,
+            )
             .map_err(algorithm_error("laplacian"))?;
             let masks = covered.map(|covered| EligibleMasks::new(covered, width, height, levels));
 
@@ -902,13 +894,8 @@ impl Laplacian {
 
         let collapsed = best.into_collapsed();
         let mut samples: Vec<O> = collapsed.data().iter().map(|&v| O::narrow(v)).collect();
-        if let Some(range) = &range {
-            project::<S, O>(
-                ctx,
-                &mut samples,
-                range,
-                range_projection::opening_radius(cfg),
-            )?;
+        if let Some(range) = &mut range {
+            range.apply(&mut samples);
         }
 
         // Level-0 winner is the Z-Map; `levels >= 1` is enforced by the
@@ -1922,16 +1909,19 @@ mod tests {
 
     #[test]
     fn range_projection_widens_the_tile_reach() {
-        for (levels, reach, margin) in [(3i64, 41, 48), (4, 77, 80), (5, 149, 160)] {
-            let on = Laplacian.tile_support(&cfg_projecting(levels, true));
-            assert_eq!((on.reach_px, on.margin()), (reach, margin), "on, {levels}");
-            assert_eq!(on.decimation_levels, levels as u32);
-        }
-        // Reach is the cone plus 2r + 1; the margin is that rounded up to the
-        // 2^levels grid, and at 5 levels stays at 160 px for every radius.
+        // The kernel's half-width: 4 sigma of 4.5 px x radius / 4, cut at 20.
+        let kernels = [
+            (2i64, 9),
+            (3, 14),
+            (4, 18),
+            (5, 20),
+            (6, 20),
+            (7, 20),
+            (8, 20),
+        ];
         for (levels, cone) in [(3i64, 32u32), (4, 68), (5, 140)] {
-            for radius in 2..=8i64 {
-                let reach = cone + 2 * radius as u32 + 1;
+            for (radius, kernel) in kernels {
+                let reach = cone + kernel;
                 let on = Laplacian.tile_support(&cfg_projecting_at(levels, true, radius));
                 assert_eq!(
                     (on.reach_px, on.margin()),
@@ -1941,20 +1931,10 @@ mod tests {
                 assert_eq!(on.decimation_levels, levels as u32);
             }
         }
-        for (levels, radius, reach, margin) in [
-            (3i64, 2, 37, 40),
-            (4, 2, 73, 80),
-            (5, 2, 145, 160),
-            (3, 8, 49, 56),
-            (4, 8, 85, 96),
-            (5, 8, 157, 160),
-        ] {
-            let on = Laplacian.tile_support(&cfg_projecting_at(levels, true, radius));
-            assert_eq!(
-                (on.reach_px, on.margin()),
-                (reach, margin),
-                "{levels} levels, radius {radius}"
-            );
+        // The default radius; at 5 levels the margin stays at 160 px.
+        for (levels, reach, margin) in [(3i64, 50, 56), (4, 86, 96), (5, 158, 160)] {
+            let on = Laplacian.tile_support(&cfg_projecting(levels, true));
+            assert_eq!((on.reach_px, on.margin()), (reach, margin), "on, {levels}");
         }
         for (levels, reach, margin) in [(3i64, 32, 32), (4, 68, 80), (5, 140, 160)] {
             for cfg in [
@@ -2058,13 +2038,13 @@ mod tests {
     }
 
     #[test]
-    fn range_projection_off_reads_each_frame_once() {
+    fn range_projection_reads_each_frame_once() {
         let (size, rect) = (96u32, Rect::new(0, 0, 96, 96));
         let stack = ring_stack(size, 48, 48, 3);
         let off = cfg_projecting(3, false);
         let on = cfg_projecting(3, true);
 
-        for cfg in [cfg_with_levels(3), off.clone()] {
+        for cfg in [cfg_with_levels(3), off.clone(), on.clone()] {
             let ctx = TileCtx::on_demand(rect, 3, 3, &stack);
             Laplacian.fuse(&ctx, &cfg).unwrap();
             assert_eq!(ctx.frames_read(), 3, "u16 output");
@@ -2072,6 +2052,10 @@ mod tests {
             Laplacian.fuse_f32(&ctx, &cfg).unwrap();
             assert_eq!(ctx.frames_read(), 3, "f32 output");
         }
+        // Held per pixel while on: the lowest and highest smoothed luma, one
+        // luma plane, the smoothing's scratch, the coverage's denominator and
+        // the fully covered one.
+        let planes = 6 * size_of::<f32>() as u64;
         for (spp, bytes) in [(1, 35), (2, 50), (3, 65), (4, 80)] {
             assert_eq!(
                 Laplacian.working_bytes_per_pixel(&off, spp, SampleFormat::U16),
@@ -2079,29 +2063,227 @@ mod tests {
             );
             assert_eq!(
                 Laplacian.working_bytes_per_pixel(&on, spp, SampleFormat::U16),
-                bytes + 12
+                bytes + planes
             );
         }
 
-        // Nothing opened: one pass. Something opened: only the frames the opened pixels name are read again.
-        let flat = MemStack::new(
-            size,
-            size,
-            3,
-            vec![vec![30000u16; 96 * 96 * 3], vec![30000u16; 96 * 96 * 3]],
-        );
-        let ctx = TileCtx::on_demand(rect, 2, 3, &flat);
-        Laplacian.fuse(&ctx, &on).unwrap();
-        assert_eq!(ctx.frames_read(), 2, "nothing opened");
-
         let ctx = TileCtx::on_demand(rect, 3, 3, &stack);
         let projected = Laplacian.fuse(&ctx, &on).unwrap();
-        assert_eq!(ctx.frames_read(), 4, "something opened: one frame again");
         let ctx = TileCtx::on_demand(rect, 3, 3, &stack);
         assert!(
             projected.tile.samples != Laplacian.fuse(&ctx, &off).unwrap().tile.samples,
-            "the stack opens something"
+            "the stack is corrected"
         );
+    }
+
+    fn bits(samples: &[f32]) -> Vec<u32> {
+        samples.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// Coverage of a `size`-square frame: the pixels `inside` holds.
+    fn coverage(size: u32, inside: impl Fn(u32, u32) -> bool) -> Vec<bool> {
+        (0..size * size)
+            .map(|p| inside(p % size, p / size))
+            .collect()
+    }
+
+    /// The bits of `composite` after the correction over `frames` under `masks`.
+    fn corrected<S: Sample>(
+        size: u32,
+        frames: &[Vec<S>],
+        masks: &[Option<Vec<bool>>],
+        composite: &[f32],
+    ) -> Vec<u32> {
+        let mut range = SmoothedRange::new(size, size, 4);
+        for (frame, mask) in frames.iter().zip(masks) {
+            range.fold(frame, mask.as_deref());
+        }
+        let mut out = composite.to_vec();
+        range.apply(&mut out);
+        bits(&out)
+    }
+
+    /// `frames` with `value` in every sample their mask leaves uncovered.
+    fn outside<S: Sample>(frames: &[Vec<S>], masks: &[Option<Vec<bool>>], value: S) -> Vec<Vec<S>> {
+        let mut out = frames.to_vec();
+        for (frame, mask) in out.iter_mut().zip(masks) {
+            let mask = mask.as_ref().expect("every frame is masked");
+            for (sample, &covered) in frame.iter_mut().zip(mask) {
+                if !covered {
+                    *sample = value;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn range_projection_ignores_uncovered_samples() {
+        let size = 96u32;
+        let ring = ring_stack(size, 48, 48, 1);
+        // Frame 0 ends at column 64, frame 1 starts at column 32, and no frame
+        // covers the bottom right corner.
+        let hole = |x: u32, y: u32| x >= 64 && y >= 64;
+        let masks = [
+            Some(coverage(size, |x, y| x < 64 && !hole(x, y))),
+            Some(coverage(size, |x, y| x >= 32 && !hole(x, y))),
+            Some(coverage(size, |x, y| !hole(x, y))),
+        ];
+        let narrow = ring.frames.clone();
+        let wide: Vec<Vec<f32>> = narrow
+            .iter()
+            .map(|f| f.iter().map(|&v| f32::from(v)).collect())
+            .collect();
+        // Darker than every frame, so the whole covered region is corrected.
+        let composite = vec![10000.0f32; (size * size) as usize];
+
+        let base = corrected(size, &narrow, &masks, &composite);
+        assert!(base != bits(&composite), "the masked stack is corrected");
+        assert!(base.iter().all(|&v| f32::from_bits(v).is_finite()));
+        for value in [0, 65535] {
+            assert!(
+                corrected(size, &outside(&narrow, &masks, value), &masks, &composite) == base,
+                "u16 {value} outside the coverage changes the result"
+            );
+        }
+        for value in [f32::NAN, f32::INFINITY, -1e9] {
+            assert!(
+                corrected(size, &outside(&wide, &masks, value), &masks, &composite) == base,
+                "f32 {value} outside the coverage changes the result"
+            );
+        }
+
+        // A pixel no frame covers keeps the composite's value, whatever it is,
+        // and that value does not reach its neighbours.
+        for value in [10000.0f32, 0.0, 65535.0, f32::NAN] {
+            let mut holed = composite.clone();
+            for p in 0..size * size {
+                if hole(p % size, p / size) {
+                    holed[p as usize] = value;
+                }
+            }
+            let out = corrected(size, &narrow, &masks, &holed);
+            for p in 0..(size * size) as usize {
+                let (x, y) = (p as u32 % size, p as u32 / size);
+                let want = if hole(x, y) {
+                    holed[p].to_bits()
+                } else {
+                    base[p]
+                };
+                assert_eq!(out[p], want, "({x}, {y}) with {value} in the hole");
+            }
+        }
+
+        let all = vec![Some(coverage(size, |_, _| true)); 3];
+        let none = [None, None, None];
+        assert!(
+            corrected(size, &narrow, &all, &composite)
+                == corrected(size, &narrow, &none, &composite),
+            "an all-true mask differs from no mask"
+        );
+
+        // A flat frame smoothed over its covered pixels alone keeps its level up
+        // to its border, and so does a flat composite. The correction then
+        // clamps the composite to the levels of the frames covering the pixel.
+        let pixels = (size * size) as usize;
+        let levels = [20000.0f32, 30000.0, 24000.0];
+        let flat_frames = levels.map(|level| vec![level; pixels]);
+        for level in [10000.0f32, 50000.0] {
+            let out = corrected(size, &flat_frames, &masks, &vec![level; pixels]);
+            for (p, got) in out.into_iter().map(f32::from_bits).enumerate() {
+                let covering = levels
+                    .iter()
+                    .zip(&masks)
+                    .filter(|(_, mask)| mask.as_ref().is_some_and(|mask| mask[p]))
+                    .map(|(&level, _)| level);
+                let lo = covering.clone().reduce(f32::min);
+                let hi = covering.reduce(f32::max);
+                let want = lo.zip(hi).map_or(level, |(lo, hi)| level.clamp(lo, hi));
+                let (x, y) = (p as u32 % size, p as u32 / size);
+                assert!(
+                    (got - want).abs() <= 1.0,
+                    "flat {level} at ({x}, {y}): {got}, expected {want}"
+                );
+            }
+        }
+
+        let tiles: Vec<Tile> = narrow
+            .iter()
+            .map(|f| tile_of(size, size, 1, f.clone()))
+            .collect();
+        // The fusion hands each frame's coverage on: its result is the
+        // correction of the uncorrected composite under the same masks.
+        let run = |on: bool| {
+            let ctx = TileCtx::new(Rect::new(0, 0, size, size), &tiles).with_coverage(&masks);
+            both_outputs(&ctx, &cfg_projecting(3, on))
+        };
+        let (on, off) = (run(true), run(false));
+        assert!(on.0.tile.samples != off.0.tile.samples);
+        let off_wide: Vec<f32> = off.0.tile.samples.iter().map(|&v| v.widen()).collect();
+        let want: Vec<u16> = corrected(size, &narrow, &masks, &off_wide)
+            .into_iter()
+            .map(|v| u16::narrow(f32::from_bits(v)))
+            .collect();
+        assert!(on.0.tile.samples == want, "u16 fusion");
+        assert!(
+            bits(&on.1.tile.samples) == corrected(size, &narrow, &masks, &off.1.tile.samples),
+            "f32 fusion"
+        );
+        assert!(on.1.tile.samples.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn range_projection_leaves_a_flat_stack_unchanged() {
+        let size = 96u32;
+        for spp in [1u32, 2, 3, 4] {
+            for value in [0u16, 1, 30000, 65535] {
+                let frame = flat(size, size, spp, value);
+                let stack = MemStack::new(size, size, spp, vec![frame.clone(); 3]);
+                let ctx = TileCtx::on_demand(Rect::new(0, 0, size, size), 3, spp, &stack);
+                let out = Laplacian.fuse(&ctx, &cfg_projecting(3, true)).unwrap();
+                assert!(out.tile.samples == frame, "{spp} samples of {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn range_projection_keeps_the_f32_output() {
+        // Frames that agree left of column 128, outside the 16-bit range in
+        // both directions, and hold the ring right of it.
+        let (size, edge) = (224u32, 128u32);
+        let ring = ring_stack(size, 176, 112, 1);
+        let frames: Vec<Vec<f32>> = ring
+            .frames
+            .iter()
+            .map(|frame| {
+                (0..size * size)
+                    .map(|p| match (p % size, p / size) {
+                        (x, y) if x < edge && y < size / 2 => 70000.0,
+                        (x, _) if x < edge => -500.0,
+                        _ => f32::from(frame[p as usize]),
+                    })
+                    .collect()
+            })
+            .collect();
+        let stack = MemStack::new(size, size, 1, frames);
+        let run = |on: bool| {
+            let ctx = TileCtx::on_demand(Rect::new(0, 0, size, size), 3, 1, &stack);
+            Laplacian
+                .fuse_f32(&ctx, &cfg_projecting(3, on))
+                .unwrap()
+                .tile
+                .samples
+        };
+        let (on, off) = (run(true), run(false));
+        assert!(on != off, "the ring is corrected");
+        // Columns further from the ring's half than the correction reaches.
+        for y in 0..size {
+            for x in 0..32 {
+                let p = (y * size + x) as usize;
+                assert!(!(0.0..=65535.0).contains(&off[p]), "({x}, {y}): {}", off[p]);
+                assert_eq!(on[p].to_bits(), off[p].to_bits(), "({x}, {y})");
+            }
+        }
     }
 
     #[test]
@@ -2252,12 +2434,10 @@ mod tests {
             assert_tiled_across_the_interior_edge(3, radius);
         }
 
-        // The opening and the vote reach 2r + 1 px past the composite's cone.
-        // A faint stripe just inside the interior edge violates a band
-        // narrower than the opening disc; a bright stripe in the first column
-        // the cone alone does not read widens that band to the disc's width,
-        // so the interior pixels beside the faint stripe are opened only by a
-        // tile that reads it.
+        // The smoothing reaches past the composite's cone. A faint stripe just
+        // inside the interior edge leaves a ring that is corrected; a bright
+        // stripe in the first column the cone alone does not read changes the
+        // smoothed composite there, so only a tile that reads it agrees.
         let (width, height, interior) = (288u32, 48u32, 96u32);
         let on = cfg_projecting_at(levels, true, 8);
         let cone_only = TileSupport {
@@ -2268,8 +2448,8 @@ mod tests {
             width,
             height,
             &[
-                (interior - 6, 2, 300),
-                (interior + cone_only.margin(), 1, 25000),
+                (interior - 16, 2, 300),
+                (interior + cone_only.margin(), 16, 35000),
             ],
         );
         let tiled = |support: TileSupport| {
@@ -2285,7 +2465,7 @@ mod tests {
         );
         assert!(
             !tiled(cone_only)[0],
-            "radius 8: the cone's margin alone opens different pixels"
+            "radius 8: the cone's margin alone gives a different result"
         );
     }
 }

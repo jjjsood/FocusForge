@@ -6,6 +6,36 @@ Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 
 ## [Unreleased]
 
+### Added
+
+- **Trackpad gestures (Beta)** in Settings, on by default, turns the two-finger pan and the pinch zoom off; a two-finger scroll then acts as the mouse wheel. The Shortcuts section of Settings, where the switch sits above the list, is now called **Input**.
+- On macOS, on Linux under X11 (XWayland included) and on Windows with a precision touchpad, pinching over an image zooms it without steps toward the pointer, in the editor and in comparison windows. On Linux, moving the two fingers together while pinching pans the image in the same gesture. The next wheel step or zoom button goes to the next fixed stop.
+
+### Changed
+
+- On macOS, on Linux under X11 (XWayland included) and on Windows with a precision touchpad, a two-finger scroll over an image pans it in any direction instead of zooming or changing the brush size. With Shift, Ctrl or Alt held (on macOS Shift, ⌘ or Option) it does what the mouse wheel does.
+- Range projection corrects brightness in a new way, so fusing a stack again with it on gives a different result, and Range projection radius now sets how far brightness is averaged. A run that an earlier version left unfinished with Range projection on has to be started again.
+- Range projection now works on the graphics card too, so switching it on no longer moves the fuse to the processor.
+- With the brush's Preview setting on, the source shows more strongly inside the brush circle.
+- Every Bluetooth search and connect looks for the rail anew, and closing the rig releases it.
+- Text fields show the focus outline only when you reach them with the keyboard.
+
+### Fixed
+
+- A capture that starts at an end of the rail now runs instead of stopping on
+  the backlash run-up: the run-up is shortened to the travel, or left out on a
+  rail that reports none.
+- Range projection no longer leaves round patches or hard borders on noisy stacks.
+- When the graphics card runs out of memory while the editor shows or retouches an image, FocusForge no longer closes and loses unsaved strokes. A warning names graphics memory and your edits are kept.
+- Holding Alt shows the pipette cursor at once, without moving the pointer.
+- The first Alt+click on the image picks its frame; it was lost before.
+- In a dialog, Tab and Shift+Tab now move between its buttons.
+- Stopping the rail just as a move starts now stops it; the whole move could still run.
+- The Live stack tab shows the chosen rig profile's wait times for the fields you have not typed in, not the built-in ones.
+- The rig profile name field no longer keeps a discarded name after Cancel.
+- The zoom readout in the bottom bar keeps its width as the number changes.
+- A refused rig profile name is explained in the window's language.
+
 ## [0.4.1] - 2026-12-21
 
 ### Fixed

@@ -91,6 +91,8 @@ export component FFSearchPalette inherits Rectangle {
                         font-weight: Theme.text-emphasis.weight;
                         vertical-alignment: center;
                         single-line: true;
+                        selection-background-color: Theme.accent-default;
+                        selection-foreground-color: Theme.text-on-accent;
                         accessible-label: @tr("Search palette, input" => "Search tools");
 
                         edited => { root.edited(self.text); }

@@ -140,13 +140,6 @@ pub enum TimingCounter {
     /// Nanoseconds a project seal or append spent compressing and writing plane
     /// blobs into the container.
     SealCompressWriteNs,
-    /// Nanoseconds of host thread time the range-projection frame loop spent
-    /// re-reading source frames, summed over tiles. On the GPU path this
-    /// includes the waits on earlier frames, not the device time of the last
-    /// gather and the blend, which lands in [`Self::GpuTileWaitNs`].
-    RangeSecondPassNs,
-    /// Frame-tiles the range-projection frame loop sourced.
-    RangeSecondPassFrameTiles,
 }
 
 impl TimingCounter {
@@ -192,8 +185,6 @@ impl TimingCounter {
             Self::PrepareEqualizeNs => "prepare_equalize_ns",
             Self::SealReadHashNs => "seal_read_hash_ns",
             Self::SealCompressWriteNs => "seal_compress_write_ns",
-            Self::RangeSecondPassNs => "range_second_pass_ns",
-            Self::RangeSecondPassFrameTiles => "range_second_pass_frame_tiles",
         }
     }
 }
@@ -245,8 +236,6 @@ pub struct TimingSnapshot {
     pub prepare_equalize_ns: u64,
     pub seal_read_hash_ns: u64,
     pub seal_compress_write_ns: u64,
-    pub range_second_pass_ns: u64,
-    pub range_second_pass_frame_tiles: u64,
     pub gpu_execution_available: bool,
     pub presentation_available: bool,
     pub saturated: bool,
@@ -327,8 +316,6 @@ struct TimingState {
     prepare_equalize_ns: AtomicU64,
     seal_read_hash_ns: AtomicU64,
     seal_compress_write_ns: AtomicU64,
-    range_second_pass_ns: AtomicU64,
-    range_second_pass_frame_tiles: AtomicU64,
     saturated: AtomicBool,
     summary_emitted: AtomicBool,
 }
@@ -378,8 +365,6 @@ impl TimingState {
             prepare_equalize_ns: AtomicU64::new(0),
             seal_read_hash_ns: AtomicU64::new(0),
             seal_compress_write_ns: AtomicU64::new(0),
-            range_second_pass_ns: AtomicU64::new(0),
-            range_second_pass_frame_tiles: AtomicU64::new(0),
             saturated: AtomicBool::new(false),
             summary_emitted: AtomicBool::new(false),
         }
@@ -441,8 +426,6 @@ impl TimingState {
             TimingCounter::PrepareEqualizeNs => &self.prepare_equalize_ns,
             TimingCounter::SealReadHashNs => &self.seal_read_hash_ns,
             TimingCounter::SealCompressWriteNs => &self.seal_compress_write_ns,
-            TimingCounter::RangeSecondPassNs => &self.range_second_pass_ns,
-            TimingCounter::RangeSecondPassFrameTiles => &self.range_second_pass_frame_tiles,
         };
         saturating_add(slot, value, &self.saturated);
     }
@@ -505,10 +488,6 @@ impl TimingState {
             prepare_equalize_ns: self.prepare_equalize_ns.load(Ordering::Relaxed),
             seal_read_hash_ns: self.seal_read_hash_ns.load(Ordering::Relaxed),
             seal_compress_write_ns: self.seal_compress_write_ns.load(Ordering::Relaxed),
-            range_second_pass_ns: self.range_second_pass_ns.load(Ordering::Relaxed),
-            range_second_pass_frame_tiles: self
-                .range_second_pass_frame_tiles
-                .load(Ordering::Relaxed),
             gpu_execution_available: false,
             presentation_available: false,
             saturated: self.saturated.load(Ordering::Relaxed),
@@ -741,12 +720,6 @@ pub(crate) fn equalize_scope() -> ElapsedGuard {
     elapsed_guard(timing(), TimingCounter::PrepareEqualizeNs)
 }
 
-/// Charges the time until the guard drops to [`TimingCounter::RangeSecondPassNs`].
-/// Admits no span and reads the clock only when trace accounting is active.
-pub fn range_second_pass_scope() -> ElapsedGuard {
-    elapsed_guard(timing(), TimingCounter::RangeSecondPassNs)
-}
-
 /// Charges the time until the guard drops to [`TimingCounter::SealReadHashNs`].
 pub(crate) fn seal_read_hash_scope() -> ElapsedGuard {
     elapsed_guard(timing(), TimingCounter::SealReadHashNs)
@@ -876,8 +849,6 @@ pub fn emit_timing_summary() {
         prepare_equalize_ns = snapshot.prepare_equalize_ns,
         seal_read_hash_ns = snapshot.seal_read_hash_ns,
         seal_compress_write_ns = snapshot.seal_compress_write_ns,
-        range_second_pass_ns = snapshot.range_second_pass_ns,
-        range_second_pass_frame_tiles = snapshot.range_second_pass_frame_tiles,
         gpu_execution_available = snapshot.gpu_execution_available,
         presentation_available = snapshot.presentation_available,
         saturated = snapshot.saturated,

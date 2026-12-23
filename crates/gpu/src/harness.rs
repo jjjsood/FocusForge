@@ -22,8 +22,8 @@ use crate::budget::{
     PROBE_MIN_DEVICE_BYTES, PROBE_START_MULTIPLE, ProbeOutcome, UNCLAIMED_FLOOR, VramBudget,
     buffer_limit_shortfalls, depth_map_bytes_per_tile, device_bytes_per_tile, integrated_cap_for,
     integrated_device_budget, largest_buffer_bytes, max_tile_side, permit_bytes, probe_budget,
-    projects_range, range_projection_bytes, resident_frame_bytes, sharpness_bytes_per_tile,
-    tile_shortfall_message, weighted_average_bytes_per_tile,
+    range_projection_bytes, sharpness_bytes_per_tile, tile_shortfall_message,
+    weighted_average_bytes_per_tile,
 };
 use crate::device::{GpuError, SharedDevice, block_on, settled_device, shared_device};
 use crate::device_choice::MeasuredBackend;
@@ -171,15 +171,9 @@ impl GpuBackend {
     /// largest buffer the device's limits cannot take -- what wgpu validates a
     /// dispatch against, not the adapter's own headroom, which the message
     /// only names.
-    fn check_tile(
-        &self,
-        width: u32,
-        height: u32,
-        samples_per_pixel: u32,
-        range_projection: bool,
-    ) -> Result<(), GpuError> {
+    fn check_tile(&self, width: u32, height: u32, samples_per_pixel: u32) -> Result<(), GpuError> {
         let limits = self.device.limits();
-        let largest = largest_buffer_bytes(width, height, samples_per_pixel, range_projection);
+        let largest = largest_buffer_bytes(width, height, samples_per_pixel);
         let shortfalls = buffer_limit_shortfalls(
             largest,
             limits.max_storage_buffer_binding_size,
@@ -201,11 +195,10 @@ impl TileBackend for GpuBackend {
         self.device.info().clone()
     }
 
-    fn max_tile_size(&self, samples_per_pixel: u32, method: FuseMethod) -> u32 {
+    fn max_tile_size(&self, samples_per_pixel: u32) -> u32 {
         let limits = self.device.limits();
         max_tile_side(
             samples_per_pixel,
-            projects_range(method),
             limits.max_storage_buffer_binding_size,
             limits.max_buffer_size,
         )
@@ -226,7 +219,6 @@ impl TileBackend for GpuBackend {
             samples_per_pixel,
             method,
             any_warped(transforms),
-            transforms.len(),
             sample_format,
         );
         let budget = if self.integrated {
@@ -253,7 +245,6 @@ impl TileBackend for GpuBackend {
             samples_per_pixel,
             method,
             warped,
-            transforms.len(),
             sample_format,
         );
         let permit = permit_bytes(bytes, warped, self.integrated).max(1);
@@ -291,7 +282,6 @@ impl TileBackend for GpuBackend {
             samples_per_pixel,
             method,
             warped,
-            transforms.len(),
             sample_format,
         );
         let claim = self
@@ -314,7 +304,7 @@ impl TileBackend for GpuBackend {
         dst: Rect,
         transform: &Transform,
     ) -> Result<WarpedTile, AlignError> {
-        self.check_tile(dst.width, dst.height, samples_per_pixel, false)?;
+        self.check_tile(dst.width, dst.height, samples_per_pixel)?;
         warp::warp_tile_gpu(
             self.device,
             &self.warp_pipelines,
@@ -414,36 +404,11 @@ impl GpuBackend {
             samples_per_pixel,
             method,
             warped,
-            transforms.len(),
             reader.sample_format(),
         );
-        self.check_tile(
-            rect.width,
-            rect.height,
-            samples_per_pixel,
-            projects_range(method),
-        )?;
+        self.check_tile(rect.width, rect.height, samples_per_pixel)?;
 
-        // Room for resident frames is counted in permit bytes, so keeping them
-        // never lowers the tiles in flight.
-        let frame_bytes = resident_frame_bytes(
-            rect.width,
-            rect.height,
-            samples_per_pixel,
-            reader.sample_format(),
-        );
-        let resident = if projects_range(method) {
-            self.budget.resident_frames(
-                permit_bytes(bytes, warped, self.integrated),
-                permit_bytes(frame_bytes, warped, self.integrated),
-                transforms.len(),
-            )
-        } else {
-            0
-        };
-        let held = bytes + resident as u64 * frame_bytes;
-
-        self.scoped(permit_bytes(held, warped, self.integrated), || {
+        self.scoped(permit_bytes(bytes, warped, self.integrated), || {
             crate::stack_tile::warp_fuse_tile_gpu::<O>(
                 self.device,
                 &self.warp_pipelines,
@@ -456,7 +421,6 @@ impl GpuBackend {
                 samples_per_pixel,
                 method,
                 self.integrated,
-                resident,
             )
         })
     }
@@ -521,8 +485,9 @@ impl GpuBackend {
             (Ok(Ok(result)), None) => result,
             (Ok(Ok(_)) | Err(_), Some(err)) => Err(out_of_memory(err)),
             (Err(validation), None) => Err(validation.into()),
-            // A refused staging buffer makes the queue write panic on a
-            // healthy device; the refusal is in the scope.
+            // A device call that panicked: a confirmed loss is a lost
+            // operation, a refusal caught by the scope is out of memory, and
+            // any other panic is the caller's.
             (Ok(Err(panic)), refused) => {
                 if crate::device::await_loss(device) {
                     Err(operation_lost().into())
@@ -564,7 +529,7 @@ impl SharpnessBackend for GpuBackend {
     ) -> Result<Option<Vec<f32>>, AlgorithmError> {
         let bytes = sharpness_bytes_per_tile(read.width, read.height, samples_per_pixel);
         let fits = self
-            .check_tile(read.width, read.height, samples_per_pixel, false)
+            .check_tile(read.width, read.height, samples_per_pixel)
             .map_err(|error| tracing::info!(%error, "sharpness tile declined"))
             .is_ok()
             && bytes <= self.budget.device_budget().bytes();
@@ -609,7 +574,7 @@ impl SharpnessBackend for GpuBackend {
         // beside them.
         let fits = pixels <= u64::from(u32::MAX)
             && self
-                .check_tile(widest, tallest, samples_per_pixel, false)
+                .check_tile(widest, tallest, samples_per_pixel)
                 .map_err(|error| tracing::info!(%error, "sharpness scale declined"))
                 .is_ok()
             && retained + tile_bytes <= self.budget.max_bytes()
@@ -738,7 +703,6 @@ pub fn tile_bytes(
     samples_per_pixel: u32,
     method: FuseMethod,
     warped: bool,
-    frame_count: usize,
     sample_format: SampleFormat,
 ) -> u64 {
     match method {
@@ -746,9 +710,8 @@ pub fn tile_bytes(
             levels,
             range_projection,
         } => {
-            let projection = range_projection.map_or(0, |_| {
-                range_projection_bytes(width, height, warped, frame_count)
-            });
+            let projection =
+                range_projection.map_or(0, |_| range_projection_bytes(width, height, warped));
             device_bytes_per_tile(
                 width,
                 height,
@@ -837,6 +800,96 @@ pub(crate) fn forced_out_of_memory() -> bool {
     };
     let attempt = ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
     attempt == nth || (from_then_on && attempt > nth)
+}
+
+/// One site class's refusal: lets `after` attempts pass, then refuses every
+/// attempt until disarmed.
+#[cfg(feature = "gpu-tests")]
+struct Refusal {
+    attempts: std::sync::atomic::AtomicUsize,
+    after: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "gpu-tests")]
+impl Refusal {
+    const DISARMED: usize = usize::MAX;
+
+    const fn new() -> Self {
+        Self {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            after: std::sync::atomic::AtomicUsize::new(Self::DISARMED),
+        }
+    }
+
+    fn arm(&self, after: Option<usize>) {
+        use std::sync::atomic::Ordering;
+
+        self.attempts.store(0, Ordering::SeqCst);
+        self.after
+            .store(after.unwrap_or(Self::DISARMED), Ordering::SeqCst);
+    }
+
+    fn refused(&self) -> bool {
+        use std::sync::atomic::Ordering;
+
+        let after = self.after.load(Ordering::SeqCst);
+        after != Self::DISARMED && self.attempts.fetch_add(1, Ordering::SeqCst) >= after
+    }
+}
+
+#[cfg(feature = "gpu-tests")]
+static ALLOCATION_REFUSAL: Refusal = Refusal::new();
+#[cfg(feature = "gpu-tests")]
+static UPLOAD_REFUSAL: Refusal = Refusal::new();
+
+/// Refuses every buffer and texture creation made through the storage,
+/// staging and uniform buffer helpers, the display texture and the display and
+/// preview params buffers after `after` have passed, whichever GPU path makes
+/// it (the tile and ECC paths included); `None` disarms. A refused creation
+/// asks for more than the device allows, so wgpu hands back an invalid
+/// resource as it does after a driver refusal.
+#[cfg(feature = "gpu-tests")]
+pub fn refuse_allocations(after: Option<usize>) {
+    ALLOCATION_REFUSAL.arm(after);
+}
+
+/// Refuses every upload made through `write_with` and `write_counted`, and the
+/// brush preview's result and source writes, after `after` have passed,
+/// whichever GPU path makes it (the tile and ECC uploads included); `None`
+/// disarms. Both a refused staging view and a refused queue write return the
+/// out-of-memory error.
+#[cfg(feature = "gpu-tests")]
+pub fn refuse_uploads(after: Option<usize>) {
+    UPLOAD_REFUSAL.arm(after);
+}
+
+/// `size`, or one byte over the device's buffer limit when this allocation is
+/// refused.
+#[cfg(feature = "gpu-tests")]
+pub(crate) fn refused_buffer_size(device: &wgpu::Device, size: u64) -> u64 {
+    if ALLOCATION_REFUSAL.refused() {
+        device.limits().max_buffer_size + 1
+    } else {
+        size
+    }
+}
+
+/// `extent`, or one texel over the device's texture limit in each direction
+/// when this allocation is refused.
+#[cfg(feature = "gpu-tests")]
+pub(crate) fn refused_texture_extent(device: &wgpu::Device, extent: (u32, u32)) -> (u32, u32) {
+    if ALLOCATION_REFUSAL.refused() {
+        let over = device.limits().max_texture_dimension_2d + 1;
+        (over, over)
+    } else {
+        extent
+    }
+}
+
+/// Whether this upload is refused.
+#[cfg(feature = "gpu-tests")]
+pub(crate) fn refused_upload() -> bool {
+    UPLOAD_REFUSAL.refused()
 }
 
 /// Destroys the shared device inside the `FF_FORCE_DEVICE_LOST_IN_READBACK`th
@@ -1262,19 +1315,12 @@ mod tests {
             levels: 2,
             range_projection: Some(4),
         };
-        let warped = [
-            Transform::identity(),
-            Transform::similarity(1.01, 0.0, 0.5, 0.5),
-        ];
-        for (transforms, is_warped) in [(&warped[..1], false), (&warped[..], true)] {
+        for is_warped in [false, true] {
             for format in [SampleFormat::U16, SampleFormat::F32] {
-                let base = tile_bytes(40, 24, 3, off, is_warped, transforms.len(), format);
+                let base = tile_bytes(40, 24, 3, off, is_warped, format);
                 assert_eq!(base, device_bytes_per_tile(40, 24, 3, 2, is_warped, format));
-                let bytes = tile_bytes(40, 24, 3, on, is_warped, transforms.len(), format);
-                assert_eq!(
-                    bytes,
-                    base + range_projection_bytes(40, 24, is_warped, transforms.len())
-                );
+                let bytes = tile_bytes(40, 24, 3, on, is_warped, format);
+                assert_eq!(bytes, base + range_projection_bytes(40, 24, is_warped));
                 assert!(tile_shortfall_message(40, 24, bytes, bytes - 1).is_some());
                 assert!(tile_shortfall_message(40, 24, bytes, bytes).is_none());
             }

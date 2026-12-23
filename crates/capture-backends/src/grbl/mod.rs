@@ -395,6 +395,21 @@ impl Shared {
         }
     }
 
+    /// Writes `lines` under one hold of the write lock unless a stop came after
+    /// `epoch`, so a stop's reset follows all of them or none is written.
+    /// `false` when a stop came first.
+    fn command(&self, epoch: u64, lines: &[&str]) -> Result<bool, CaptureError> {
+        let mut tx = self.tx.lock().expect("the write lock is never poisoned");
+        if self.aborted(epoch) {
+            return Ok(false);
+        }
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        tx.write_all(text.as_bytes())
+            .and_then(|()| tx.flush())
+            .map_err(link_error)?;
+        Ok(true)
+    }
+
     /// The position from a fresh status report; refused while the controller
     /// is in `Alarm`.
     fn refresh(&self, link: &mut Link, epoch: u64) -> Result<i64, CaptureError> {
@@ -426,8 +441,10 @@ impl Shared {
         }
         let abort = || self.aborted(epoch);
         let deadline = Instant::now() + self.config.motion_timeout;
-        send_line(&self.tx, &move_line(self.config.axis, target_nm))?;
-        send_line(&self.tx, BARRIER)?;
+        let line = move_line(self.config.axis, target_nm);
+        if !self.command(epoch, &[&line, BARRIER])? {
+            return Err(self.after_stop(link));
+        }
         for what in ["the move", "the end of the move"] {
             if !link.ok(deadline, what, &abort)? {
                 return Err(self.after_stop(link));
@@ -522,8 +539,8 @@ impl Trigger for PulseTrigger {
         let deadline = Instant::now()
             + shared.config.motion_timeout
             + Duration::from_millis(shared.config.pulse_ms);
-        for text in lines {
-            send_line(&shared.tx, text)?;
+        if !shared.command(epoch, &lines.each_ref().map(String::as_str))? {
+            return Err(shared.after_stop(&mut link));
         }
         for _ in lines {
             let acknowledged =

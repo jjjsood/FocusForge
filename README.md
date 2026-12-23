@@ -52,6 +52,7 @@
 
 **Working through a whole session**
 - Use the desktop app, or script the same steps from the command line
+- Pan with two fingers and pinch to zoom on a macOS trackpad, a Windows precision touchpad or under Linux X11; **Settings → Input** turns the gestures off
 - The window speaks English, German, French, Spanish and Italian: pick one under **Settings → Appearance → Language** (the default follows your system language, English where it has none); the change applies after a restart
 - Stack folders, files and NumPy arrays from a Python script or notebook (see [Use FocusForge from Python](docs/reference/python.md))
 - Pause, cancel and pick up long runs later without starting over; a program can cancel a run with a file and follow its progress in another

@@ -775,6 +775,16 @@ struct DragState {
     pane: Option<PaneSource>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Pinching {
+    /// The scale the pinch started from, divided by its first factor.
+    start: f64,
+    /// The cumulative factor as last reported.
+    factor: f64,
+    /// How far the gesture's centre has moved.
+    pan: (f32, f32),
+}
+
 /// The one dispatch point's own state: the active table, where it came
 /// from, the controller-tracked `space` pseudo-modifier, any live drag,
 /// every action fired so far with no implementation, and the two pieces of
@@ -787,7 +797,7 @@ struct InputState {
     /// The provenance line and one line per refused `[input]` problem;
     /// `None` until a source is installed.
     source: Option<(Text, Vec<Text>)>,
-    /// The table row whose key the Shortcuts tab is waiting for.
+    /// The table row whose key the Input tab is waiting for.
     listening: Option<usize>,
     /// The table row, key and modifiers a pressed key proposes, until Apply
     /// or Cancel.
@@ -798,6 +808,11 @@ struct InputState {
     /// `Alt` as the last hover move reported it -- shows the pipette cursor
     /// while held; it arms nothing.
     alt_held: bool,
+    /// Set when the scroll being dispatched comes from a trackpad: the share
+    /// of its delta to pan by. The next wheel input takes it.
+    trackpad_pan_scale: Option<f32>,
+    /// The running pinch.
+    pinch: Option<Pinching>,
     drag: Option<DragState>,
     last_pointer: (f32, f32),
     /// Set only by an independent window entry point, whose local origin can
@@ -6606,6 +6621,14 @@ impl AppController {
     /// Applies `event` ([`Self::apply_action`]) and raises
     /// [`ShellEvent::Input`].
     fn emit_action(&mut self, event: ActionEvent) {
+        self.note_canvas_action();
+        self.apply_action(&event);
+        self.emit(ShellEvent::Input(event));
+    }
+
+    /// Records a canvas action now, so background work yields to the input:
+    /// the thumbnail and analytics holds and the live run's admission cap.
+    fn note_canvas_action(&mut self) {
         let acted = Instant::now();
         self.job.last_canvas_action = Some(acted);
         if let Some(previews) = &self.previews {
@@ -6615,8 +6638,6 @@ impl AppController {
         if let Some(control) = &self.job.control {
             control.set_admission_cap(Some(job::interactive_cap()));
         }
-        self.apply_action(&event);
-        self.emit(ShellEvent::Input(event));
     }
 
     /// The viewport half of dispatch: `ZoomAtCursor`
@@ -6773,17 +6794,8 @@ impl AppController {
     /// One ladder step per accumulated 60 px, about the last known cursor
     /// position.
     fn zoom_wheel(&mut self, steps: f32) {
-        let Some((left, right)) = self.state.panes else {
+        let Some((anchor, gesture_pane, other_pane)) = self.zoom_anchor() else {
             return;
-        };
-        let (pane, anchor) = self.anchor_pane();
-        let gesture_pane = match pane {
-            PaneSource::Frame => left,
-            PaneSource::Composite => right,
-        };
-        let other_pane = match pane {
-            PaneSource::Frame => right,
-            PaneSource::Composite => left,
         };
         let detents = self.wheel_detents(Action::ZoomAtCursor, steps);
         let dir = detents.signum();
@@ -7657,6 +7669,7 @@ impl AppController {
         pane: PaneSource,
         local: (f32, f32),
     ) -> Result<Option<job::StrokeSource>, job::RetouchError> {
+        let _scope = measurement_scope("gui_pick_lookup");
         let Some(tab) = self.state.active() else {
             return Ok(None);
         };
@@ -7989,6 +8002,16 @@ impl AppController {
         )
     }
 
+    /// [`Self::anchor_pane`]'s point, the rect of its pane and the other
+    /// pane's; `None` until the panes have a geometry.
+    fn zoom_anchor(&self) -> Option<((f32, f32), PaneRect, PaneRect)> {
+        let (left, right) = self.state.panes?;
+        Some(match self.anchor_pane() {
+            (PaneSource::Frame, anchor) => (anchor, left, right),
+            (PaneSource::Composite, anchor) => (anchor, right, left),
+        })
+    }
+
     /// The pane whose rect contains `(x, y)`, left first; `None` over the
     /// gutter, the divider, outside both, or with no panes installed.
     fn pane_at(&self, x: f32, y: f32) -> Option<PaneRect> {
@@ -8236,7 +8259,17 @@ impl AppController {
             .map(|control| control.admission_cap())
     }
 
-    /// The one wheel entry point. Axis normalisation first: an unmodified
+    /// Says whether the next wheel input comes from a trackpad, and if so which
+    /// share of its delta to pan by. Input nobody marks is the wheel's, and so
+    /// is all of it while the trackpad gestures are off.
+    pub fn set_scroll_from_trackpad(&mut self, pan_scale: Option<f32>) {
+        self.state.input.trackpad_pan_scale =
+            pan_scale.filter(|_| self.appearance.trackpad_gestures);
+    }
+
+    /// The one wheel entry point. Unmodified trackpad scroll
+    /// ([`Self::set_scroll_from_trackpad`]) pans by its share of the delta. For
+    /// everything else, axis normalisation first: an unmodified
     /// `delta_x`-dominant event resolves to the same row as
     /// `shift + delta_y`, because platforms commonly deliver a shifted
     /// wheel as a horizontal delta with the modifier consumed.
@@ -8268,14 +8301,28 @@ impl AppController {
         y: f32,
         mods: Modifiers,
     ) {
-        // Every wheel-triggered action -- zoom, pan, anything else a table
-        // row binds to `Trigger::Wheel` -- stays off while the canvas is
-        // blocked.
+        // Taken first, so a blocked scroll leaves nothing behind for the next.
+        let trackpad = std::mem::take(&mut self.state.input.trackpad_pan_scale);
+        // Trackpad pan and every wheel-triggered action -- zoom, pan, anything
+        // else a table row binds to `Trigger::Wheel` -- stay off while the
+        // canvas is blocked.
         if self.canvas_blocked() {
             return;
         }
         self.state.input.last_pointer = (x, y);
         self.state.input.explicit_pane = pane;
+        if let Some(scale) = trackpad.filter(|_| !(mods.ctrl || mods.shift || mods.alt)) {
+            // Resting fingers send a zero delta, and even an empty pan would
+            // end a fitted view.
+            if delta_x != 0.0 || delta_y != 0.0 {
+                self.emit_action(ActionEvent::Update {
+                    action: Action::Pan,
+                    dx: delta_x * scale,
+                    dy: delta_y * scale,
+                });
+            }
+            return;
+        }
         let (trigger, steps) = if delta_x.abs() > delta_y.abs() && !mods.shift {
             (Trigger::Wheel(mods.with_shift()), delta_x)
         } else {
@@ -8284,6 +8331,98 @@ impl AppController {
         if let Some(action) = self.state.input.table.action(&trigger, self.state.mode) {
             self.emit_action(ActionEvent::Fired { action, steps });
         }
+    }
+
+    /// A pinch over the main window's canvas at canvas position `x`/`y`,
+    /// `factor` being the gesture's cumulative one. `Down` starts it, `Move`
+    /// zooms about `(x, y)` to the scale at the start times `factor` over the
+    /// first one, `Up` ends or cancels it. A `Move` also pans by `moved`, how
+    /// far the gesture's centre went since the one before, so the point held
+    /// under the pointer travels by the sum of them. The caller decides
+    /// whether the pointer is over the image. Returns whether the view
+    /// changed.
+    pub fn pinch(
+        &mut self,
+        kind: PointerKind,
+        factor: f32,
+        x: f32,
+        y: f32,
+        moved: (f32, f32),
+    ) -> bool {
+        self.pinch_for(None, kind, factor, x, y, moved)
+    }
+
+    /// [`Self::pinch`] from a pane with its own local coordinate origin.
+    pub fn pinch_for_pane(
+        &mut self,
+        pane: PaneSource,
+        kind: PointerKind,
+        factor: f32,
+        x: f32,
+        y: f32,
+        moved: (f32, f32),
+    ) -> bool {
+        self.pinch_for(Some(pane), kind, factor, x, y, moved)
+    }
+
+    fn pinch_for(
+        &mut self,
+        pane: Option<PaneSource>,
+        kind: PointerKind,
+        factor: f32,
+        x: f32,
+        y: f32,
+        moved: (f32, f32),
+    ) -> bool {
+        if kind == PointerKind::Up {
+            self.state.input.pinch = None;
+            return false;
+        }
+        if !self.appearance.trackpad_gestures || self.canvas_blocked() {
+            return false;
+        }
+        self.note_canvas_action();
+        self.state.input.last_pointer = (x, y);
+        self.state.input.explicit_pane = pane;
+        let Some((anchor, gesture_pane, other_pane)) = self.zoom_anchor() else {
+            return false;
+        };
+        let pinch = self.state.input.pinch;
+        let Some((image, Some(viewport))) = self.viewed_mut() else {
+            return false;
+        };
+        let factor = f64::from(factor);
+        if kind == PointerKind::Down {
+            self.state.input.pinch = Some(Pinching {
+                start: viewport.scale() / factor,
+                factor,
+                pan: (0.0, 0.0),
+            });
+            return false;
+        }
+        let Some(Pinching {
+            start,
+            factor: last,
+            pan,
+        }) = pinch
+        else {
+            return false;
+        };
+        // The point held under the pointer sits the movement so far from it.
+        let held = (anchor.0 + pan.0, anchor.1 + pan.1);
+        // An unchanged factor asks for no zoom, so it leaves alone a zoom
+        // made by other input meanwhile.
+        let zoomed = factor != last
+            && viewport.zoom_to(start * factor, held, image, gesture_pane, other_pane);
+        // The pan's bounds read the two panes alike, in either order.
+        let panned = moved != (0.0, 0.0)
+            && viewport.pan_if_free(moved.0, moved.1, image, gesture_pane, other_pane);
+        self.state.input.pinch = Some(Pinching {
+            start,
+            factor,
+            pan: (pan.0 + moved.0, pan.1 + moved.1),
+        });
+        zoomed || panned
     }
 
     /// The one pointer-down/up entry point (also the Cancel path -- a
@@ -8440,22 +8579,30 @@ impl AppController {
     /// unshifted character, and Slint reports `"Z"` for `Ctrl+Shift+Z`. No
     /// press resolves while the canvas is blocked or the function search is
     /// open.
-    pub fn key(&mut self, pressed: bool, text: &str, mods: Modifiers) {
+    ///
+    /// A lone `Alt` (`U+0012`) sets/clears `alt_held` the same way, so the
+    /// pipette cursor follows the key without a pointer move, and a release
+    /// is never lost to a dialog. Returns whether `alt_held` changed.
+    pub fn key(&mut self, pressed: bool, text: &str, mods: Modifiers) -> bool {
         if text == " " {
             self.set_space_held(pressed);
-            return;
+            return false;
+        }
+        if text == "\u{12}" {
+            return std::mem::replace(&mut self.state.input.alt_held, pressed) != pressed;
         }
         if !pressed || self.canvas_blocked() || self.function_search_open() {
-            return;
+            return false;
         }
         let lowered = text.to_lowercase();
         let Some(key) = lowered.chars().next() else {
-            return;
+            return false;
         };
         let trigger = Trigger::Key { key, mods };
         if let Some(action) = self.state.input.table.action(&trigger, self.state.mode) {
             self.emit_action(ActionEvent::Fired { action, steps: 0.0 });
         }
+        false
     }
 
     fn set_space_held(&mut self, held: bool) {
@@ -8468,12 +8615,13 @@ impl AppController {
 
     /// Called on focus loss so a Space or Alt held across an alt-tab does
     /// not latch (slint-ui/slint#6263).
-    pub fn clear_input_modifiers(&mut self) {
+    /// Returns whether `alt_held` was set.
+    pub fn clear_input_modifiers(&mut self) -> bool {
         self.state.input.space_held = false;
-        self.state.input.alt_held = false;
+        std::mem::take(&mut self.state.input.alt_held)
     }
 
-    /// The Shortcuts tab's blocks, with the caps this platform draws.
+    /// The shortcut list's blocks, with the caps this platform draws.
     pub fn shortcut_areas(&self) -> Vec<ShortcutAreaView> {
         self.state
             .input
@@ -8491,7 +8639,7 @@ impl AppController {
             .unwrap_or_else(|| (Text::new(TextKey::DefaultShortcuts), Vec::new()))
     }
 
-    /// The table row whose key the Shortcuts tab is waiting for.
+    /// The table row whose key the Input tab is waiting for.
     pub fn shortcut_listening(&self) -> Option<usize> {
         self.state.input.listening
     }
@@ -10025,6 +10173,14 @@ impl AppController {
             self.refresh_capture_folder();
         }
         self.feed_live_preview();
+        if focusforge_gpu::errors::take_out_of_memory_notice() {
+            self.publish_notification(Notification::new(
+                Kind::Warning,
+                Source::Run,
+                Text::new(TextKey::PreviewNotUpdated),
+                Text::new(TextKey::GraphicsOutOfMemory),
+            ));
+        }
         self.feed_rejections();
         if (sweeping && !self.rig.sweeping()) || (reported && self.rig.sweep().report.is_none()) {
             self.sync_analytics_to_active_tab();
@@ -10298,6 +10454,7 @@ impl AppController {
     pub fn live_settings_view(&self) -> Option<LiveSettingsView> {
         let mut view = self.state.live_stack.as_ref().map(|live| {
             live.view(
+                &self.rig.timing_over_profile(ParamValues::new()),
                 self.state.calculator.frame_seconds(),
                 self.axis_state().as_ref(),
                 self.rig.sweep(),
@@ -11232,8 +11389,9 @@ impl AppController {
     pub fn calculator_view(&self) -> CalculatorView {
         let mut view = self.state.calculator.view();
         if let Some(live) = self.selected_live_stack() {
-            let settle = live.timing_field(SETTLE_ID);
-            let value = format!("{} s", trimmed(live.timing_value(SETTLE_ID)));
+            let profile = self.rig.timing_over_profile(ParamValues::new());
+            let settle = live.timing_field(SETTLE_ID, &profile);
+            let value = format!("{} s", trimmed(live.timing_value(SETTLE_ID, &profile)));
             view.entered.push((caption(&settle.label), value));
             view.fields.push(Some(settle));
             let key = (param_texts::CAPTURE_SEQUENCER, SETTLE_ID);
@@ -14770,6 +14928,21 @@ impl AppController {
 
     pub fn set_reduce_motion(&mut self, on: bool) {
         self.appearance.reduce_motion = on;
+        self.save_appearance();
+    }
+
+    /// Whether a trackpad's scroll pans the image and its pinch zooms it.
+    pub fn trackpad_gestures(&self) -> bool {
+        self.appearance.trackpad_gestures
+    }
+
+    /// Off drops a running pinch, so that gesture stays without effect even
+    /// if the gestures come back on before it ends.
+    pub fn set_trackpad_gestures(&mut self, on: bool) {
+        self.appearance.trackpad_gestures = on;
+        if !on {
+            self.state.input.pinch = None;
+        }
         self.save_appearance();
     }
 

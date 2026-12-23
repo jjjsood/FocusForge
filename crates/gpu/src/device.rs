@@ -107,9 +107,14 @@ impl GpuError {
 
 impl From<GpuError> for focusforge_core::algorithm::AlgorithmError {
     fn from(err: GpuError) -> Self {
-        focusforge_core::algorithm::AlgorithmError::Failed {
-            algorithm: "gpu".to_string(),
-            detail: err.to_string(),
+        match err {
+            GpuError::DeviceOutOfMemory { detail } => {
+                focusforge_core::algorithm::AlgorithmError::DeviceOutOfMemory { detail }
+            }
+            other => focusforge_core::algorithm::AlgorithmError::Failed {
+                algorithm: "gpu".to_string(),
+                detail: other.to_string(),
+            },
         }
     }
 }

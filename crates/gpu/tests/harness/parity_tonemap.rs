@@ -43,14 +43,16 @@ fn tonemap_matches_cpu() {
 
     let mut renderer = DisplayRenderer::new(shared.device());
     let target = DisplayTexture::new(shared.device(), width, height);
-    renderer.render(
-        shared.device(),
-        shared.queue(),
-        &target,
-        &composite_samples,
-        spp,
-        0,
-    );
+    renderer
+        .render(
+            shared.device(),
+            shared.queue(),
+            &target,
+            &composite_samples,
+            spp,
+            0,
+        )
+        .expect("the draw succeeds");
     let gpu_bytes =
         read_display_texture(shared.device(), shared.queue(), &target).expect("display readback");
 
@@ -76,14 +78,16 @@ fn tonemap_matches_cpu() {
     assert_eq!(index_scale, 9362, "frames=8 -> 65535 / 7");
 
     let ztarget = DisplayTexture::new(shared.device(), zwidth, zheight);
-    renderer.render(
-        shared.device(),
-        shared.queue(),
-        &ztarget,
-        &indices,
-        1,
-        index_scale,
-    );
+    renderer
+        .render(
+            shared.device(),
+            shared.queue(),
+            &ztarget,
+            &indices,
+            1,
+            index_scale,
+        )
+        .expect("the draw succeeds");
     let zgpu_bytes =
         read_display_texture(shared.device(), shared.queue(), &ztarget).expect("display readback");
 
@@ -139,7 +143,9 @@ fn tonemap_matches_cpu_above_the_one_dimensional_dispatch_ceiling() {
         ("zmap", &indices, 1, index_scale),
     ] {
         let target = DisplayTexture::new(shared.device(), width, height);
-        renderer.render(shared.device(), shared.queue(), &target, src, spp, scale);
+        renderer
+            .render(shared.device(), shared.queue(), &target, src, spp, scale)
+            .expect("the draw succeeds");
         let gpu_bytes = read_display_texture(shared.device(), shared.queue(), &target)
             .expect("display readback");
         let mut cpu_bytes = vec![0u8; (width * height * 4) as usize];
@@ -188,7 +194,9 @@ fn tonemap_matches_cpu_at_the_extremes() {
 
     let mut renderer = DisplayRenderer::new(shared.device());
     let target = DisplayTexture::new(shared.device(), width, height);
-    renderer.render(shared.device(), shared.queue(), &target, &samples, 3, 0);
+    renderer
+        .render(shared.device(), shared.queue(), &target, &samples, 3, 0)
+        .expect("the draw succeeds");
     let gpu_bytes =
         read_display_texture(shared.device(), shared.queue(), &target).expect("display readback");
 
@@ -231,14 +239,16 @@ fn a_reused_renderer_matches_cpu_after_shrinking_and_switching_channels() {
         let samples: Vec<u16> = (0..total).map(|i| (i % 65536) as u16).collect();
 
         let target = DisplayTexture::new(shared.device(), width, height);
-        renderer.render(
-            shared.device(),
-            shared.queue(),
-            &target,
-            &samples,
-            spp,
-            scale,
-        );
+        renderer
+            .render(
+                shared.device(),
+                shared.queue(),
+                &target,
+                &samples,
+                spp,
+                scale,
+            )
+            .expect("the draw succeeds");
         let gpu_bytes = read_display_texture(shared.device(), shared.queue(), &target)
             .expect("display readback");
 
@@ -322,15 +332,17 @@ fn overlay_parity_matches_cpu() {
                     let weighted = !weights.is_empty();
                     let target = DisplayTexture::new(shared.device(), crop.width, crop.height);
                     let before = timing_snapshot().expect("accounting is enabled");
-                    renderer.render_overlay(
-                        shared.device(),
-                        shared.queue(),
-                        &target,
-                        &composite_samples,
-                        &colors,
-                        weights,
-                        alpha,
-                    );
+                    renderer
+                        .render_overlay(
+                            shared.device(),
+                            shared.queue(),
+                            &target,
+                            &composite_samples,
+                            &colors,
+                            weights,
+                            alpha,
+                        )
+                        .expect("the draw succeeds");
                     let after = timing_snapshot().expect("accounting is enabled");
                     assert_eq!(
                         after.pipeline_creations - before.pipeline_creations,
@@ -453,16 +465,20 @@ fn display_subrect_matches_cpu() {
         ),
     ] {
         let target = DisplayTexture::new(shared.device(), width, height);
-        renderer.render(shared.device(), shared.queue(), &target, &prior, 3, 0);
-        renderer.render_rect(
-            shared.device(),
-            shared.queue(),
-            &target,
-            rect,
-            &crop_rows(&fresh, width, 3, rect),
-            3,
-            0,
-        );
+        renderer
+            .render(shared.device(), shared.queue(), &target, &prior, 3, 0)
+            .expect("the draw succeeds");
+        renderer
+            .render_rect(
+                shared.device(),
+                shared.queue(),
+                &target,
+                rect,
+                &crop_rows(&fresh, width, 3, rect),
+                3,
+                0,
+            )
+            .expect("the draw succeeds");
         let gpu = read_display_texture(shared.device(), shared.queue(), &target)
             .expect("display readback");
         let expected = paste_rect(&tonemap(&prior), &tonemap(&fresh), width, rect);
@@ -473,25 +489,29 @@ fn display_subrect_matches_cpu() {
         );
 
         let target = DisplayTexture::new(shared.device(), width, height);
-        renderer.render_overlay(
-            shared.device(),
-            shared.queue(),
-            &target,
-            &prior,
-            &prior_colors,
-            &[],
-            alpha,
-        );
-        renderer.render_overlay_rect(
-            shared.device(),
-            shared.queue(),
-            &target,
-            rect,
-            &crop_rows(&fresh, width, 3, rect),
-            &crop_rows(&fresh_colors, width, 1, rect),
-            &[],
-            alpha,
-        );
+        renderer
+            .render_overlay(
+                shared.device(),
+                shared.queue(),
+                &target,
+                &prior,
+                &prior_colors,
+                &[],
+                alpha,
+            )
+            .expect("the draw succeeds");
+        renderer
+            .render_overlay_rect(
+                shared.device(),
+                shared.queue(),
+                &target,
+                rect,
+                &crop_rows(&fresh, width, 3, rect),
+                &crop_rows(&fresh_colors, width, 1, rect),
+                &[],
+                alpha,
+            )
+            .expect("the draw succeeds");
         let gpu = read_display_texture(shared.device(), shared.queue(), &target)
             .expect("display readback");
         let expected = paste_rect(
@@ -554,7 +574,9 @@ fn display_shift_moves_texels_like_a_row_shift() {
         (3, -(height as i32)),
     ] {
         let target = DisplayTexture::new(shared.device(), width, height);
-        renderer.render(shared.device(), shared.queue(), &target, &samples, 3, 0);
+        renderer
+            .render(shared.device(), shared.queue(), &target, &samples, 3, 0)
+            .expect("the draw succeeds");
         renderer.shift(shared.device(), shared.queue(), &target, shift);
         let gpu = read_display_texture(shared.device(), shared.queue(), &target)
             .expect("display readback");
@@ -603,7 +625,9 @@ fn display_publish_repacks_no_samples() {
         assert_eq!(samples.len() % 2, 1, "spp {spp}: an odd sample count");
         let target = DisplayTexture::new(device, target_width, target_height);
         let before = timing_snapshot().expect("accounting is enabled");
-        renderer.render_rect(device, queue, &target, rect, &samples, spp, 0);
+        renderer
+            .render_rect(device, queue, &target, rect, &samples, spp, 0)
+            .expect("the draw succeeds");
         let after = timing_snapshot().expect("accounting is enabled");
         assert_eq!(
             after.packed_bytes - before.packed_bytes,
@@ -630,7 +654,9 @@ fn display_publish_repacks_no_samples() {
     let colors = crop_rows(&full_colors, target_width, 1, rect);
     let target = DisplayTexture::new(device, target_width, target_height);
     let before = timing_snapshot().expect("accounting is enabled");
-    renderer.render_overlay_rect(device, queue, &target, rect, &composite, &colors, &[], 166);
+    renderer
+        .render_overlay_rect(device, queue, &target, rect, &composite, &colors, &[], 166)
+        .expect("the draw succeeds");
     let after = timing_snapshot().expect("accounting is enabled");
     assert_eq!(
         after.packed_bytes - before.packed_bytes,
@@ -735,18 +761,22 @@ fn band_renders_reuse_the_whole_view_buffers() {
             let before = timing_snapshot().expect("accounting is enabled");
             if spp == 0 {
                 let colors = crop_rows(&images[at].1, size.0, 1, *rect);
-                renderer.render_overlay_rect(
-                    device,
-                    queue,
-                    &textures[at],
-                    *rect,
-                    &samples,
-                    &colors,
-                    &[],
-                    166,
-                );
+                renderer
+                    .render_overlay_rect(
+                        device,
+                        queue,
+                        &textures[at],
+                        *rect,
+                        &samples,
+                        &colors,
+                        &[],
+                        166,
+                    )
+                    .expect("the draw succeeds");
             } else {
-                renderer.render_rect(device, queue, &textures[at], *rect, &samples, spp, 0);
+                renderer
+                    .render_rect(device, queue, &textures[at], *rect, &samples, spp, 0)
+                    .expect("the draw succeeds");
             }
             let after = timing_snapshot().expect("accounting is enabled");
             let created = if *recreates { buffers } else { 0 };

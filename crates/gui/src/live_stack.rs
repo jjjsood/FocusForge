@@ -1505,15 +1505,20 @@ impl Entries {
         self.typed.insert(id, text);
     }
 
-    /// The last valid entry, or the schema default.
-    fn value<'a>(&'a self, desc: &'a ParamDesc) -> &'a ParamValue {
-        self.values.get(desc.id.as_str()).unwrap_or(&desc.default)
+    /// The last valid entry, else the rig `profile`'s value, else the schema
+    /// default.
+    fn value<'a>(&'a self, desc: &'a ParamDesc, profile: &'a ParamValues) -> &'a ParamValue {
+        let id = desc.id.as_str();
+        self.values
+            .get(id)
+            .or_else(|| profile.get(id))
+            .unwrap_or(&desc.default)
     }
 
     /// The field as typed, with its violation line.
-    fn field(&self, desc: &ParamDesc) -> FieldView {
+    fn field(&self, desc: &ParamDesc, profile: &ParamValues) -> FieldView {
         let id = desc.id.as_str();
-        let value = self.value(desc);
+        let value = self.value(desc, profile);
         FieldView {
             label: desc.label.clone(),
             help: desc.help.clone(),
@@ -1772,7 +1777,12 @@ impl LiveStack {
     fn second_axis_plan(&self) -> Option<Plan> {
         let values: ParamValues = SECOND_AXIS_PARAMS
             .iter()
-            .map(|desc| (desc.id.clone(), self.second_axis.value(desc).clone()))
+            .map(|desc| {
+                (
+                    desc.id.clone(),
+                    self.second_axis.value(desc, &ParamValues::new()).clone(),
+                )
+            })
             .collect();
         Plan::from_values(&values)
     }
@@ -1792,7 +1802,7 @@ impl LiveStack {
         let plan = self.second_axis_plan();
         let entries: Vec<(&ParamDesc, FieldView)> = SECOND_AXIS_PARAMS
             .iter()
-            .map(|desc| (desc, self.second_axis.field(desc)))
+            .map(|desc| (desc, self.second_axis.field(desc, &ParamValues::new())))
             .collect();
         let entry_error = entries.iter().find_map(|(_, field)| field.error.clone());
         let refused = plan.and_then(|plan| check_plan(&plan, Some(caps)).err());
@@ -2032,18 +2042,18 @@ impl LiveStack {
             .collect()
     }
 
-    /// The value TIMING field `id` holds: the last valid entry, or the
-    /// schema default.
-    pub(crate) fn timing_value(&self, id: &str) -> f64 {
+    /// The value TIMING field `id` holds: the last valid entry, else the rig
+    /// `profile`'s, else the schema default.
+    pub(crate) fn timing_value(&self, id: &str, profile: &ParamValues) -> f64 {
         self.timing
-            .value(timing_desc(id))
+            .value(timing_desc(id), profile)
             .as_f64()
             .expect("TIMING parameters are floats")
     }
 
     /// TIMING field `id` as typed, with its violation line.
-    pub(crate) fn timing_field(&self, id: &str) -> FieldView {
-        self.timing.field(timing_desc(id))
+    pub(crate) fn timing_field(&self, id: &str, profile: &ParamValues) -> FieldView {
+        self.timing.field(timing_desc(id), profile)
     }
 
     /// Takes a step plan: Step becomes `step_nm`, an empty Start becomes
@@ -2155,9 +2165,11 @@ impl LiveStack {
     }
 
     /// The settings over `axis`, `None` while no rig is connected, and the
-    /// running or last `sweep`.
+    /// running or last `sweep`. An untyped TIMING field shows the chosen rig
+    /// `profile`'s value.
     pub(crate) fn view(
         &self,
+        profile: &ParamValues,
         frame_seconds: f64,
         axis: Option<&AxisState>,
         sweep: &Sweep,
@@ -2230,7 +2242,7 @@ impl LiveStack {
         };
         let timing = TIMING_IDS
             .iter()
-            .map(|&id| (id.to_string(), self.timing_field(id)))
+            .map(|&id| (id.to_string(), self.timing_field(id, profile)))
             .collect();
         let (min, max) = reshoot_bounds();
         let summary = if axis.is_some() || frames.is_some() {
@@ -2344,7 +2356,10 @@ mod tests {
         for (value, text) in shown {
             let mut desc = RESHOOT_PARAMS[0].clone();
             desc.default = value;
-            assert_eq!(Entries::default().field(&desc).text, text);
+            assert_eq!(
+                Entries::default().field(&desc, &ParamValues::new()).text,
+                text
+            );
         }
     }
 
@@ -2419,7 +2434,8 @@ mod tests {
         for refused in ["1,2,3", "inf", "NaN", "1e400", "abc", ""] {
             assert_eq!(number(refused), None, "{refused:?}");
         }
-        let view = ranged("1,5", "inf", "100").view(1.0, None, &Sweep::default());
+        let view =
+            ranged("1,5", "inf", "100").view(&ParamValues::new(), 1.0, None, &Sweep::default());
         assert!(!view.start.invalid);
         assert!(view.end.invalid);
         assert_eq!(view.info.frames, "");
@@ -2446,7 +2462,8 @@ mod tests {
 
     #[test]
     fn count_is_frames_times_the_time_per_frame() {
-        let view = ranged("-10", "-5", "422.4").view(2.5, None, &Sweep::default());
+        let view =
+            ranged("-10", "-5", "422.4").view(&ParamValues::new(), 2.5, None, &Sweep::default());
         assert_eq!(
             (view.info.frames.as_str(), view.info.duration.as_str()),
             ("13", "\u{2248} 32.5 s")
@@ -2458,7 +2475,7 @@ mod tests {
     fn apply_plan_with_an_empty_start_starts_at_zero() {
         let mut live = ranged("", "", "");
         live.apply_plan(422_400, 5.0);
-        let view = live.view(1.0, None, &Sweep::default());
+        let view = live.view(&ParamValues::new(), 1.0, None, &Sweep::default());
         assert_eq!(
             (view.start.text, view.end.text, view.step.text),
             ("0.000".into(), "5.000".into(), "422.4".into())
@@ -2469,7 +2486,7 @@ mod tests {
     fn apply_plan_keeps_a_set_start() {
         let mut live = ranged("-10", "", "");
         live.apply_plan(422_400, 5.0);
-        let view = live.view(1.0, None, &Sweep::default());
+        let view = live.view(&ParamValues::new(), 1.0, None, &Sweep::default());
         assert_eq!(
             (view.start.text, view.end.text, view.step.text),
             ("-10".into(), "-5.000".into(), "422.4".into())
@@ -2480,7 +2497,7 @@ mod tests {
     fn apply_plan_with_a_start_that_is_not_a_number_writes_step_only() {
         let mut live = ranged("abc", "7", "100");
         live.apply_plan(422_400, 5.0);
-        let view = live.view(1.0, None, &Sweep::default());
+        let view = live.view(&ParamValues::new(), 1.0, None, &Sweep::default());
         assert_eq!(
             (view.start.text, view.end.text, view.step.text),
             ("abc".into(), "7".into(), "422.4".into())
@@ -2981,7 +2998,7 @@ mod tests {
         assert_eq!(english(&notices[1].title), "Preview is slower now");
         assert_eq!(
             english(&notices[1].message),
-            "The graphics card stopped responding. The capture goes on."
+            "The graphics card stopped responding or ran out of memory. The capture goes on."
         );
         assert_eq!(notices[1].frame, None);
         assert!(live.take_notices().is_empty(), "told once");
@@ -3569,7 +3586,7 @@ mod tests {
         assert_eq!(number("\u{2212}10.000"), Some(-10.0));
         let mut live = ranged("", "-5", "422.4");
         live.set_range_position(RangeField::Start, -10_000_000);
-        let view = live.view(1.0, None, &Sweep::default());
+        let view = live.view(&ParamValues::new(), 1.0, None, &Sweep::default());
         assert_eq!(view.start.text, "\u{2212}10.000");
         assert!(!view.start.invalid);
         assert_eq!(live.frames(), Some(13));
@@ -3802,7 +3819,7 @@ mod tests {
         let mut live = ranged("-10", "-5", "422.4");
         for (passes, text) in [(1, "1 pass"), (2, "2 passes")] {
             live.step_reshoot(passes - live.reshoot_passes);
-            let view = live.view(1.0, None, &Sweep::default());
+            let view = live.view(&ParamValues::new(), 1.0, None, &Sweep::default());
             assert_eq!(summary_row(&view, 2), text);
         }
     }
@@ -3816,13 +3833,17 @@ mod tests {
             ("", "abc", "\u{2014} \u{2192} \u{2014} mm"),
         ] {
             let live = ranged(start, end, "422.4");
-            let view = live.view(1.0, Some(&axis), &Sweep::default());
+            let view = live.view(&ParamValues::new(), 1.0, Some(&axis), &Sweep::default());
             let labels: Vec<String> = view.summary.iter().map(|row| english(&row.0)).collect();
             assert_eq!(labels, ["Range", "Step", "Re-shoot"], "{start:?} {end:?}");
             assert_eq!(summary_row(&view, 0), range);
             assert_eq!(summary_row(&view, 1), "422.4 \u{00B5}m");
             assert_eq!(view.info.frames, "");
-            assert!(live.view(1.0, None, &Sweep::default()).summary.is_empty());
+            assert!(
+                live.view(&ParamValues::new(), 1.0, None, &Sweep::default())
+                    .summary
+                    .is_empty()
+            );
         }
     }
 
@@ -3830,16 +3851,30 @@ mod tests {
     fn next_run_dashes_an_unusable_step_while_a_rig_is_connected() {
         for step in ["", "abc", "0"] {
             let live = ranged("-10", "-5", step);
-            let view = live.view(1.0, Some(&axis_at(0)), &Sweep::default());
+            let view = live.view(
+                &ParamValues::new(),
+                1.0,
+                Some(&axis_at(0)),
+                &Sweep::default(),
+            );
             assert_eq!(summary_row(&view, 1), "\u{2014} \u{00B5}m", "{step:?}");
-            assert!(live.view(1.0, None, &Sweep::default()).summary.is_empty());
+            assert!(
+                live.view(&ParamValues::new(), 1.0, None, &Sweep::default())
+                    .summary
+                    .is_empty()
+            );
         }
     }
 
     #[test]
     fn a_range_outside_the_travel_shows_no_frame_count_or_duration() {
         let live = ranged("-10", "120", "422.4");
-        let view = live.view(1.0, Some(&axis_at(0)), &Sweep::default());
+        let view = live.view(
+            &ParamValues::new(),
+            1.0,
+            Some(&axis_at(0)),
+            &Sweep::default(),
+        );
         assert_eq!(
             (view.info.frames.as_str(), view.info.duration.as_str()),
             ("", "")
@@ -3852,7 +3887,7 @@ mod tests {
             ..axis_at(0)
         };
         for axis in [Some(&unreported), None] {
-            let view = live.view(1.0, axis, &Sweep::default());
+            let view = live.view(&ParamValues::new(), 1.0, axis, &Sweep::default());
             assert_eq!(
                 (view.info.frames.as_str(), view.info.duration.as_str()),
                 ("309", "\u{2248} 5 min 9 s")
@@ -3928,7 +3963,9 @@ mod tests {
     #[test]
     fn info_panel_reads_the_position_with_its_provenance_and_greys_without_a_rig() {
         let live = ranged("-10", "-5", "422.4");
-        let info = live.view(1.0, None, &Sweep::default()).info;
+        let info = live
+            .view(&ParamValues::new(), 1.0, None, &Sweep::default())
+            .info;
         assert_eq!(
             (info.position.as_str(), words(&info.chip), info.connected),
             ("\u{2014} mm", String::new(), false)
@@ -3939,7 +3976,9 @@ mod tests {
             "the plan stands without a rig"
         );
         let axis = axis_at(-10 * MM);
-        let info = live.view(1.0, Some(&axis), &Sweep::default()).info;
+        let info = live
+            .view(&ParamValues::new(), 1.0, Some(&axis), &Sweep::default())
+            .info;
         assert_eq!(
             (info.position.as_str(), words(&info.chip), info.connected),
             ("\u{2212}10.000 mm", "Counted".into(), true)
@@ -3957,7 +3996,12 @@ mod tests {
             ("-10", "-5", "0", "Step is not valid", "5.000 mm"),
             ("-10", "120", "422.4", "Outside the travel", "130.000 mm"),
         ] {
-            let view = ranged(start, end, step).view(1.0, Some(&axis_at(0)), &Sweep::default());
+            let view = ranged(start, end, step).view(
+                &ParamValues::new(),
+                1.0,
+                Some(&axis_at(0)),
+                &Sweep::default(),
+            );
             let info = view.info;
             assert_eq!(
                 words(&info.plan_error),
@@ -3996,7 +4040,8 @@ mod tests {
             sweeping: sweep.state == SweepState::Running,
             ..axis_at(0)
         };
-        live.view(1.0, Some(&axis), sweep).find_range
+        live.view(&ParamValues::new(), 1.0, Some(&axis), sweep)
+            .find_range
     }
 
     #[test]
@@ -4004,7 +4049,12 @@ mod tests {
         let mut live = ranged("-10", "abc", "422.4");
         live.open_find_range(true);
         let view = live
-            .view(1.0, Some(&axis_at(0)), &Sweep::default())
+            .view(
+                &ParamValues::new(),
+                1.0,
+                Some(&axis_at(0)),
+                &Sweep::default(),
+            )
             .find_range;
         assert!(view.open && view.available);
         assert_eq!(view.state, "idle");
@@ -4018,7 +4068,12 @@ mod tests {
         live.edit_find_range(RangeField::Step, "650,5");
         assert_eq!(live.search_nm(), Some((-10 * MM, -5 * MM, 650_500)));
         let view = live
-            .view(1.0, Some(&axis_at(0)), &Sweep::default())
+            .view(
+                &ParamValues::new(),
+                1.0,
+                Some(&axis_at(0)),
+                &Sweep::default(),
+            )
             .find_range;
         assert!(view.search_enabled);
         assert_eq!((view.swept, view.error), (None, None));
@@ -4089,15 +4144,26 @@ mod tests {
         // The error stays on screen when the failure took the rig with it.
         let mut live = ranged("0", "3", "1000");
         live.open_find_range(true);
-        assert!(live.view(1.0, None, &failed).find_range.open);
-        assert!(!live.view(1.0, None, &Sweep::default()).find_range.open);
+        assert!(
+            live.view(&ParamValues::new(), 1.0, None, &failed)
+                .find_range
+                .open
+        );
+        assert!(
+            !live
+                .view(&ParamValues::new(), 1.0, None, &Sweep::default())
+                .find_range
+                .open
+        );
     }
 
     #[test]
     fn find_range_row_is_greyed_without_a_rig_or_a_frame_source() {
         let mut live = ranged("0", "3", "1000");
         live.open_find_range(true);
-        let view = live.view(1.0, None, &Sweep::default()).find_range;
+        let view = live
+            .view(&ParamValues::new(), 1.0, None, &Sweep::default())
+            .find_range;
         assert!(!view.available && !view.open);
         assert_eq!(view.refusal, None, "no line without a rig");
 
@@ -4105,7 +4171,9 @@ mod tests {
             frame_source: false,
             ..axis_at(0)
         };
-        let view = live.view(1.0, Some(&blind), &Sweep::default()).find_range;
+        let view = live
+            .view(&ParamValues::new(), 1.0, Some(&blind), &Sweep::default())
+            .find_range;
         assert!(!view.available && !view.open && !view.search_enabled);
         assert_eq!(view.refusal, Some(Text::new(TextKey::FindNeedsFrames)));
     }
@@ -4115,7 +4183,12 @@ mod tests {
         let mut live = ranged("0", "6", "422.4");
         live.open_find_range(true);
         live.use_range((5_200_000, -650_000));
-        let view = live.view(1.0, Some(&axis_at(0)), &Sweep::default());
+        let view = live.view(
+            &ParamValues::new(),
+            1.0,
+            Some(&axis_at(0)),
+            &Sweep::default(),
+        );
         assert_eq!(
             (view.start.text.as_str(), view.end.text.as_str()),
             ("5.200", "\u{2212}0.650")
@@ -4146,7 +4219,12 @@ mod tests {
         ] {
             live.edit_second_axis(id, text);
         }
-        live.view(1.0, Some(&turntable()), &Sweep::default())
+        live.view(
+            &ParamValues::new(),
+            1.0,
+            Some(&turntable()),
+            &Sweep::default(),
+        )
     }
 
     fn marked(view: &TurntableView) -> Vec<bool> {
@@ -4156,7 +4234,12 @@ mod tests {
     #[test]
     fn turntable_starts_at_the_schema_defaults_with_no_stacks() {
         let live = ranged("-10", "-5", "422.4");
-        let view = live.view(1.0, Some(&turntable()), &Sweep::default());
+        let view = live.view(
+            &ParamValues::new(),
+            1.0,
+            Some(&turntable()),
+            &Sweep::default(),
+        );
         let section = view.turntable.expect("the rig reports a second axis");
         assert_eq!(english(&section.caption), "Travel 0 to 360 degrees");
         assert_eq!(section.unit, "degrees");
@@ -4168,13 +4251,23 @@ mod tests {
         );
         let mut unbounded = turntable();
         unbounded.second_axis.as_mut().unwrap().travel_nm = None;
-        let view = live.view(1.0, Some(&unbounded), &Sweep::default());
+        let view = live.view(
+            &ParamValues::new(),
+            1.0,
+            Some(&unbounded),
+            &Sweep::default(),
+        );
         assert_eq!(english(&view.turntable.unwrap().caption), "Travel unknown");
         assert_eq!(view.info.frames, "13");
         assert!(
-            live.view(1.0, Some(&axis_at(0)), &Sweep::default())
-                .turntable
-                .is_none()
+            live.view(
+                &ParamValues::new(),
+                1.0,
+                Some(&axis_at(0)),
+                &Sweep::default()
+            )
+            .turntable
+            .is_none()
         );
     }
 
@@ -4255,6 +4348,34 @@ mod tests {
         let mut writer = TiffWriter::create(&path, spec).expect("the frame is created");
         writer
             .write_tile(whole, &samples)
+            .expect("the frame writes");
+        writer.finish().expect("the frame finishes");
+        path
+    }
+
+    /// A frame of smooth texture the aligner registers, moved right by
+    /// `shift` pixels.
+    #[cfg(feature = "gpu-tests")]
+    fn smooth_frame_file(dir: &Path, name: &str, side: u32, shift: u32) -> PathBuf {
+        let path = dir.join(name);
+        let spec = TiffSpec {
+            width: side,
+            height: side,
+            samples_per_pixel: 3,
+            description: None,
+        };
+        let samples: Vec<u16> = (0..side * side)
+            .flat_map(|i| {
+                let (x, y) = (f64::from(i % side + shift), f64::from(i / side));
+                let value = (30_000.0
+                    + 12_000.0 * (0.093 * x + 0.071 * y).sin()
+                    + 8_000.0 * (0.047 * x - 0.113 * y).cos()) as u16;
+                [value; 3]
+            })
+            .collect();
+        let mut writer = TiffWriter::create(&path, spec).expect("the frame is created");
+        writer
+            .write_tile(Rect::new(0, 0, side, side), &samples)
             .expect("the frame writes");
         writer.finish().expect("the frame finishes");
         path
@@ -4559,6 +4680,64 @@ mod tests {
         }
         assert_eq!(aligned.planes().expect("a pair is written").writes, 3);
         drop(diagnostics);
+    }
+
+    /// Re-runs itself in a child with every device attempt refused, since the
+    /// refusal is read from the environment once per process. The child folds
+    /// three frames large enough for the GPU's ECC and pins what the run does.
+    #[cfg(feature = "gpu-tests")]
+    #[test]
+    fn live_stack_out_of_memory() {
+        const TEST: &str = "live_stack::tests::live_stack_out_of_memory";
+        const CHILD: &str = "FOCUSFORGE_LIVE_STACK_OOM_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .env("FF_FORCE_OUT_OF_MEMORY", "1..")
+                .output()
+                .expect("the child test starts");
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            assert!(
+                output.status.success(),
+                "the child passes: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut live = idle_preview(true);
+        live.preview = Some(LivePreview::new(
+            dir.path().join("live"),
+            crate::job::host_budget(),
+            true,
+            preview_align_backend(true, true, None),
+        ));
+        let preview = live.preview().expect("a preview");
+        for n in 1..=3 {
+            preview.push(vec![smooth_frame_file(
+                dir.path(),
+                &format!("{n}.tif"),
+                1800,
+                n,
+            )]);
+            written(preview);
+        }
+        let writes = preview.planes().expect("a pair is written").writes;
+        let notices: Vec<String> = live
+            .take_notices()
+            .iter()
+            .map(|notice| format!("{} / {}", english(&notice.title), english(&notice.message)))
+            .collect();
+        let aligner = registry::default_align().expect("an aligner is registered");
+        let offered = crate::job::align_accelerator(aligner.id(), true, None).is_some();
+        ended(live.preview.take().expect("a preview"));
+        let line = format!("writes={writes} notices={notices:?} gpu-offered-again={offered}");
+        println!("outcome: live-stack-out-of-memory {line}");
+        assert_eq!(
+            line,
+            "writes=3 notices=[\"Preview is slower now / The graphics card stopped responding or ran out of memory. The capture goes on.\"] gpu-offered-again=true"
+        );
     }
 
     #[test]

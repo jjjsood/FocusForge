@@ -231,7 +231,7 @@ layers back together. Its settings sit under **More**.
 | **Detail levels** | 1 to the deepest the frames support | worked out from the image size | How many layers of detail are compared and blended. Leave it at its value. |
 | **Smooth featureless areas** | 0 to 1, in steps of 0.05 | 0 (off) | See [below](#smooth-featureless-areas). |
 | **Range projection** | on / off | off | See [below](#range-projection). |
-| **Range projection radius** | 2 to 8 pixels | 4 | The smallest area that Range projection corrects. Lower it for thinner rims. Used only with Range projection on. |
+| **Range projection radius** | 2 to 8 pixels | 4 | How far Range projection averages brightness. Lower it if too much of a dark ring remains. Used only with Range projection on. |
 
 A saved project can hold more **Detail levels** than its frames support. The
 slider then shows "Allowed range 1 to N" and **Fuse stack** waits until you
@@ -253,9 +253,29 @@ longer. **Focus map** has the same setting.
 #### Range projection
 
 A subject against a much darker or brighter background can come out with a
-dark ring or a bright rim around it. Switch **Range projection** on to pull
-such areas back to the brightness the source frames have there. The fuse
-takes longer and needs more memory.
+dark ring or a wide bright glow around it. Switch **Range projection** on to
+reduce it. It averages the brightness of the result and of the source frames
+over a small neighbourhood; where the result's average leaves the range of the
+frames' averages, it adds the difference back, so fine detail and grain stay.
+
+**Range projection radius** sets how far brightness is averaged. Start at 4. If
+too much of the dark ring remains, lower it, down to 2. A larger value corrects
+more softly but leaves more of the ring.
+
+What can remain:
+
+- The dark ring gets much weaker but can stay faintly visible, most of all
+  close to the subject.
+- A narrow bright rim right at the edge stays, because the source frames
+  already have it.
+- On noisy stacks, faint patches or streaks can remain near edges.
+
+It works on the graphics card and on the processor. With [**Smooth featureless
+areas**](#smooth-featureless-areas) above 0 the fuse runs on the processor,
+because of that setting. Stacking takes longer and needs more memory: on a
+laptop with integrated graphics, a stack of 61 frames of 45 megapixels took
+about 1.6 times as long with Range projection on when the graphics card did the
+work, and about 1.2 times as long on the processor.
 
 ### Soft transitions
 
@@ -307,7 +327,7 @@ The same eight frames of a mantis, fused with each method at its defaults:
 
 | Method | Wins when | Trade-off |
 |---|---|---|
-| **Details** | You want the most fine detail: insects, textures, hair, most subjects. Start here. | At strong depth edges (a near outline against a far background) it can leave a [halo](../glossary.md#halo). For a dark ring or bright rim, try [Range projection](#range-projection). |
+| **Details** | You want the most fine detail: insects, textures, hair, most subjects. Start here. | At strong depth edges (a near outline against a far background) it can leave a [halo](../glossary.md#halo). For a dark ring or wide bright glow, try [Range projection](#range-projection). |
 | **Soft transitions** | Details shows seams, halos or harsh edges between frames; smooth subjects such as petals or glossy surfaces, where gentle transitions matter more than the last bit of texture. | Fine detail is softer, because neighbouring frames are mixed in. |
 | **Focus map** | You plan to retouch: each area comes cleanly from one frame, which makes the Z-Map easy to read and paint from. Simple, solid subjects with clear depth. | In smooth areas with no detail in any frame, such as a blurred background, the map has little to go on and the result can show patches, as in the example above. [Smooth featureless areas](#smooth-featureless-areas) helps. |
 

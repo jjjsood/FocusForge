@@ -82,7 +82,10 @@ export component AppWindow inherits FFKeyRoot {
     key-captured(event) => { return root.capture-key(event); }
     // Tab can rest where nothing forwards Escape, such as the icon bar.
     key-unhandled(event) => {
-        return event.text == Key.Escape && root.overlay-open ? root.window-key-pressed(event) : reject;
+        if event.text == Key.Escape && (root.overlay-open || root.dialog-open) {
+            return root.window-key-pressed(event);
+        }
+        return reject;
     }
 
     // Named `window-maximized`, not `maximized`: `Window` already declares
@@ -167,6 +170,8 @@ export component AppWindow inherits FFKeyRoot {
     // pressed/released key's unicode, the three bools its modifiers.
     callback canvas-key-pressed(string, bool, bool, bool);
     callback canvas-key-released(string, bool, bool, bool);
+    out property <length> canvas-x: canvas-ground.x;
+    out property <length> canvas-y: canvas-ground.y;
     out property <length> canvas-pane-left-x: canvas.pane-left-x;
     out property <length> canvas-pane-right-x: canvas.pane-right-x;
     out property <length> canvas-pane-left-y: canvas.pane-left-y;
@@ -188,10 +193,16 @@ export component AppWindow inherits FFKeyRoot {
         focus-on-tab-navigation: !root.overlay-open;
 
         key-pressed(event) => {
-            // Under a dialog Tab stays here: walking on would reach controls
-            // behind it.
+            // Under a dialog Tab goes into the front one: walking on from here
+            // would reach controls behind it. Backwards, the press is left for
+            // the window to step from the dialog's end stop.
             if root.dialog-open && (event.text == Key.Tab || event.text == Key.Backtab)
                 && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                if event.text == Key.Backtab || event.modifiers.shift {
+                    root.front-dialog(-1);
+                    return reject;
+                }
+                root.front-dialog(1);
                 return accept;
             }
             return root.window-key-pressed(event);
@@ -360,21 +371,32 @@ export component AppWindow inherits FFKeyRoot {
 
 
 
-    property <bool> dialog-open: Shell.question-open || Shell.refusal-open || Shell.mismatch-open
-        || Shell.sources-missing-open || Shell.export-open || Shell.frame-warning-open
-        || Shell.divergence-open || Shell.close-guard-open || Shell.checkpoint-delete-open
-        || Shell.folder-change-row != "" || Shell.merge-open || root.rig-delete-open || root.move-warning-open || Shell.rail-close-open
-        || Shell.test-close-open || Shell.live-close-open || Shell.series-stop-open
-        || Shell.resume-list-open || Shell.device-choice-open;
+    // One mark per open dialog, so that a change of which are open shows even
+    // while one of them stays.
+    property <string> dialogs-open: (Shell.question-open ? "a" : "") + (Shell.refusal-open ? "b" : "")
+        + (Shell.mismatch-open ? "c" : "") + (Shell.sources-missing-open ? "d" : "")
+        + (Shell.export-open ? "e" : "") + (Shell.frame-warning-open ? "f" : "")
+        + (Shell.divergence-open ? "g" : "") + (Shell.close-guard-open ? "h" : "")
+        + (Shell.checkpoint-delete-open ? "i" : "") + Shell.folder-change-row
+        + (Shell.folder-change-existing ? "j" : "") + (Shell.merge-open ? "k" : "")
+        + (root.rig-delete-open ? "l" : "") + (root.move-warning-open ? "m" : "")
+        + (Shell.rail-close-open ? "n" : "") + (Shell.test-close-open ? "o" : "")
+        + (Shell.live-close-open ? "p" : "") + (Shell.series-stop-open ? "q" : "")
+        + (Shell.resume-list-open ? "r" : "") + (Shell.device-choice-open ? "s" : "")
+        + (driver-confirm.open ? "x" : "") + (connection-test.open ? "y" : "");
+    property <bool> dialog-open: root.dialogs-open != "";
+    // What blocks the canvas and the dock beneath it.
+    out property <bool> canvas-blocked: Shell.settings-open || Shell.projects-overlay-open
+        || root.dialog-open;
 
     property <bool> move-warning-open: Shell.jog-bar.warning-open && Shell.live-stack-selected;
     property <bool> rig-delete-open: Shell.rig-editor.delete-asked && Shell.live-stack-selected;
     property <bool> rig-settings-shown: Shell.rig-editor.open && Shell.live-stack-selected;
 
-    // Keeps keyboard focus where Escape reaches `dismiss-front-dialog`
-    // while a dialog is up, and hands it back to the Settings content or Rig
+    // Keeps keyboard focus where Escape reaches `front-dialog` when the dialogs
+    // change, and hands it back to the Settings content or Rig
     // settings, if open, afterwards.
-    changed dialog-open => {
+    changed dialogs-open => {
         if root.dialog-open {
             canvas-ground.focus();
         } else if Shell.settings-open {
@@ -455,7 +477,7 @@ export component AppWindow inherits FFKeyRoot {
     // while a key is held, which `AppController::set_space_held`'s idempotence
     // absorbs.
     function window-key-pressed(event: KeyEvent) -> EventResult {
-        if event.text == Key.Escape && root.dismiss-front-dialog() {
+        if event.text == Key.Escape && root.front-dialog(0) {
             return accept;
         }
         root.canvas-key-pressed(event.text, event.modifiers.control, event.modifiers.shift,
@@ -469,69 +491,148 @@ export component AppWindow inherits FFKeyRoot {
         return reject;
     }
 
-    // Raises the cancel of the front-most dialog, in paint order, and
-    // returns whether the key was taken. The divergence warning takes it and
-    // does nothing; the refusal leaves it to the controller's key handler.
-    function dismiss-front-dialog() -> bool {
+    // Finds the front-most dialog, in paint order. With `tab` 0 it raises that
+    // dialog's cancel and returns whether the key was taken: the divergence
+    // warning takes it and does nothing, the refusal leaves it to the
+    // controller's key handler. With 1 or -1 it takes the keyboard into the
+    // dialog, forwards or backwards.
+    function front-dialog(tab: int) -> bool {
         if Shell.series-stop-open {
+            if tab != 0 {
+                series-stop.tab-into(tab < 0);
+                return true;
+            }
             Shell.series-stop-cancelled();
             return true;
         }
         if Shell.rail-close-open {
+            if tab != 0 {
+                rail-close.tab-into(tab < 0);
+                return true;
+            }
             Shell.rail-close-cancelled();
             return true;
         }
         if Shell.live-close-open {
+            if tab != 0 {
+                live-close.tab-into(tab < 0);
+                return true;
+            }
             Shell.live-close-cancelled();
             return true;
         }
         if Shell.close-guard-open {
+            if tab != 0 {
+                close-guard.tab-into(tab < 0);
+                return true;
+            }
             Shell.close-guard-cancelled();
             return true;
         }
         if Shell.test-close-open {
+            if tab != 0 {
+                test-close.tab-into(tab < 0);
+                return true;
+            }
             Shell.test-close-cancelled();
             return true;
         }
         if Shell.rig-test.open && Shell.live-stack-selected {
+            if tab != 0 {
+                connection-test.tab-into(tab < 0);
+                return true;
+            }
             Shell.rig-test-closed();
             return true;
         }
         if root.move-warning-open {
+            if tab != 0 {
+                move-warning.tab-into(tab < 0);
+                return true;
+            }
             Shell.jog-move-cancelled();
             return true;
         }
         if root.rig-delete-open {
+            if tab != 0 {
+                rig-delete-confirm.tab-into(tab < 0);
+                return true;
+            }
             Shell.rig-profile-delete-cancelled();
             return true;
         }
         if Shell.device-choice-open {
+            if tab != 0 {
+                device-choice.tab-into(tab < 0);
+                return true;
+            }
             Shell.device-choice-cancelled();
             return true;
         }
+        // Escape leaves the driver question alone.
+        if driver-confirm.open && tab != 0 {
+            driver-confirm.tab-into(tab < 0);
+            return true;
+        }
         if Shell.resume-list-open {
+            if tab != 0 {
+                resume-runs.tab-into(tab < 0);
+                return true;
+            }
             Shell.resume-list-cancelled();
             return true;
         }
         if Shell.checkpoint-delete-open {
+            if tab != 0 {
+                checkpoint-delete.tab-into(tab < 0);
+                return true;
+            }
             Shell.checkpoint-delete-cancelled();
             return true;
         }
         if Shell.folder-change-row != "" {
+            if tab != 0 {
+                if working-folder-change.open {
+                    working-folder-change.tab-into(tab < 0);
+                } else if log-folder-change.open {
+                    log-folder-change.tab-into(tab < 0);
+                } else if crash-folder-change.open {
+                    crash-folder-change.tab-into(tab < 0);
+                } else if settings-move.open {
+                    settings-move.tab-into(tab < 0);
+                } else {
+                    settings-existing.tab-into(tab < 0);
+                }
+                return true;
+            }
             Shell.folder-change-cancelled(Shell.folder-change-row);
             return true;
         }
         if Shell.divergence-open {
+            if tab != 0 {
+                divergence-warning.tab-into(tab < 0);
+            }
             return true;
         }
         if Shell.frame-warning-open {
+            if tab != 0 {
+                frame-warning.tab-into(tab < 0);
+                return true;
+            }
             Shell.frame-warning-cancelled();
             return true;
         }
         if Shell.refusal-open {
-            return false;
+            if tab != 0 {
+                refusal-dialog.tab-into(tab < 0);
+            }
+            return tab != 0;
         }
         if Shell.export-open {
+            if tab != 0 {
+                export-dialog.tab-into(tab < 0);
+                return true;
+            }
             if Shell.export-open-menu != "" {
                 Shell.export-menu-toggled(Shell.export-open-menu);
             } else {
@@ -540,18 +641,34 @@ export component AppWindow inherits FFKeyRoot {
             return true;
         }
         if Shell.sources-missing-open {
+            if tab != 0 {
+                sources-missing-dialog.tab-into(tab < 0);
+                return true;
+            }
             Shell.sources-missing-closed();
             return true;
         }
         if Shell.mismatch-open {
+            if tab != 0 {
+                mismatch-dialog.tab-into(tab < 0);
+                return true;
+            }
             Shell.mismatch-cancelled();
             return true;
         }
         if Shell.merge-open {
+            if tab != 0 {
+                merge-question.tab-into(tab < 0);
+                return true;
+            }
             Shell.merge-cancelled();
             return true;
         }
         if Shell.question-open {
+            if tab != 0 {
+                grouping-question.tab-into(tab < 0);
+                return true;
+            }
             Shell.question-cancelled();
             return true;
         }

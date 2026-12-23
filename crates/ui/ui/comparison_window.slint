@@ -99,6 +99,9 @@ export component ComparisonWindow inherits Window {
     callback pane-scrolled(length, length, length, length, bool, bool, bool);
     callback pane-pointer(PointerEventButton, int, length, length, bool, bool, bool);
     callback pane-dragged(length, length);
+    // A pinch: the pointer-event fold, the cumulative scale, the position and
+    // how far the fingers' centre moved.
+    callback pane-pinched(int, float, length, length, length, length);
     callback pane-resized();
     callback pane-hover-changed();
     callback pane-key-pressed(string, bool, bool, bool);
@@ -109,7 +112,7 @@ export component ComparisonWindow inherits Window {
     out property <length> pane-y: pane.y;
     out property <length> pane-width: pane.width;
     out property <length> pane-height: pane.height;
-    out property <bool> pane-hovered: input.has-hover;
+    out property <bool> pane-hovered: input.has-hover || pinch.active;
     out property <bool> crop-clips: pane.crop-clips;
 
     changed width => { root.pane-resized(); }
@@ -153,6 +156,29 @@ export component ComparisonWindow inherits Window {
                 event.modifiers.alt);
         }
         moved => { root.pane-dragged(self.mouse-x, self.mouse-y); }
+    }
+
+    // Takes the pinches `pinch` refuses: a `TouchArea` they reached would
+    // count them as a hover that never ends.
+    ScaleRotateGestureHandler {
+        x: pane.x;
+        y: pane.y;
+        width: pane.width;
+        height: pane.height;
+    }
+
+    pinch := ScaleRotateGestureHandler {
+        x: pane.x;
+        y: pane.y;
+        width: pane.width;
+        height: pane.height;
+        // A running pinch takes the hover from the hit area; `active` keeps
+        // the handler enabled through it.
+        enabled: input.has-hover || self.active;
+        started => { root.pane-pinched(0, self.scale, self.center.x, self.center.y, 0px, 0px); }
+        updated => { root.pane-pinched(2, self.scale, self.center.x, self.center.y, 0px, 0px); }
+        ended => { root.pane-pinched(1, self.scale, self.center.x, self.center.y, 0px, 0px); }
+        cancelled => { root.pane-pinched(1, self.scale, self.center.x, self.center.y, 0px, 0px); }
     }
 
     bar := FFWindowBar {

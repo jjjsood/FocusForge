@@ -290,41 +290,13 @@ impl<'a> TileCtx<'a> {
     /// tiles for `f32`), and valid only for the call, as is the mask.
     pub fn for_each_frame_as<S: Sample>(
         &self,
-        visit: impl FnMut(usize, &[S], Option<&[bool]>) -> Result<(), AlgorithmError>,
-    ) -> Result<(), AlgorithmError> {
-        self.visit_frames(0..self.frame_count(), visit)
-    }
-
-    /// [`Self::for_each_frame_as`] over only the `frames` listed, which must
-    /// ascend strictly; the others are never read. A frame past the last one
-    /// is [`AlgorithmError::FrameOutOfRange`], reported before any is read.
-    pub fn for_each_listed_frame_as<S: Sample>(
-        &self,
-        frames: &[usize],
-        visit: impl FnMut(usize, &[S], Option<&[bool]>) -> Result<(), AlgorithmError>,
-    ) -> Result<(), AlgorithmError> {
-        debug_assert!(
-            frames.windows(2).all(|pair| pair[0] < pair[1]),
-            "listed frames must ascend strictly"
-        );
-        let frame_count = self.frame_count();
-        if let Some(&frame) = frames.iter().find(|&&frame| frame >= frame_count) {
-            return Err(AlgorithmError::FrameOutOfRange { frame, frame_count });
-        }
-        self.visit_frames(frames.iter().copied(), visit)
-    }
-
-    /// Visits `frames`, each below [`Self::frame_count`], in the given order.
-    fn visit_frames<S: Sample>(
-        &self,
-        frames: impl Iterator<Item = usize>,
         mut visit: impl FnMut(usize, &[S], Option<&[bool]>) -> Result<(), AlgorithmError>,
     ) -> Result<(), AlgorithmError> {
         match &self.backing {
             Backing::Resident { tiles, coverage } => {
-                for f in frames {
+                for (f, tile) in tiles.iter().enumerate() {
                     self.frames_read.fetch_add(1, Ordering::Relaxed);
-                    let samples = S::from_u16(&tiles[f].samples);
+                    let samples = S::from_u16(&tile.samples);
                     visit(
                         f,
                         &samples,
@@ -333,9 +305,9 @@ impl<'a> TileCtx<'a> {
                 }
             }
             Backing::OnDemand {
+                frame_count,
                 samples_per_pixel,
                 reader,
-                ..
             } => {
                 let len = self.rect.width as usize
                     * self.rect.height as usize
@@ -346,7 +318,7 @@ impl<'a> TileCtx<'a> {
                     (samples.capacity() * std::mem::size_of::<S>()) as u64,
                 );
                 record_timing(TimingCounter::AllocationOperations, 1);
-                for f in frames {
+                for f in 0..*frame_count {
                     let coverage = reader.read(self.on_demand_req(f), S::buf(&mut samples))?;
                     self.frames_read.fetch_add(1, Ordering::Relaxed);
                     visit(f, &samples, coverage.as_deref())?;
@@ -1392,89 +1364,6 @@ mod tests {
     }
 
     #[test]
-    fn tile_ctx_subset_visit_reads_only_the_listed_frames_ascending() {
-        let rect = Rect::new(3, 5, 37, 23);
-        let frame_count = 5;
-        let len = (rect.width * rect.height) as usize;
-        let tiles: Vec<Tile> = (0..frame_count)
-            .map(|f| {
-                let mut samples = vec![0u16; len];
-                MaskedReader
-                    .read(ReadReq::plain(f, rect), ReadBuf::U16(&mut samples))
-                    .unwrap();
-                Tile {
-                    rect,
-                    samples_per_pixel: 1,
-                    samples,
-                }
-            })
-            .collect();
-        let coverage: Vec<Option<Vec<bool>>> = (0..frame_count)
-            .map(|f| {
-                MaskedReader
-                    .read(
-                        ReadReq::plain(f, rect).covered(),
-                        ReadBuf::U16(&mut vec![0u16; len]),
-                    )
-                    .unwrap()
-            })
-            .collect();
-        let resident = TileCtx::new(rect, &tiles).with_coverage(&coverage);
-        let on_demand = TileCtx::on_demand(rect, frame_count, 1, &MaskedReader);
-
-        type Seen = Vec<(usize, Vec<f32>, Option<Vec<bool>>)>;
-        let listed = [1, 3, 4];
-        let collect = |ctx: &TileCtx<'_>, frames: &[usize]| -> Seen {
-            let mut seen = Seen::new();
-            ctx.for_each_listed_frame_as::<f32>(frames, |f, samples, covered| {
-                seen.push((f, samples.to_vec(), covered.map(<[bool]>::to_vec)));
-                Ok(())
-            })
-            .unwrap();
-            seen
-        };
-        let mut every = Seen::new();
-        resident
-            .for_each_frame_as::<f32>(|f, samples, covered| {
-                every.push((f, samples.to_vec(), covered.map(<[bool]>::to_vec)));
-                Ok(())
-            })
-            .unwrap();
-        let expected: Seen = every
-            .into_iter()
-            .filter(|(f, ..)| listed.contains(f))
-            .collect();
-
-        let (from_resident, from_on_demand) =
-            (collect(&resident, &listed), collect(&on_demand, &listed));
-        assert_eq!(from_resident, expected);
-        assert_eq!(from_on_demand, expected);
-        assert!(expected[0].2.is_some() && expected[1].2.is_none());
-        assert_eq!(resident.frames_read(), frame_count + listed.len());
-        assert_eq!(on_demand.frames_read(), listed.len());
-
-        assert!(collect(&on_demand, &[]).is_empty());
-        assert_eq!(on_demand.frames_read(), listed.len());
-
-        for ctx in [&resident, &on_demand] {
-            let before = ctx.frames_read();
-            let err = ctx
-                .for_each_listed_frame_as::<u16>(&[1, frame_count], |_, _, _| Ok(()))
-                .expect_err("a listed frame past the end is rejected");
-            assert!(matches!(
-                err,
-                AlgorithmError::FrameOutOfRange { frame, frame_count: n }
-                    if frame == frame_count && n == frame_count
-            ));
-            assert_eq!(
-                ctx.frames_read(),
-                before,
-                "no frame is read before the check"
-            );
-        }
-    }
-
-    #[test]
     fn on_demand_visits_every_frame_in_order_with_its_coverage() {
         let rect = Rect::new(3, 5, 37, 23);
         let frame_count = 4;
@@ -1519,6 +1408,13 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+            let mut typed = Seen::new();
+            ctx.for_each_frame_as::<u16>(|f, samples, covered| {
+                typed.push((f, samples.to_vec(), covered.map(<[bool]>::to_vec)));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(typed, seen);
             (seen, buffers)
         };
         let (expected, _) = collect(&resident);
@@ -1530,7 +1426,7 @@ mod tests {
             (0..frame_count).collect::<Vec<_>>()
         );
         assert!(streamed[1].2.is_some() && streamed[0].2.is_none());
-        assert_eq!(on_demand.frames_read(), frame_count);
+        assert_eq!(on_demand.frames_read(), 2 * frame_count);
         assert!(
             buffers.iter().all(|&ptr| ptr == buffers[0]),
             "one tile buffer serves every frame"
@@ -1539,12 +1435,13 @@ mod tests {
 
     #[test]
     fn a_visitor_error_stops_the_pass() {
-        let rect = Rect::new(0, 0, 4, 3);
-        let ctx = TileCtx::on_demand(rect, 5, 1, &MaskedReader);
-        let mut visited = 0;
-        let err = ctx
-            .for_each_frame(|f, _, _| {
-                visited += 1;
+        let (rect, tiles) = sample_tiles(5, 4, 3);
+        let resident = TileCtx::new(rect, &tiles);
+        let on_demand = TileCtx::on_demand(rect, 5, 1, &MaskedReader);
+        for ctx in [resident, on_demand] {
+            let mut visited = Vec::new();
+            let mut stop_at_2 = |f: usize| {
+                visited.push(f);
                 if f == 2 {
                     return Err(AlgorithmError::Failed {
                         algorithm: "test".to_string(),
@@ -1552,11 +1449,17 @@ mod tests {
                     });
                 }
                 Ok(())
-            })
-            .unwrap_err();
-        assert!(matches!(err, AlgorithmError::Failed { .. }));
-        assert_eq!(visited, 3);
-        assert_eq!(ctx.frames_read(), 3);
+            };
+            let results = [
+                ctx.for_each_frame(|f, _, _| stop_at_2(f)),
+                ctx.for_each_frame_as::<u16>(|f, _, _| stop_at_2(f)),
+            ];
+            for result in results {
+                assert!(matches!(result, Err(AlgorithmError::Failed { .. })));
+            }
+            assert_eq!(visited, [0, 1, 2, 0, 1, 2]);
+            assert_eq!(ctx.frames_read(), 6);
+        }
     }
 
     #[test]

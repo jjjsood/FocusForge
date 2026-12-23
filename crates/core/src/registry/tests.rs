@@ -466,9 +466,11 @@ fn role_first_display_names() {
             projection.help
         );
     }
-    assert!(radius.help.contains("noisy"), "{}", radius.help);
+    for word in ["averages", "smaller", "larger"] {
+        assert!(radius.help.contains(word), "{word:?}: {}", radius.help);
+    }
     for p in [projection, radius] {
-        for word in ["opening", "feather", "violation", "counts"] {
+        for word in ["opening", "feather", "violation", "counts", "smallest area"] {
             assert!(!p.help.contains(word), "{word:?}: {}", p.help);
         }
     }

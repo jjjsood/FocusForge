@@ -473,8 +473,8 @@ impl TileBackend for MeasuredBackend {
         }
     }
 
-    fn max_tile_size(&self, samples_per_pixel: u32, method: FuseMethod) -> u32 {
-        self.gpu.max_tile_size(samples_per_pixel, method)
+    fn max_tile_size(&self, samples_per_pixel: u32) -> u32 {
+        self.gpu.max_tile_size(samples_per_pixel)
     }
 
     fn tile_budget_shortfall(

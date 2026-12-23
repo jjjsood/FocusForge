@@ -15,13 +15,13 @@ use focusforge_core::zmap::ZMapInfo;
 
 use crate::device::GpuError;
 use crate::display::Retained;
-use crate::errors::with_validation_scope;
+use crate::errors::scoped_device_call;
 use crate::pack::{pack_samples_into, packed_len, unpack_samples};
 use crate::pipeline::{
     Pipeline, build_pipeline, create_uniform_buffer, entry, grid_groups, record_dispatch,
     storage_entry, submit, uniform_entry, words_to_bytes,
 };
-use crate::transfer::{collect_staging, contain_device_loss, operation_lost, write_counted};
+use crate::transfer::{collect_staging, write_counted};
 
 const WGSL_SRC: &str = concat!(include_str!("mask.wgsl"), include_str!("blend.wgsl"));
 const DETAIL_WGSL_SRC: &str = include_str!("detail.wgsl");
@@ -398,6 +398,10 @@ struct BlendBuffers {
     staging: Retained,
     uniforms: Uniforms,
     gathered: Gathered,
+    /// Set when a blend failed: the next blend replaces every buffer first,
+    /// since a refused creation leaves an invalid buffer that only reports
+    /// itself when it is used.
+    stale: bool,
 }
 
 const OUT: usize = 0;
@@ -420,6 +424,7 @@ impl BlendBuffers {
             staging: Retained::default(),
             uniforms: Uniforms::new(device),
             gathered: Gathered::default(),
+            stale: false,
         }
     }
 
@@ -432,15 +437,15 @@ impl BlendBuffers {
         (samples, from): (&[u16], Rect),
         read: Rect,
         spp: usize,
-    ) -> usize {
+    ) -> Result<usize, GpuError> {
         let n = gather(samples, from, read, spp, &mut self.gathered);
         let image = &mut self.images[slot];
         image
             .packed
             .ensure(device, self.gathered.packed.len() as u64, image.label);
         image.words.ensure(device, n as u64 * 4, image.label);
-        write_counted(queue, image.packed.buffer(), &self.gathered.packed);
-        n
+        write_counted(queue, image.packed.buffer(), &self.gathered.packed)?;
+        Ok(n)
     }
 }
 
@@ -492,13 +497,17 @@ fn record_convert(
 }
 
 /// Writes the conversion uniform for `samples` samples.
-fn write_convert(queue: &wgpu::Queue, uniform: &wgpu::Buffer, samples: usize) {
+fn write_convert(
+    queue: &wgpu::Queue,
+    uniform: &wgpu::Buffer,
+    samples: usize,
+) -> Result<(), GpuError> {
     let (words, row) = word_grid(samples);
     write_counted(
         queue,
         uniform,
         &words_to_bytes(&[words, samples as u32, row, 0]),
-    );
+    )
 }
 
 /// The Detail box-blur pass and the Detail-target pass, built for `device`.
@@ -683,148 +692,149 @@ impl Blender {
         let plan = &plan;
         // The readback runs inside the scope, which captures a map of a
         // buffer the device loss invalidated; a queue write to a lost device
-        // panics, which `contain_device_loss` turns into an `Err`.
+        // panics, which the scope turns into an `Err`.
         let mut read = None;
-        let scoped = contain_device_loss(device, operation_lost, || {
-            with_validation_scope(device, || {
-                counts[OUT] =
-                    bufs.stage((device, queue), OUT, (out_view, out_rect), plan.active, spp);
-                // Detail mixes toward its own target, from the result and the
-                // source over their read rects; the other modes toward the
-                // source frame over `active`.
-                if detail {
-                    counts[RESULT] = bufs.stage(
-                        (device, queue),
-                        RESULT,
-                        (out_view, out_rect),
-                        plan.result_read,
-                        spp,
-                    );
-                    counts[SOURCE] = bufs.stage(
-                        (device, queue),
-                        SOURCE,
-                        (src, region),
-                        plan.source_read,
-                        spp,
-                    );
-                    bufs.result_scratch.ensure(
+        let scoped = scoped_device_call(device, false, || {
+            if bufs.stale {
+                *bufs = BlendBuffers::new(device);
+            }
+            counts[OUT] =
+                bufs.stage((device, queue), OUT, (out_view, out_rect), plan.active, spp)?;
+            // Detail mixes toward its own target, from the result and the
+            // source over their read rects; the other modes toward the
+            // source frame over `active`.
+            if detail {
+                counts[RESULT] = bufs.stage(
+                    (device, queue),
+                    RESULT,
+                    (out_view, out_rect),
+                    plan.result_read,
+                    spp,
+                )?;
+                counts[SOURCE] = bufs.stage(
+                    (device, queue),
+                    SOURCE,
+                    (src, region),
+                    plan.source_read,
+                    spp,
+                )?;
+                bufs.result_scratch.ensure(
+                    device,
+                    counts[RESULT] as u64 * 4,
+                    "focusforge-gpu-detail-scratch",
+                );
+                for scratch in [&mut bufs.source_a, &mut bufs.source_b] {
+                    scratch.ensure(
                         device,
-                        counts[RESULT] as u64 * 4,
+                        counts[SOURCE] as u64 * 4,
                         "focusforge-gpu-detail-scratch",
                     );
-                    for scratch in [&mut bufs.source_a, &mut bufs.source_b] {
-                        scratch.ensure(
-                            device,
-                            counts[SOURCE] as u64 * 4,
-                            "focusforge-gpu-detail-scratch",
-                        );
-                    }
-                    let target_samples = counts[OUT] as u64 * 4;
-                    bufs.target
-                        .ensure(device, target_samples, "focusforge-gpu-detail-target");
-                } else {
-                    counts[SOURCE] =
-                        bufs.stage((device, queue), SOURCE, (src, region), plan.active, spp);
                 }
-                bufs.segments.ensure(
-                    device,
-                    segment_bytes.len() as u64,
-                    "focusforge-gpu-blend-segments",
-                );
-                write_counted(queue, bufs.segments.buffer(), &segment_bytes);
-                let byte_len = packed_len(counts[OUT]) as u64;
-                bufs.staging
-                    .ensure_staging(device, byte_len, "focusforge-gpu-blend-staging");
+                let target_samples = counts[OUT] as u64 * 4;
+                bufs.target
+                    .ensure(device, target_samples, "focusforge-gpu-detail-target");
+            } else {
+                counts[SOURCE] =
+                    bufs.stage((device, queue), SOURCE, (src, region), plan.active, spp)?;
+            }
+            bufs.segments.ensure(
+                device,
+                segment_bytes.len() as u64,
+                "focusforge-gpu-blend-segments",
+            );
+            write_counted(queue, bufs.segments.buffer(), &segment_bytes)?;
+            let byte_len = packed_len(counts[OUT]) as u64;
+            bufs.staging
+                .ensure_staging(device, byte_len, "focusforge-gpu-blend-staging");
 
-                let uniforms = &bufs.uniforms;
-                write_convert(queue, &uniforms.out, counts[OUT]);
-                write_convert(queue, &uniforms.source, counts[SOURCE]);
-                write_counted(queue, &uniforms.blend, &params_bytes(plan, spp));
-                if detail {
-                    write_convert(queue, &uniforms.result, counts[RESULT]);
-                    for (buffers, read) in [
-                        (&uniforms.box_result, plan.result_read),
-                        (&uniforms.box_source, plan.source_read),
-                    ] {
-                        for (buffer, horizontal) in buffers.iter().zip([true, false]) {
-                            let bytes = box_params_bytes(read, spp, plan.pass, horizontal);
-                            write_counted(queue, buffer, &bytes);
-                        }
+            let uniforms = &bufs.uniforms;
+            write_convert(queue, &uniforms.out, counts[OUT])?;
+            write_convert(queue, &uniforms.source, counts[SOURCE])?;
+            write_counted(queue, &uniforms.blend, &params_bytes(plan, spp))?;
+            if detail {
+                write_convert(queue, &uniforms.result, counts[RESULT])?;
+                for (buffers, read) in [
+                    (&uniforms.box_result, plan.result_read),
+                    (&uniforms.box_source, plan.source_read),
+                ] {
+                    for (buffer, horizontal) in buffers.iter().zip([true, false]) {
+                        let bytes = box_params_bytes(read, spp, plan.pass, horizontal);
+                        write_counted(queue, buffer, &bytes)?;
                     }
-                    write_counted(queue, &uniforms.target, &target_params_bytes(plan, spp));
                 }
+                write_counted(queue, &uniforms.target, &target_params_bytes(plan, spp))?;
+            }
 
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("focusforge-gpu-blend"),
-                });
-                let [out_image, result_image, source_image] = &bufs.images;
-                let pipelines = &self.pipelines;
-                let widen = |encoder: &mut wgpu::CommandEncoder,
-                             image: &Image,
-                             uniform: &wgpu::Buffer,
-                             samples| {
-                    record_convert(
-                        device,
-                        encoder,
-                        &pipelines.widen,
-                        [image.packed.buffer(), image.words.buffer()],
-                        (uniform, samples),
-                    );
-                };
-                widen(&mut encoder, out_image, &uniforms.out, counts[OUT]);
-                widen(&mut encoder, source_image, &uniforms.source, counts[SOURCE]);
-                let mixed = if detail {
-                    widen(&mut encoder, result_image, &uniforms.result, counts[RESULT]);
-                    self.record_detail_target(&mut encoder, &*bufs, plan, spp);
-                    bufs.target.buffer()
-                } else {
-                    source_image.words.buffer()
-                };
-                record_dispatch(
-                    device,
-                    &mut encoder,
-                    &pipelines.blend,
-                    &[
-                        entry(0, out_image.words.buffer()),
-                        entry(1, mixed),
-                        entry(2, bufs.segments.buffer()),
-                        entry(3, &uniforms.blend),
-                    ],
-                    grid_groups((plan.active.width, plan.active.height)),
-                    "focusforge-gpu-blend",
-                );
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("focusforge-gpu-blend"),
+            });
+            let [out_image, result_image, source_image] = &bufs.images;
+            let pipelines = &self.pipelines;
+            let widen = |encoder: &mut wgpu::CommandEncoder,
+                         image: &Image,
+                         uniform: &wgpu::Buffer,
+                         samples| {
                 record_convert(
                     device,
-                    &mut encoder,
-                    &pipelines.narrow,
-                    [out_image.words.buffer(), out_image.packed.buffer()],
-                    (&uniforms.out, counts[OUT]),
+                    encoder,
+                    &pipelines.widen,
+                    [image.packed.buffer(), image.words.buffer()],
+                    (uniform, samples),
                 );
-                encoder.copy_buffer_to_buffer(
-                    out_image.packed.buffer(),
-                    0,
-                    bufs.staging.buffer(),
-                    0,
-                    byte_len,
-                );
-                let submission = submit(queue, encoder);
-                read = Some(collect_staging(
-                    device,
-                    bufs.staging.buffer(),
-                    byte_len,
-                    submission,
-                    READBACK_BOUND,
-                ));
-            })
-        })
-        .and_then(|scoped| scoped);
+            };
+            widen(&mut encoder, out_image, &uniforms.out, counts[OUT]);
+            widen(&mut encoder, source_image, &uniforms.source, counts[SOURCE]);
+            let mixed = if detail {
+                widen(&mut encoder, result_image, &uniforms.result, counts[RESULT]);
+                self.record_detail_target(&mut encoder, &*bufs, plan, spp);
+                bufs.target.buffer()
+            } else {
+                source_image.words.buffer()
+            };
+            record_dispatch(
+                device,
+                &mut encoder,
+                &pipelines.blend,
+                &[
+                    entry(0, out_image.words.buffer()),
+                    entry(1, mixed),
+                    entry(2, bufs.segments.buffer()),
+                    entry(3, &uniforms.blend),
+                ],
+                grid_groups((plan.active.width, plan.active.height)),
+                "focusforge-gpu-blend",
+            );
+            record_convert(
+                device,
+                &mut encoder,
+                &pipelines.narrow,
+                [out_image.words.buffer(), out_image.packed.buffer()],
+                (&uniforms.out, counts[OUT]),
+            );
+            encoder.copy_buffer_to_buffer(
+                out_image.packed.buffer(),
+                0,
+                bufs.staging.buffer(),
+                0,
+                byte_len,
+            );
+            let submission = submit(queue, encoder);
+            read = Some(collect_staging(
+                device,
+                bufs.staging.buffer(),
+                byte_len,
+                submission,
+                READBACK_BOUND,
+            ));
+            Ok(())
+        });
         // A loss inside the readback also raises a validation error; the
         // readback's own error is the one that names the loss.
         let blended = match (scoped, read) {
             (_, Some(Err(err))) | (Err(err), _) => Err(err),
             (Ok(()), read) => read.expect("a scope that returned ran its closure to the end"),
         }
-        .inspect_err(|_| bufs.staging.clear())?;
+        .inspect_err(|_| bufs.stale = true)?;
 
         let row_len = active.width as usize * spp;
         let samples = unpack_samples(&blended, counts[OUT]);
@@ -1706,7 +1716,7 @@ mod convert_tests {
         };
         let run = |pipeline: &Pipeline, input: &[u8], out_len: usize, n: usize| {
             let uniform = create_uniform_buffer(device, 16, "convert-test-params");
-            write_convert(queue, &uniform, n);
+            write_convert(queue, &uniform, n).expect("the uniform uploads");
             let input = upload_storage(device, queue, input, "convert-test-input");
             let output = create_storage_buffer(device, out_len as u64, "convert-test-output");
             let mut encoder = device.create_command_encoder(&Default::default());

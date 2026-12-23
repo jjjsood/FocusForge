@@ -39,6 +39,7 @@ use focusforge_core::timing::{
 use focusforge_core::zmap::{NO_SOURCE, validate_tile};
 
 use crate::device::SharedDevice;
+use crate::fuse::range_projection::Correction;
 use crate::pack::{packed_len, unpack_samples};
 use crate::pipeline::{
     Pipeline, build_pipeline, linear_groups, record_dispatch, storage_entry, submit, uniform_entry,
@@ -75,7 +76,7 @@ fn shape_b() -> Vec<wgpu::BindGroupLayoutEntry> {
 
 /// Shape C: two storage buffers read, two read/write, one uniform --
 /// `select::main`, `weighted_average::accumulate` and
-/// `range_projection::{fold_u16, vote, gather}`, exactly the
+/// `range_projection::luma_u16`, exactly the
 /// four-storage-buffer `downlevel_defaults()` limit. The largest fusion plane
 /// (352x352x3 at the 448/5 geometry) is 1,486,848 bytes; the largest dispatch
 /// (`plane_from_u16`/`plane_to_u16` there) is `ceil(352*352*3/2/64) = 2,904`
@@ -85,18 +86,6 @@ fn shape_c() -> Vec<wgpu::BindGroupLayoutEntry> {
         storage_entry(0, true),
         storage_entry(1, true),
         storage_entry(2, false),
-        storage_entry(3, false),
-        uniform_entry(4),
-    ]
-}
-
-/// Shape D: three storage buffers read, one read/write, one uniform --
-/// `range_projection::blend`.
-fn shape_d() -> Vec<wgpu::BindGroupLayoutEntry> {
-    vec![
-        storage_entry(0, true),
-        storage_entry(1, true),
-        storage_entry(2, true),
         storage_entry(3, false),
         uniform_entry(4),
     ]
@@ -171,13 +160,13 @@ pub struct FusionPipelines {
     weighted_average_flag_large: OnceLock<Pipeline>,
     weighted_average_accumulate: OnceLock<Pipeline>,
     weighted_average_finish: OnceLock<Pipeline>,
+    range_luma: OnceLock<Pipeline>,
+    range_luma_u16: OnceLock<Pipeline>,
+    range_composite_luma: OnceLock<Pipeline>,
+    range_smooth_rows: OnceLock<Pipeline>,
+    range_smooth_cols: OnceLock<Pipeline>,
     range_fold: OnceLock<Pipeline>,
-    range_fold_u16: OnceLock<Pipeline>,
-    range_violation: OnceLock<Pipeline>,
-    range_ellipse: OnceLock<Pipeline>,
-    range_vote: OnceLock<Pipeline>,
-    range_gather: OnceLock<Pipeline>,
-    range_blend: OnceLock<Pipeline>,
+    range_apply: OnceLock<Pipeline>,
 }
 
 macro_rules! pipeline_getter {
@@ -356,6 +345,41 @@ impl FusionPipelines {
         shape_g
     );
     pipeline_getter!(
+        range_luma,
+        "range_projection.wgsl",
+        "focusforge-gpu-range-luma",
+        "luma",
+        shape_b
+    );
+    pipeline_getter!(
+        range_luma_u16,
+        "range_projection.wgsl",
+        "focusforge-gpu-range-luma-u16",
+        "luma_u16",
+        shape_c
+    );
+    pipeline_getter!(
+        range_composite_luma,
+        "range_projection.wgsl",
+        "focusforge-gpu-range-composite-luma",
+        "composite_luma",
+        shape_b
+    );
+    pipeline_getter!(
+        range_smooth_rows,
+        "range_projection.wgsl",
+        "focusforge-gpu-range-smooth-rows",
+        "smooth_rows",
+        shape_b
+    );
+    pipeline_getter!(
+        range_smooth_cols,
+        "range_projection.wgsl",
+        "focusforge-gpu-range-smooth-cols",
+        "smooth_cols",
+        shape_b
+    );
+    pipeline_getter!(
         range_fold,
         "range_projection.wgsl",
         "focusforge-gpu-range-fold",
@@ -363,46 +387,11 @@ impl FusionPipelines {
         shape_b
     );
     pipeline_getter!(
-        range_fold_u16,
+        range_apply,
         "range_projection.wgsl",
-        "focusforge-gpu-range-fold-u16",
-        "fold_u16",
-        shape_c
-    );
-    pipeline_getter!(
-        range_violation,
-        "range_projection.wgsl",
-        "focusforge-gpu-range-violation",
-        "violation",
-        shape_c
-    );
-    pipeline_getter!(
-        range_ellipse,
-        "range_projection.wgsl",
-        "focusforge-gpu-range-ellipse",
-        "ellipse",
+        "focusforge-gpu-range-apply",
+        "apply",
         shape_b
-    );
-    pipeline_getter!(
-        range_vote,
-        "range_projection.wgsl",
-        "focusforge-gpu-range-vote",
-        "vote",
-        shape_c
-    );
-    pipeline_getter!(
-        range_gather,
-        "range_projection.wgsl",
-        "focusforge-gpu-range-gather",
-        "gather",
-        shape_c
-    );
-    pipeline_getter!(
-        range_blend,
-        "range_projection.wgsl",
-        "focusforge-gpu-range-blend",
-        "blend",
-        shape_d
     );
 }
 
@@ -513,15 +502,6 @@ impl<'a> TileBatch<'a> {
     /// Records a device-side zero of `buffer`, which needs `COPY_DST`.
     pub(crate) fn clear(&mut self, buffer: &wgpu::Buffer) {
         self.encoder().clear_buffer(buffer, 0, None);
-    }
-
-    /// Records a device-side copy of `source` into a fresh storage buffer and
-    /// returns it: a pooled buffer's contents kept past the next submit.
-    pub(crate) fn copy_to_new(&mut self, source: &wgpu::Buffer, label: &str) -> wgpu::Buffer {
-        let copy = create_storage_buffer(self.device, source.size(), label);
-        self.encoder()
-            .copy_buffer_to_buffer(source, 0, &copy, 0, source.size());
-        copy
     }
 
     fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
@@ -643,16 +623,13 @@ fn gaussian_levels_gpu(
     gaussians
 }
 
-/// One frame's resident base plane and, when the frame has uncovered pixels,
-/// its row-major coverage mask over the tile rect.
-pub(crate) type FrameSource = (GpuPlane, Option<Vec<bool>>);
-
 /// Bit 31 of a weighted-average pixel's winner word: a score passed the
 /// 16-bit window ceiling, or a sample reached [`SAMPLE_ROOM`]
 /// (`weighted_average.wgsl`'s `HOST_FLAG`). A NaN or infinite sample is
 /// flagged where the implementation honours comparisons on them; WGSL does
 /// not promise that.
 const HOST_REQUIRED: u32 = 1 << 31;
+
 /// A frame as sourced: its transferred buffer (packed `u16` samples or `f32`
 /// samples, by the stack's sample format) and, where the frame leaves pixels
 /// uncovered, its coverage mask.
@@ -827,17 +804,11 @@ fn read_composite_and_best<O: FusedSample>(
 
 /// Fuses `rect` across `frame_count` frames at pyramid depth `levels`,
 /// entirely on the GPU -- the WGSL twin of `Laplacian::fuse` (`u16`) or
-/// `Laplacian::fuse_f32` (`f32`). With range projection on at opening radius
-/// `range_projection`, the collapsed composite is then projected toward the
-/// frames' luma range, which
-/// takes a second pass of `source` over the frames the opened pixels need
-/// (none when nothing opens; a frame the tile kept resident is converted again
-/// with no new read, upload or warp). `source` supplies frame
-/// `i`'s transferred buffer, resident, in `format`; with range projection on,
-/// a packed `u16` frame is converted and folded into the range in one
-/// dispatch. The one readback at the tail (composite and Z-Map together) is
-/// the only one; the module docs cover why frame 0 needs no
-/// special case. With `wait_previous_frame`, each frame's submit is followed
+/// `Laplacian::fuse_f32` (`f32`). `range_projection` is the smoothing radius of
+/// [`range_projection`], `None` when off. `source` supplies frame `i`'s
+/// transferred buffer, resident, in `format`. The readback of composite and
+/// Z-Map at the tail is the only one; the module docs cover why frame 0 needs
+/// no special case. With `wait_previous_frame`, each frame's submit is followed
 /// by a wait on the frame before it, which bounds the host staging and
 /// deferred frees outstanding at one frame's worth; the result is unchanged.
 #[allow(clippy::too_many_arguments)]
@@ -868,20 +839,18 @@ pub(crate) fn fuse_planes_gpu<O: FusedSample>(
     // Frames contributing at each residual pixel.
     let mut residual_counts: Vec<u32> = Vec::new();
     let mut previous_frame: Option<wgpu::SubmissionIndex> = None;
-    let range =
-        range_projection.map(|_| range_projection::new_range(&batch, rect.width * rect.height));
+    let range = range_projection
+        .map(|radius| Correction::new(&batch, (rect.width, rect.height), radius))
+        .transpose()?;
 
     for frame in 0..frame_count {
         let (buffer, covered) = source(frame, &mut batch)?;
         let size = (rect.width, rect.height);
         let base = match (&range, format) {
-            (Some(range), SampleFormat::U16) => range_projection::fold_u16(
+            (Some(range), SampleFormat::U16) => range.fold_u16(
                 &mut batch,
                 pipelines,
-                range,
                 &buffer,
-                rect.width,
-                rect.height,
                 covered.as_deref(),
                 frame as u32,
                 spp,
@@ -889,10 +858,9 @@ pub(crate) fn fuse_planes_gpu<O: FusedSample>(
             (range, _) => {
                 let base = base_plane(&mut batch, pipelines, buffer, format, size, spp);
                 if let Some(range) = range {
-                    range_projection::fold(
+                    range.fold(
                         &mut batch,
                         pipelines,
-                        range,
                         &base,
                         covered.as_deref(),
                         frame as u32,
@@ -1086,34 +1054,8 @@ pub(crate) fn fuse_planes_gpu<O: FusedSample>(
         current_height = slot.height;
     }
 
-    if let (Some(radius), Some(range)) = (range_projection, &range) {
-        // The second pass converts without folding: the range is complete.
-        let mut converted =
-            |frame: usize, batch: &mut TileBatch| -> Result<FrameSource, AlgorithmError> {
-                let (buffer, covered) = source(frame, batch)?;
-                let plane = base_plane(
-                    batch,
-                    pipelines,
-                    buffer,
-                    format,
-                    (rect.width, rect.height),
-                    spp,
-                );
-                Ok((plane, covered))
-            };
-        range_projection::project(
-            &mut batch,
-            pipelines,
-            &mut converted,
-            &current_buffer,
-            range,
-            rect,
-            frame_count,
-            radius,
-            O::NARROWS,
-            spp,
-            wait_previous_frame,
-        )?;
+    if let Some(range) = &range {
+        range.apply(&mut batch, pipelines, &current_buffer, O::NARROWS, spp);
     }
     batch.submit();
 
@@ -1548,7 +1490,7 @@ pub fn fuse_tile_gpu(
                 batch.queue(),
                 &samples,
                 "focusforge-gpu-tile-upload",
-            );
+            )?;
             Ok((packed, covered))
         };
 

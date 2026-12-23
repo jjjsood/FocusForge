@@ -43,13 +43,17 @@ sharp; the strip of background next to it looks smeared or glowing.
 
 ### Why it happens
 
-A **[halo](../glossary.md#halo)** comes from the optics, not from a bug. In
-the frames focused on the foreground object, the background behind it is
+A **[halo](../glossary.md#halo)** has more than one cause. One is the optics.
+In the frames focused on the foreground object, the background behind it is
 blurred. In the frames focused further back, the foreground object is out of
 focus and its blur spreads out over the background beside it. Next to the
 edge there is therefore no frame in which the background is both sharp and
 free of the foreground's blur. The [fusion method](../glossary.md#fusion-method) has to choose between
 blurred versions, and a broad, soft edge can score as "detail" too.
+
+The other is the fusion itself: the dark ring that **Details** can leave around
+a bright subject is in none of the source frames. It appears when the layers
+taken from different frames are put back together.
 
 The fusion methods handle this differently, as the first example shows.
 **[Details](../glossary.md#details)** works scale by scale and kept the cleanest edges here.
@@ -83,9 +87,10 @@ across it.
    **Soft transitions** and **Focus map**; see
    [Stacking settings](../guide/stacking.md). Which one is best depends on
    the scene, so try more than one on a stack that shows halos.
-2. For a dark ring or bright rim around the subject, switch
+2. For a dark ring around the subject in a **Details** result, switch
    [**Range projection**](../guide/stacking.md#range-projection) on and fuse
-   again. For patches in smooth areas with no detail, raise
+   again: it weakens the ring, and reduces a wide bright glow. For patches in
+   smooth areas with no detail, raise
    [**Smooth featureless areas**](../guide/stacking.md#smooth-featureless-areas).
 3. Retouch what remains: in the editor, choose the frame that shows the area
    the way it should look and paint it in with the brush. For a halo that is

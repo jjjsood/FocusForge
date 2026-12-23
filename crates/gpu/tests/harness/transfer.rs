@@ -70,7 +70,7 @@ fn uploads_repack_nothing_on_little_endian() {
         };
 
         let before = timing_snapshot().expect("accounting is enabled");
-        let buffer = upload_tile(device, queue, &tile);
+        let buffer = upload_tile(device, queue, &tile).expect("the upload fits the device");
         let after = timing_snapshot().expect("accounting is enabled");
 
         let label = format!("{width}x{height}x{spp}");
@@ -98,7 +98,7 @@ fn uploads_repack_nothing_on_little_endian() {
 
     let plane: Vec<f32> = (0..37).map(|i| i as f32 * 0.5 - 3.0).collect();
     let before = timing_snapshot().expect("accounting is enabled");
-    let buffer = upload_f32(device, queue, &plane);
+    let buffer = upload_f32(device, queue, &plane).expect("the upload fits the device");
     let after = timing_snapshot().expect("accounting is enabled");
     assert_eq!(
         after.packed_bytes, before.packed_bytes,
@@ -121,7 +121,7 @@ fn assert_roundtrip(
         samples: samples.to_vec(),
     };
 
-    let buffer = upload_tile(device, queue, &tile);
+    let buffer = upload_tile(device, queue, &tile).expect("the upload fits the device");
     let byte_len = packed_len(tile.samples.len()) as u64;
     let bytes = download_buffer(device, queue, &buffer, byte_len).expect("download_buffer");
     let round_tripped = unpack_samples(&bytes, tile.samples.len());

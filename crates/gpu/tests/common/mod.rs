@@ -13,9 +13,7 @@ use focusforge_core::align::Transform;
 use focusforge_core::align::TransformSlots;
 use focusforge_core::fuse::laplacian::{score_plane, score_radius};
 use focusforge_core::fuse::pyramid::{self, Plane};
-use focusforge_core::fuse::range_projection::{
-    LumaRange, RANGE_FEATHER, RANGE_VIOLATION_THRESHOLD, choose,
-};
+use focusforge_core::fuse::range_projection::{SmoothedRange, smoothing_weights};
 use focusforge_core::fuse::{BackendFusionConsumer, FusionConsumer, FusionGeometry};
 use focusforge_core::gpu::{FuseMethod, TileBackend};
 use focusforge_core::io::TiffStack;
@@ -25,17 +23,7 @@ use focusforge_core::tile::{
     HostBudget, Rect, Sample, SampleFormat, Tile, TileScheduler, TileSchedulerOptions,
 };
 use focusforge_gpu::device::shared_device_or_skip;
-use focusforge_gpu::fuse::FusionPipelines;
-use focusforge_gpu::fuse::range_projection::run_stages;
-use focusforge_gpu::warp::{WarpPipelines, warp_tile_f32_gpu};
-
-/// A `laplacian` tile at `levels` with range projection off.
-pub fn levels_only(levels: u32) -> FuseMethod {
-    FuseMethod::Laplacian {
-        levels,
-        range_projection: None,
-    }
-}
+use focusforge_gpu::warp::{WarpPipelines, warp_tile_f32_gpu, warp_tile_gpu};
 
 /// `crates/gpu/../..` -- the workspace root.
 pub fn workspace_root() -> PathBuf {
@@ -279,7 +267,7 @@ pub fn derived_tile_size(
     options.derived_tile_size(
         frame,
         2,
-        backend.max_tile_size(spp, levels_only(options.levels)),
+        backend.max_tile_size(spp),
         |size| {
             let mut at = options.clone();
             at.tile_size = size;
@@ -291,7 +279,10 @@ pub fn derived_tile_size(
                     size.min(frame.0),
                     size.min(frame.1),
                     spp,
-                    levels_only(options.levels),
+                    FuseMethod::Laplacian {
+                        levels: options.levels,
+                        range_projection: None,
+                    },
                     &warped,
                     SampleFormat::U16,
                 )
@@ -679,178 +670,203 @@ pub const DISC_SCENES: [(&str, [i64; 3], [i64; 3], u64); 2] = [
     ),
 ];
 
-/// Range-projection parity of GPU against CPU `(on, off)` composites over the
-/// frames of `ctx` (read as `S`). Pixels whose opened state or voted frame
-/// differ (the exception set) lie within `2 * radius + 1` of a seed: a pixel
-/// that is above `RANGE_VIOLATION_THRESHOLD` on one twin and not on the other,
-/// or whose violated bound sits in another frame, off by at most 1 LSB of
-/// luma; elsewhere every sample is within 1 LSB, or `2 + gap / 257`
-/// where the feather blends partially.
-pub fn assert_range_projection_parity<S: Sample, O: Sample>(
-    label: &str,
-    ctx: &TileCtx<'_>,
-    radius: u32,
-    cpu: (&TileOutput<O>, &TileOutput<O>),
-    gpu: (&TileOutput<O>, &TileOutput<O>),
-) {
-    assert_parity_over::<S, O>(label, ctx, radius, cpu, gpu, None);
-}
-
-/// [`assert_range_projection_parity`] where the GPU's decisions come from
-/// `gpu_range`, the range the GPU folded from its own warped frames, which
-/// lie up to 1/64 from the CPU's: a violation within that of the threshold
-/// can open on one twin only.
-pub fn assert_range_projection_parity_on_gpu_range<S: Sample, O: Sample>(
-    label: &str,
-    ctx: &TileCtx<'_>,
-    radius: u32,
-    cpu: (&TileOutput<O>, &TileOutput<O>),
-    gpu: (&TileOutput<O>, &TileOutput<O>),
-    gpu_range: &LumaRange,
-) {
-    assert_parity_over::<S, O>(label, ctx, radius, cpu, gpu, Some(gpu_range));
-}
-
-/// The range the GPU folds from `reader`'s frames warped by `transforms` on
-/// the device, read back through the kernels' accessor, for the GPU's
-/// off-range-projection `composite`.
-pub fn gpu_warped_f32_range(
+/// Each frame of `reader` over `rect` as a GPU tile fuses it, widened to
+/// `f32`, with its coverage where it is warped: an identity frame is read as it
+/// is, another is warped on the device in the reader's sample format.
+pub fn gpu_frames(
     reader: &dyn TileReader,
     frame: (u32, u32),
     transforms: &[Transform],
     rect: Rect,
-    composite: &[f32],
-) -> LumaRange {
+    spp: u32,
+) -> Vec<(Vec<f32>, Option<Vec<bool>>)> {
     let shared = shared_device_or_skip().expect("a GPU device for the warped frames");
     let pipelines = WarpPipelines::new();
-    let (w, h) = (rect.width as usize, rect.height as usize);
-    let spp = (composite.len() / (w * h)) as u32;
-    let (mut frames, mut covers) = (Vec::new(), Vec::new());
-    for (i, t) in transforms.iter().enumerate() {
-        let (samples, covered) =
-            warp_tile_f32_gpu(shared, &pipelines, reader, i, frame, spp, rect, t)
-                .expect("warp a frame on the device");
-        frames.push(samples);
-        covers.push(Some(covered));
-    }
-    let stages = run_stages(
-        shared,
-        &FusionPipelines::new(),
-        composite,
-        &frames,
-        &covers,
-        (rect.width, rect.height),
-        2,
-        false,
-    )
-    .expect("fold on the device");
-    let mut range = LumaRange::new(w * h);
-    for (p, &(lo, hi, ilo, ihi)) in stages.range.iter().enumerate().filter(|(_, r)| r.2 != 0) {
-        (range.lo[p], range.hi[p]) = (lo, hi);
-        (range.ilo[p], range.ihi[p]) = ((ilo - 1) as u16, (ihi - 1) as u16);
-    }
-    range
+    let len = rect.width as usize * rect.height as usize * spp as usize;
+    transforms
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let wide = reader.sample_format() == SampleFormat::F32;
+            if *t == Transform::identity() {
+                let mut samples = vec![0f32; len];
+                if wide {
+                    reader
+                        .read(ReadReq::plain(i, rect), ReadBuf::F32(&mut samples))
+                        .expect("read a frame");
+                } else {
+                    let mut narrow = vec![0u16; len];
+                    reader
+                        .read(ReadReq::plain(i, rect), ReadBuf::U16(&mut narrow))
+                        .expect("read a frame");
+                    samples = narrow.into_iter().map(f32::from).collect();
+                }
+                (samples, None)
+            } else if wide {
+                let (samples, covered) =
+                    warp_tile_f32_gpu(shared, &pipelines, reader, i, frame, spp, rect, t)
+                        .expect("warp a frame on the device");
+                (samples, Some(covered))
+            } else {
+                let warped = warp_tile_gpu(shared, &pipelines, reader, i, frame, spp, rect, t)
+                    .expect("warp a frame on the device");
+                let samples = warped.tile.samples.into_iter().map(f32::from).collect();
+                (samples, Some(warped.covered))
+            }
+        })
+        .collect()
 }
 
-fn assert_parity_over<S: Sample, O: Sample>(
-    label: &str,
-    ctx: &TileCtx<'_>,
-    radius: u32,
-    cpu: (&TileOutput<O>, &TileOutput<O>),
-    gpu: (&TileOutput<O>, &TileOutput<O>),
-    gpu_range: Option<&LumaRange>,
-) {
-    let rect = ctx.rect();
-    let (w, h) = (rect.width as usize, rect.height as usize);
-    let mut range = LumaRange::new(w * h);
-    let mut frames: Vec<Vec<f32>> = Vec::new();
-    let mut covers: Vec<Option<Vec<bool>>> = Vec::new();
-    ctx.for_each_frame_as::<S>(|f, samples, covered| {
-        range.fold(f, samples, covered);
-        frames.push(samples.iter().map(|v| v.widen()).collect());
-        covers.push(covered.map(<[bool]>::to_vec));
-        Ok(())
-    })
-    .expect("fold the source range");
-    let spp = cpu.1.tile.samples.len() / (w * h);
-    let on_cpu = choose::<O>(&cpu.1.tile.samples, w, h, &range, radius);
-    let on_gpu = choose::<O>(
-        &gpu.1.tile.samples,
-        w,
-        h,
-        gpu_range.unwrap_or(&range),
-        radius,
-    );
-    let opened = on_cpu.opened.iter().filter(|&&o| o).count();
-    assert!(opened > 0, "{label}: the CPU opened no pixel");
-
-    let differs = |p: usize| {
-        on_cpu.opened[p] != on_gpu.opened[p]
-            || (on_cpu.opened[p] && on_cpu.chosen[p] != on_gpu.chosen[p])
-    };
-    let set: Vec<usize> = (0..w * h).filter(|&p| differs(p)).collect();
-    let seeds: Vec<usize> = (0..w * h)
-        .filter(|&p| {
-            (on_cpu.violation[p] > RANGE_VIOLATION_THRESHOLD)
-                != (on_gpu.violation[p] > RANGE_VIOLATION_THRESHOLD)
-                || on_cpu.own[p] != on_gpu.own[p]
+/// Per pixel, whether `ok` holds over the whole `(2 * reach + 1)` square around
+/// it that lies in the `width` wide image.
+fn holds_over_window(ok: &[bool], width: usize, reach: usize) -> Vec<bool> {
+    let height = ok.len() / width;
+    let rows: Vec<bool> = (0..ok.len())
+        .map(|p| {
+            let (x, row) = (p % width, p - p % width);
+            let last = (x + reach).min(width - 1);
+            ok[row + x.saturating_sub(reach)..=row + last]
+                .iter()
+                .all(|&ok| ok)
         })
         .collect();
-    for &p in &seeds {
-        let v = on_cpu.violation[p].max(on_gpu.violation[p]);
-        assert!(v <= 1.0 + 1e-3, "{label}: seed {p} has violation {v}");
+    (0..ok.len())
+        .map(|p| {
+            let (x, y) = (p % width, p / width);
+            (y.saturating_sub(reach)..=(y + reach).min(height - 1)).all(|y| rows[y * width + x])
+        })
+        .collect()
+}
+
+/// The two range projection parity bounds over one tile, `(on, off)` from the
+/// CPU and from the GPU. The GPU's `on` is within 1 LSB of the CPU correction
+/// applied to the GPU's own `off` composite over the GPU's own `frames`
+/// ([`gpu_frames`]). Against the CPU run, every sample of a pixel whose
+/// smoothing window holds no `off` sample more than 1 LSB apart is within
+/// 2 LSB, or 3 where a frame is warped, that is, has coverage.
+pub fn assert_range_projection_parity<O: Sample>(
+    label: &str,
+    radius: u32,
+    rect: Rect,
+    frames: &[(Vec<f32>, Option<Vec<bool>>)],
+    cpu: (&TileOutput<O>, &TileOutput<O>),
+    gpu: (&TileOutput<O>, &TileOutput<O>),
+) {
+    let width = rect.width as usize;
+    let pixels = width * rect.height as usize;
+    let spp = gpu.0.tile.samples.len() / pixels;
+    let apart = |a: O, b: O| (a.widen() - b.widen()).abs();
+
+    let mut range = SmoothedRange::new(rect.width, rect.height, radius);
+    for (samples, covered) in frames {
+        range.fold(samples, covered.as_deref());
     }
-    let reach = 2 * radius as usize + 1;
-    for &p in &set {
-        let (x, y) = (p % w, p / w);
+    let mut expected = gpu.1.tile.samples.clone();
+    range.apply(&mut expected);
+    let mut own = 0.0f32;
+    for (i, (&g, &e)) in gpu.0.tile.samples.iter().zip(&expected).enumerate() {
         assert!(
-            seeds
-                .iter()
-                .any(|&q| (q % w).abs_diff(x) <= reach && (q / w).abs_diff(y) <= reach),
-            "{label}: pixel ({x}, {y}) differs without a seed within {reach} px"
+            g.widen().is_finite(),
+            "{label}: sample {i} is {}",
+            g.widen()
         );
+        own = own.max(apart(g, e));
     }
-    // A violation under the feather blends partially, so a 1 LSB difference
-    // of the off composite moves the weight by `1 / 257` and the sample by
-    // that fraction of its distance to the picked sample, besides the 1 LSB
-    // itself and the rounding of both sides: the bound is `2 + gap / 257`,
-    // where `gap` is the distance the CPU blends over. A saturated pixel
-    // keeps 1 LSB plus the rounding.
-    let in_set: std::collections::HashSet<usize> = set.iter().copied().collect();
-    let (mut strict, mut excess) = (0.0f32, 0.0f32);
-    let mut beyond_one_lsb = 0usize;
-    for p in (0..w * h).filter(|p| !in_set.contains(p)) {
-        let feathered =
-            on_cpu.opened[p] && on_cpu.violation[p].max(on_gpu.violation[p]) < RANGE_FEATHER;
-        let (own, voted) = (usize::from(on_cpu.own[p]), usize::from(on_cpu.chosen[p]));
-        let source = if covers[voted].as_ref().is_none_or(|covered| covered[p]) {
-            voted
-        } else {
-            own
-        };
-        for c in 0..spp {
-            let i = p * spp + c;
-            let delta = (cpu.0.tile.samples[i].widen() - gpu.0.tile.samples[i].widen()).abs();
-            strict = strict.max(delta);
-            beyond_one_lsb += usize::from(delta > 1.0);
-            let allowed = if feathered {
-                let gap = (frames[source][i] - cpu.1.tile.samples[i].widen()).abs();
-                2.0 + gap / RANGE_FEATHER
-            } else {
-                1.0
-            };
-            excess = excess.max(delta - allowed);
+
+    let reach = smoothing_weights(radius).len() / 2;
+    let agrees: Vec<bool> = (0..pixels)
+        .map(|p| {
+            (p * spp..(p + 1) * spp)
+                .all(|i| apart(cpu.1.tile.samples[i], gpu.1.tile.samples[i]) <= 1.0)
+        })
+        .collect();
+    let compared = holds_over_window(&agrees, width, reach);
+    let (mut worst, mut beyond) = (0.0f32, 0usize);
+    let (mut corrected, mut corrected_compared) = (0usize, 0usize);
+    for (p, &comparable) in compared.iter().enumerate() {
+        let changed = (p * spp..(p + 1) * spp)
+            .any(|i| cpu.0.tile.samples[i].widen() != cpu.1.tile.samples[i].widen());
+        corrected += usize::from(changed);
+        if !comparable {
+            continue;
+        }
+        corrected_compared += usize::from(changed);
+        for i in p * spp..(p + 1) * spp {
+            let delta = apart(cpu.0.tile.samples[i], gpu.0.tile.samples[i]);
+            worst = worst.max(delta);
+            beyond += usize::from(delta > 1.0);
         }
     }
     println!(
-        "{label} r={radius}: opened {opened} of {} px, exception set {} px ({} seeds), worst \
-         |delta| {strict} outside it, {beyond_one_lsb} samples beyond 1 LSB",
-        w * h,
-        set.len(),
-        seeds.len()
+        "{label} r={radius}: (i) worst {own}; (ii) worst {worst}, {beyond} samples beyond 1 LSB, \
+         {} of {pixels} px compared, {corrected_compared} of {corrected} corrected among them",
+        compared.iter().filter(|&&c| c).count()
     );
     assert!(
-        excess <= 0.0,
-        "{label}: a sample exceeds its bound by {excess} outside the set"
+        own <= 1.0,
+        "{label} r={radius}: {own} LSB from the CPU correction of its own input"
     );
+    assert!(
+        corrected > 0,
+        "{label} r={radius}: the CPU corrected no pixel"
+    );
+    assert!(
+        corrected_compared > 0,
+        "{label} r={radius}: no corrected pixel is left to compare"
+    );
+    let warped = frames.iter().any(|(_, covered)| covered.is_some());
+    let bound = if warped { 3.0 } else { 2.0 };
+    assert!(
+        worst <= bound,
+        "{label} r={radius}: {worst} LSB from the CPU run"
+    );
+}
+
+/// wgpu's error-scope futures are ready on first poll on every native platform.
+pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return value;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// The size of the first ballast buffers.
+const BALLAST_CHUNK: u64 = 128 << 20;
+
+/// The size at which ballast stops. Every buffer the tests allocate afterwards
+/// is at least this large, so none fits in less.
+const SMALLEST_BALLAST_BUFFER: u64 = 32 << 10;
+
+/// A device buffer that only holds memory.
+pub fn ballast_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ballast"),
+        size,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
+/// Allocates ballast until the device refuses, then keeps going with halved
+/// buffers down to [`SMALLEST_BALLAST_BUFFER`], so less than that stays free;
+/// `None` when no allocation is refused within `limit` bytes.
+pub fn fill_until_refused(device: &wgpu::Device, limit: u64) -> Option<Vec<wgpu::Buffer>> {
+    let mut ballast = Vec::new();
+    let (mut held, mut size, mut refused) = (0, BALLAST_CHUNK, false);
+    while size >= SMALLEST_BALLAST_BUFFER && held <= limit {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buffer = ballast_buffer(device, size);
+        if block_on(scope.pop()).is_some() {
+            refused = true;
+            size /= 2;
+        } else {
+            held += size;
+            ballast.push(buffer);
+        }
+    }
+    refused.then_some(ballast)
 }

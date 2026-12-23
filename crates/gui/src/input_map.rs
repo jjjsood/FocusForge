@@ -898,6 +898,25 @@ pub enum PointerKind {
     Move,
 }
 
+/// One event of a trackpad gesture over one window: a pinch, or a two-finger
+/// swipe as a pinch of scale 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pinch {
+    /// The window system's id of the window the gesture is over.
+    pub window: u64,
+    /// `Down` starts the gesture, `Move` updates it, `Up` ends or cancels it.
+    pub kind: PointerKind,
+    /// The cumulative factor since the gesture started.
+    pub scale: f32,
+    /// The pointer's position in the window, in physical pixels.
+    pub x: f32,
+    pub y: f32,
+    /// How far the fingers' centre moved since the pinch delivered before this
+    /// one, in logical pixels.
+    pub dx: f32,
+    pub dy: f32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

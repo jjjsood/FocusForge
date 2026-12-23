@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// The Shortcuts section's content: one block per area, a row per action.
+// The Input section's content: the trackpad switch, then the shortcuts, one
+// block per area and a row per action.
 
 import { Theme } from "../../theme.slint";
 import { ShellGeometry } from "../../geometry.slint";
+import { FFErrorRow } from "../../components/ff_error_row.slint";
+import { FFRowText } from "../../components/ff_row_text.slint";
 import { FFScrollbar } from "../../components/ff_scrollbar.slint";
+import { FFSettingsRow } from "../../components/ff_settings_row.slint";
 import { FFSettingsSection } from "../../components/ff_settings_section.slint";
 import { FFStatusText } from "../../components/ff_status_text.slint";
 import { FFShortcutRow } from "../../components/ff_shortcut_row.slint";
+import { FFToggle } from "../../components/ff_toggle.slint";
 import { Shell } from "../../shell_state.slint";
 
 export component FFInputMapTab inherits Rectangle {
@@ -24,18 +29,61 @@ export component FFInputMapTab inherits Rectangle {
             spacing: ShellGeometry.settings-section-gap;
             alignment: start;
 
-            VerticalLayout {
-                spacing: ShellGeometry.settings-paragraph-gap;
+            FFSettingsSection {
+                heading: @tr("Input tab, section heading" => "Trackpad");
 
-                if Shell.input-source != "": FFStatusText {
-                    text: Shell.input-source;
-                    wrap: word-wrap;
+                FFSettingsRow {
+                    label: @tr("Input tab, row label" => "Trackpad gestures (Beta)");
+                    align-end: true;
+
+                    FFToggle {
+                        name: @tr("Input tab, switch name" => "Trackpad gestures");
+                        on: Shell.trackpad-gestures;
+                        toggled => { Shell.trackpad-gestures-toggled(!Shell.trackpad-gestures); }
+                    }
                 }
 
-                for problem in Shell.input-problems: FFStatusText {
-                    text: problem;
-                    tone: "failure";
-                    wrap: word-wrap;
+                VerticalLayout {
+                    spacing: Theme.space-2;
+                    padding-top: Theme.space-2;
+                    padding-bottom: Theme.space-2;
+
+                    FFRowText {
+                        text: @tr("Input tab, note under the trackpad switch" => "Two fingers pan the image, a pinch zooms it. Turn this off if your trackpad behaves oddly.");
+                        hint: true;
+                        wrap: word-wrap;
+                        vertical-alignment: top;
+                    }
+
+                    if Shell.appearance-save-error != "": FFErrorRow {
+                        message: Shell.appearance-save-error;
+                        show-icon: true;
+                        wrap-message: true;
+                    }
+                    if Shell.appearance-save-error != "": FFRowText {
+                        text: @tr("Input tab, save-failure note" => "Applies until you quit.");
+                        hint: true;
+                        vertical-alignment: top;
+                    }
+                }
+            }
+
+            FFSettingsSection {
+                heading: @tr("Input tab, section heading" => "Shortcuts");
+
+                VerticalLayout {
+                    spacing: ShellGeometry.settings-paragraph-gap;
+
+                    if Shell.input-source != "": FFStatusText {
+                        text: Shell.input-source;
+                        wrap: word-wrap;
+                    }
+
+                    for problem in Shell.input-problems: FFStatusText {
+                        text: problem;
+                        tone: "failure";
+                        wrap: word-wrap;
+                    }
                 }
             }
 

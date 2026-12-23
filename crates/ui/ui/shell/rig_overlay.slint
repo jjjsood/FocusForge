@@ -420,6 +420,7 @@ export component FFRigOverlay inherits FFAppear {
                 large: true;
                 placeholder: @tr("Rig settings, name placeholder" => "Name the profile");
                 text: Shell.rig-editor.name;
+                    follows-pushes: true;
                 tone: Shell.rig-editor.name-error != "" ? "failure" : "neutral";
                 edited(text) => { Shell.rig-name-edited(text); }
             }

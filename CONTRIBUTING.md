@@ -107,6 +107,9 @@ docs/          the user manual, an mdBook (`book.toml` at the root); its
   window is in the background), `directories` (per-platform data/config
   paths), `png` (`--screenshot`), `tracing`. Inter ships bundled under
   `assets/fonts/`; the icon set is vendored from Lucide under `assets/icons/`.
+  Trackpad gestures come from `winit` on macOS, from `x11rb` (XInput pinch
+  events) on Linux X11 and from DirectManipulation through `windows` on
+  Windows.
 - `focusforge-diagnostics`: `tracing`/`tracing-subscriber` (with the
   `tracing-log` bridge, so `log`-crate records from `wgpu`/`naga` land in
   the same sinks), `directories`, `crash-handler`/`minidumper` (the
@@ -310,6 +313,17 @@ To see Slint's own frame timing as well, set
 `SLINT_DEBUG_PERFORMANCE=refresh_lazy,console` in the same environment. Slint
 collects and prints refresh statistics when a frame is rendered;
 `refresh_lazy` does not force frames while the window is idle.
+
+### Logging input events
+
+With `FOCUSFORGE_INPUT_LOG=1`, `focusforge-gui` records every scroll and
+pinch event of its windows, as `winit` delivers it, in the log file
+(`logs/focusforge.jsonl` in the data directory), under the target
+`focusforge_gui::input_log`. No other value switches it on.
+
+```
+FOCUSFORGE_INPUT_LOG=1 target/release/focusforge-gui
+```
 
 ## The user manual
 

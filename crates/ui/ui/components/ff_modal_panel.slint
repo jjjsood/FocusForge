@@ -31,6 +31,8 @@ export component FFModalPanel inherits FFAppear {
     in property <bool> clip-panel: false;
     // A close control at the panel's top right, raising `close-requested`.
     in property <bool> show-close: false;
+    // Whether Tab reaches the close control.
+    in property <bool> close-focusable: false;
     // Halves the close control's opacity; it stays clickable.
     in property <bool> close-dimmed: false;
     // The width a title row keeps free so its text wraps before the control.
@@ -41,6 +43,17 @@ export component FFModalPanel inherits FFAppear {
 
     // Parks the focus on the stop at the panel's end.
     public function focus-end-stop() { wrap-on.focus(); }
+    // Takes the focus in from outside: forwards it lands on the first control,
+    // backwards on the end stop, from where the window walks on to the last.
+    public function tab-into(backwards: bool) {
+        if backwards {
+            wrap-on.focus();
+        } else {
+            head.focus();
+        }
+    }
+    // Focus is on the end stop, so no control is shown focused.
+    out property <bool> resting: wrap-on.has-focus;
 
     private property <bool> wrapping: false;
 
@@ -128,6 +141,7 @@ export component FFModalPanel inherits FFAppear {
                 y: Theme.space-4 + (Theme.icon-lg - self.height) / 2;
                 icon: @image-url("../../../../assets/icons/x.svg");
                 name: @tr("Dialog, close button" => "Close dialog");
+                focusable: root.close-focusable;
                 tooltip: self.name;
                 opacity: root.close-dimmed ? 0.5 : 1.0;
                 triggered => { root.close-requested(); }
