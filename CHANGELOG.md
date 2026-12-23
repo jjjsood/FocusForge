@@ -35,6 +35,7 @@ Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 - The rig profile name field no longer keeps a discarded name after Cancel.
 - The zoom readout in the bottom bar keeps its width as the number changes.
 - A refused rig profile name is explained in the window's language.
+- Choosing another trigger in the rig editor no longer leaves **Save** greyed because of a refused rail trigger value that is no longer shown.
 
 ## [0.4.1] - 2026-12-21
 

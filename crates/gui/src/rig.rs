@@ -1659,6 +1659,13 @@ impl RigEditor {
             return;
         }
         self.columns[column.index()] = Store::new(id, &toml::Table::new());
+        // Another trigger takes the rail's trigger rows off the screen, where
+        // a refused one would hold Save unseen.
+        if column == Column::Trigger && id.is_some() {
+            let rail = &mut self.columns[Column::Rail.index()];
+            rail.fields
+                .retain(|f| f.group != Group::RailTrigger || f.error.is_none());
+        }
         self.settle();
     }
 
@@ -4789,6 +4796,27 @@ mod editor_tests {
         assert!(!e.can_save());
         e.edit_field(Column::Rail, "port", "/dev/ttyACM0");
         assert_eq!(field(&e, Column::Rail, "port").error, None);
+        assert!(e.can_save());
+    }
+
+    #[cfg(all(feature = "capture-grbl", feature = "capture-ccapi"))]
+    #[test]
+    fn editor_another_trigger_drops_a_refused_rail_trigger_value() {
+        let mut e = fresh();
+        e.choose_kind(Column::Rail, Some("grbl"));
+        e.edit_name("g");
+        e.edit_field(Column::Rail, "port", "/dev/ttyACM0");
+        let id = e
+            .fields(Column::Trigger)
+            .iter()
+            .find(|f| f.group == Group::RailTrigger && f.control() == Control::Field)
+            .expect("GRBL has a typed trigger setting")
+            .id()
+            .to_string();
+        e.edit_field(Column::Trigger, &id, "x");
+        assert!(!e.can_save(), "{id} is refused");
+        e.choose_kind(Column::Trigger, Some("ccapi"));
+        e.edit_field(Column::Trigger, "host", "192.168.1.42");
         assert!(e.can_save());
     }
 
