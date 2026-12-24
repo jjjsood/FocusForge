@@ -1365,7 +1365,7 @@ mod link_errors {
     fn a_remembered_controller_is_never_picked_and_the_search_runs_to_its_deadline() {
         for device in WAYS {
             let mut polls = 0;
-            let err = scan(device, Duration::from_millis(30), || {
+            let err = scan(device, Duration::from_millis(500), || {
                 polls += 1;
                 std::thread::sleep(Duration::from_millis(5));
                 Ok(vec![
@@ -1380,7 +1380,7 @@ mod link_errors {
             );
             assert!(
                 not_connected(&err)
-                    .contains("no WeMacro controller found over Bluetooth within 0.03 s"),
+                    .contains("no WeMacro controller found over Bluetooth within 0.5 s"),
                 "{device:?}: {err}"
             );
         }
