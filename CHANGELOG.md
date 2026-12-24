@@ -6,6 +6,8 @@ Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-24
+
 ### Added
 
 - **Trackpad gestures (Beta)** in Settings, on by default, turns the two-finger pan and the pinch zoom off; a two-finger scroll then acts as the mouse wheel. The Shortcuts section of Settings, where the switch sits above the list, is now called **Input**.
